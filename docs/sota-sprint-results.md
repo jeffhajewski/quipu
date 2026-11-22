@@ -2112,6 +2112,95 @@ session build and 46 and 47 before it. That is no measurable gain from
 order on this half, and no loss. Whether a rebuild now moves the wording
 less has not been measured. This cost $0.85.
 
+## Iteration 13 (November 21–22): sessions, the order of facts, and where Quipu stands
+
+No retrieval change. Two defects in how memory is written were fixed, the
+reader's context was measured, and the results were set beside published
+systems.
+
+### What changed
+
+- Calls to `memory.remember` that share a `sessionId` are stored as one
+  session (`0b2af8d`). Every call used to start a new one.
+- Facts said at the same time keep the order they were said in (`40d659e`).
+  They used to be listed by a hash. The measurements for both are under
+  [A rebuilt store is a different draw](#a-rebuilt-store-is-a-different-draw).
+
+### A baseline on the current build, half done
+
+All five question sets were rerun on the build with both fixes
+(`it32-order`), since a rebuilt store cannot be compared answer by answer
+with the runs before it.
+
+| GPT-4o-mini reader | 1,024 before | 1,024 now | 4,096 before | 4,096 now |
+| --- | ---: | ---: | ---: | ---: |
+| Temporal (133) | 103 | 104 | 109 | 106 |
+| Dev and held-out (133) | 102 | 97 | 105 | 107 |
+| Gold turns missing from context, of 458 | 51 | 48 | 6 | 6 |
+
+Retrieval is the same or slightly better. The reader's answers moved in
+both directions (held-out at 4,096: 4 won, 3 lost). The drop of five on dev
+and held-out at 1,024 has not been read answer by answer.
+
+The GPT-4o reader finished only the temporal tuning half (50 and 51 of 55,
+as before the fixes). On the other four sets most reader calls were refused
+with HTTP 402: the provider account had $0.13 of credit left. Those rows
+are errors, not wrong answers, and a rerun fills only them.
+
+### What the reader's context is made of
+
+Measured on the last complete GPT-4o runs (`it29-named4`, 242 questions).
+
+| | 1,024 budget | 4,096 budget |
+| --- | ---: | ---: |
+| Context, right answers | 972 tokens | 3,782 tokens |
+| Context, wrong answers with gold turns in it | 980 tokens | 3,818 tokens |
+| Gold evidence, raw text and facts | about 20% | about 7% |
+| Assistant text that is not a gold turn | 8–11% | 32–34% |
+| Line prefixes (qid, date, weekday, how long ago) | 12–13% | 11–12% |
+
+- Every context is filled to its budget, and a wrong answer's context has
+  the size and make-up of a right one's. Going from 1,024 to 4,096 mostly
+  adds text that is not evidence.
+- "Gold turn in context" overstates. The harness counts a turn as present
+  when any fact extracted from it is shown. In the wrong answers that had
+  every gold turn, 5 of 66 turns at 4,096 and 6 of 47 at 1,024 were there
+  only as a fact, with no raw text. In one read through, the fact kept the
+  concert and dropped the signed vinyl the question was counting.
+- The reader answers in one call with no working (all 266 answers). The
+  `readerReasoning` prompt has not been tried since the facts and threads
+  sections existed.
+- The multi-session misses with a GPT-4o reader are counts and sums across
+  sessions: 8 wrong of 26 at 4,096, 7 of them with a fact from every gold
+  turn in context. One purchase mentioned in three sessions is shown as
+  three facts and three raw lines, and nothing says they are one.
+
+### Against published systems
+
+[sota-comparison.md](sota-comparison.md) has the tables, the sources, and
+how the highest GPT-4o result (Chronos) is built. In short, with a GPT-4o
+reader at 4,096 tokens:
+
+- Temporal reasoning, the whole type: 88.7%, between the one reproduced
+  result (Mastra, 85.7% with about 30,000 tokens) and the highest
+  self-reported one (Chronos, 90.2%). Tuned on.
+- Multi-session, a sample of 26: 69.2% against 79.7% and 91.7%. The largest
+  gap, worth 14 to 30 questions of 500.
+- Knowledge update, a sample of 23: 78.3% against 85.9% and 96.2%.
+- No run on all 500 questions; the estimate from the samples is 83%.
+
+### Next
+
+1. Rerun the GPT-4o rows that failed, once the account has credit.
+2. Have the background jobs list a topic's distinct items and amounts, for
+   counts and sums.
+3. Stop spending a third of the larger context on assistant text that is
+   not evidence, and make the coverage measure count a turn only when its
+   raw text or the fact the question needs is shown.
+4. Test guidance written for each question, and the reader working before
+   it answers, on the current context.
+5. Run all 500 questions with GPT-4o, about $20.
+
 ## What we learned
 
 - **The reader is now the bottleneck, not retrieval.** At 4K, 93% of gold
@@ -2196,6 +2285,10 @@ Iteration 12 cost about $1: three versions of the named-time block with
 both readers, the last two on all five sets. Few contexts changed, so most
 reader calls came from the cache.
 
+Iteration 13 cost about $2.60: $0.94 and $0.85 on the tuning half after
+each of the two fixes, with both readers, and $0.84 on the other four sets,
+where the GPT-4o reader was mostly refused for lack of credit.
+
 Embeddings cost about $0.13 per uncached full slice. A GPT-4o-mini reader with
 the GPT-4o judge costs about $0.05–0.15 per arm.
 
@@ -2204,7 +2297,9 @@ the GPT-4o judge costs about $0.05–0.15 per arm.
 - Run the frozen configuration on all 500 questions. Report the 374 questions
   that neither E1 nor this sprint used separately from the full set. Add a
   whole-history baseline with the same reader.
-- Multi-session aggregation (6/10 with Sonnet 5.5) is the weakest category.
+- Multi-session aggregation is the weakest category and the largest gap to
+  published systems (iteration 13: 18 of 26 with GPT-4o at 4K, and counts
+  and sums are what is missed). Earlier, with Sonnet 5.5, it was 6/10.
   At 4K, all gold turns are in context for 88% of questions. Larger budgets
   and fact keys pointing back to raw evidence (E1's `assertion_keys` arm) are
   the next retrieval levers.
