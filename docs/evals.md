@@ -315,6 +315,9 @@ LongMemEval core runs for this purpose. Those used the easier oracle variant,
 and their pass rule required exact substring containment, the judge, *and* full
 evidence recall.
 
+The scripts that chain these runs over the question sets and compare their
+results are in [`evals/tools/sota/`](../evals/tools/sota/README.md).
+
 **Slice.** [`evals/experiments/sota-dev-selection.json`](../evals/experiments/sota-dev-selection.json)
 holds 70 question IDs. There are 10 per category: single-session user,
 assistant and preference, multi-session, knowledge-update, temporal-reasoning,
