@@ -2201,6 +2201,29 @@ reader at 4,096 tokens:
    it answers, on the current context.
 5. Run all 500 questions with GPT-4o, about $20.
 
+### What is not in the repository
+
+The runs above live under `artifacts/`, which git ignores. A checkout on
+another machine starts without them:
+
+- **The provider cache** (`artifacts/sota/cache/proxy`, 23 GB). Every model
+  and embedding call a run has made is in it, and a rerun of an unchanged
+  question costs nothing while it is there. Without it the first run of
+  each question set pays for the background jobs again, about $0.03 a
+  question, plus the reader.
+- **The run outputs** (`artifacts/sota/it29-named4-*` and `it32-order-*`,
+  200 MB together). They are the baselines the helpers in
+  [`evals/tools/sota/`](../evals/tools/sota/README.md) compare against.
+  Without them a new machine needs its own baseline run before a change can
+  be measured.
+- **The benchmark data** (`artifacts/experiments/upstream`, 265 MB), the
+  Python environment with `tiktoken`, and a LatticeDB 0.18.0 build made
+  with `-Doptimize=ReleaseSafe`. [evals.md](evals.md) says how to fetch the
+  first two; `CLAUDE.md` covers the build.
+
+Copying the first two folders across saves the money and keeps the
+baselines; the rest can be rebuilt.
+
 ## What we learned
 
 - **The reader is now the bottleneck, not retrieval.** At 4K, 93% of gold
