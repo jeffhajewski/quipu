@@ -10,6 +10,7 @@ target/
 
 # Language/tool caches
 node_modules/
+.wrangler/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
