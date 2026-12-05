@@ -625,6 +625,12 @@ h3 {
   align-items: start;
 }
 
+.bench-next {
+  margin-top: 88px;
+  padding-top: 88px;
+  border-top: 1px solid var(--line);
+}
+
 .limits {
   margin-top: 32px;
   padding: 20px 22px;
