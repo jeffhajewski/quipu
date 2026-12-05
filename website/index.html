@@ -200,6 +200,59 @@
             </ul>
           </figure>
         </div>
+
+        <div class="wrap bench-grid bench-next">
+          <div>
+            <h2>Ahead of Mem0 and Hindsight on the same reader</h2>
+            <p class="section-lede">
+              We ran all three systems ourselves on the same conversations:
+              four personas, about 1.2 million tokens of history and 470
+              questions. Each system built its memory with Claude Haiku 5.5,
+              and one Haiku 5.5 reader answered from each system's context,
+              cut to the same size.
+            </p>
+            <p class="footnote">
+              This is Quipu's graph memory prototype, which is not yet in the
+              installable core. The harder questions come from our own
+              generator; Mem0 and Hindsight ran on their defaults.
+              <a href="https://github.com/jeffhajewski/quipu/blob/main/docs/head-to-head.md">Method, limits and full results</a>
+            </p>
+          </div>
+          <figure class="bars" aria-labelledby="bars2-caption">
+            <figcaption id="bars2-caption">
+              Correct answers with 8,000 and with 1,000 tokens of context
+            </figcaption>
+            <ul>
+              <li class="is-quipu"><span class="bar-name">Quipu, 8K budget</span><span class="bar-track"><span class="bar" style="--v:89.4"></span></span><span class="bar-value">89.4%</span><span class="bar-ctx">420 of 470 questions</span></li>
+              <li><span class="bar-name">Mem0, 8K</span><span class="bar-track"><span class="bar" style="--v:72.6"></span></span><span class="bar-value">72.6%</span><span class="bar-ctx">341 of 470</span></li>
+              <li><span class="bar-name">Hindsight, 8K</span><span class="bar-track"><span class="bar" style="--v:67.0"></span></span><span class="bar-value">67.0%</span><span class="bar-ctx">315 of 470</span></li>
+              <li class="is-quipu"><span class="bar-name">Quipu, 1K budget</span><span class="bar-track"><span class="bar" style="--v:68.7"></span></span><span class="bar-value">68.7%</span><span class="bar-ctx">323 of 470</span></li>
+              <li><span class="bar-name">Mem0, 1K</span><span class="bar-track"><span class="bar" style="--v:52.3"></span></span><span class="bar-value">52.3%</span><span class="bar-ctx">246 of 470</span></li>
+              <li><span class="bar-name">Hindsight, 1K</span><span class="bar-track"><span class="bar" style="--v:49.6"></span></span><span class="bar-value">49.6%</span><span class="bar-ctx">233 of 470</span></li>
+            </ul>
+          </figure>
+        </div>
+
+        <div class="wrap">
+          <div class="table-scroll">
+            <table class="cost">
+              <thead>
+                <tr><th scope="col">System, 8K context</th><th scope="col">LongMemEval question types</th><th scope="col">Habits, plans and conflicts</th><th scope="col">Cost to build one history</th></tr>
+              </thead>
+              <tbody>
+                <tr class="is-quipu"><th scope="row">Quipu</th><td>94.9% (240 of 253)</td><td>82.9% (180 of 217)</td><td>$0.48</td></tr>
+                <tr><th scope="row">Mem0</th><td>88.9% (225 of 253)</td><td>53.5% (116 of 217)</td><td>$1.51</td></tr>
+                <tr><th scope="row">Hindsight</th><td>86.2% (218 of 253)</td><td>44.7% (97 of 217)</td><td>$2.75</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="footnote">
+            One history is about 137 sessions and 300,000 tokens. Build costs
+            are measured model spend with Claude Haiku 5.5. Quipu makes two
+            small model calls per question before the reader; Mem0 and
+            Hindsight make none.
+          </p>
+        </div>
       </section>
 
       <section class="section section-tint" id="cost">
@@ -352,6 +405,7 @@ quipu --db "$HOME/.quipu/memory.lattice" forget \
               <li>A long-running socket or HTTP server</li>
               <li>Release binaries and published SDK packages</li>
               <li>A full LongMemEval run on all 500 questions</li>
+              <li>The graph memory from the head-to-head results, in the installable core</li>
               <li>More host integrations</li>
             </ul>
           </div>
