@@ -291,7 +291,7 @@ pub fn resolveEntities(
             const response = if (endpoint.kind == .callback)
                 try callProviderCallback(allocator, endpoint, turn)
             else
-                try chatCompletionWithDeadline(allocator, io orelse return error.ProviderUnavailable, endpoint, turn);
+                try chatCompletionWithRetries(allocator, io orelse return error.ProviderUnavailable, endpoint, turn);
             defer allocator.free(response);
             return parseEntityResponse(allocator, response);
         },
@@ -424,8 +424,15 @@ fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, api_key: 
             .user_agent = .{ .override = "quipu/0.1.0" },
         },
     });
-    if (result.status.class() != .success) return error.ProviderRequestFailed;
+    if (result.status.class() != .success) return statusError(result.status);
     return response_body.toOwnedSlice();
+}
+
+fn statusError(status: std.http.Status) anyerror {
+    const code = @intFromEnum(status);
+    if (code == 408 or code == 429 or code >= 500) return error.ProviderRequestFailed;
+    if (code == 401 or code == 403) return error.ProviderUnauthorized;
+    return error.ProviderClientError;
 }
 
 const PostOutcome = union(enum) {
@@ -590,7 +597,7 @@ fn chatCompletion(
             .user_agent = .{ .override = "quipu/0.1.0" },
         },
     });
-    if (result.status.class() != .success) return error.ProviderRequestFailed;
+    if (result.status.class() != .success) return statusError(result.status);
     const response = try response_body.toOwnedSlice();
     defer allocator.free(response);
     return parseChatContent(allocator, endpoint.format, response);
@@ -645,24 +652,35 @@ fn isRetryableProviderError(err: anyerror) bool {
         std.mem.eql(u8, name, "TlsFailure");
 }
 
-fn providerChatUrl(allocator: std.mem.Allocator, endpoint: ProviderEndpoint, model: []const u8) ![]u8 {
+pub fn providerChatUrl(allocator: std.mem.Allocator, endpoint: ProviderEndpoint, model: []const u8) ![]u8 {
     const raw_url = endpoint.url orelse return error.InvalidProviderConfig;
     if (endpoint.format == .openai_compatible) {
         if (std.mem.indexOf(u8, raw_url, "chat/completions") != null) return allocator.dupe(u8, raw_url);
-        if (isProviderName(endpoint.name, "azure")) return allocator.dupe(u8, raw_url);
-        const trimmed = std.mem.trim(u8, raw_url, "/");
-        if (isProviderName(endpoint.name, "ollama") and !std.mem.endsWith(u8, trimmed, "/v1")) {
-            return std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{trimmed});
-        }
-        if (std.mem.endsWith(u8, trimmed, "/v1")) {
+        if (isProviderName(endpoint.name, "azure") or isProviderName(endpoint.name, "azure-openai")) return allocator.dupe(u8, raw_url);
+        const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, raw_url, " \t\r\n"), "/");
+        if (std.mem.endsWith(u8, trimmed, "/v1") or
+            std.mem.endsWith(u8, trimmed, "/v2") or
+            std.mem.endsWith(u8, trimmed, "/v3") or
+            std.mem.endsWith(u8, trimmed, "/v4"))
+        {
             return std.fmt.allocPrint(allocator, "{s}/chat/completions", .{trimmed});
         }
-        return allocator.dupe(u8, raw_url);
+        if (isProviderName(endpoint.name, "ollama") or urlHasRootPathOnly(trimmed)) {
+            return std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{trimmed});
+        }
+        return allocator.dupe(u8, trimmed);
     }
     if (endpoint.format != .google_gemini) return allocator.dupe(u8, raw_url);
     if (std.mem.indexOf(u8, raw_url, ":generateContent") != null) return allocator.dupe(u8, raw_url);
-    const trimmed = std.mem.trim(u8, raw_url, "/");
+    const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, raw_url, " \t\r\n"), "/");
     return std.fmt.allocPrint(allocator, "{s}/models/{s}:generateContent", .{ trimmed, model });
+}
+
+fn urlHasRootPathOnly(trimmed_url: []const u8) bool {
+    const scheme_end = std.mem.indexOf(u8, trimmed_url, "://") orelse return false;
+    const after_scheme = trimmed_url[scheme_end + 3 ..];
+    if (after_scheme.len == 0) return false;
+    return std.mem.indexOfScalar(u8, after_scheme, '/') == null;
 }
 
 const ChatMessage = struct {
@@ -773,11 +791,26 @@ fn parseOpenAIChatContent(allocator: std.mem.Allocator, response_json: []const u
         .object => |object| object,
         else => return error.InvalidProviderResponse,
     };
-    const content = switch (message.get("content") orelse return error.InvalidProviderResponse) {
-        .string => |string| string,
+    const content_val = message.get("content") orelse return error.InvalidProviderResponse;
+    switch (content_val) {
+        .string => |string| return allocator.dupe(u8, std.mem.trim(u8, string, " \t\r\n")),
+        .array => |parts| {
+            var output = std.ArrayList(u8).empty;
+            errdefer output.deinit(allocator);
+            for (parts.items) |item| {
+                const block = switch (item) {
+                    .object => |object| object,
+                    else => continue,
+                };
+                const text = jsonString(block.get("text")) orelse continue;
+                if (output.items.len > 0) try output.append(allocator, '\n');
+                try output.appendSlice(allocator, text);
+            }
+            if (output.items.len == 0) return error.InvalidProviderResponse;
+            return trimOwned(allocator, try output.toOwnedSlice(allocator));
+        },
         else => return error.InvalidProviderResponse,
-    };
-    return allocator.dupe(u8, std.mem.trim(u8, content, " \t\r\n"));
+    }
 }
 
 fn parseAnthropicChatContent(allocator: std.mem.Allocator, response_json: []const u8) ![]u8 {
@@ -1366,4 +1399,31 @@ test "http reranker gives up at its deadline" {
     const started = std.Io.Timestamp.now(io, .awake);
     try std.testing.expectError(error.ProviderTimeout, rerank(std.testing.allocator, io, endpoint, .{ .query = "q", .documents = &documents, .top_n = 1 }));
     try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 5000);
+}
+
+test "providerChatUrl normalizes root and versioned base URLs and OpenAI array content parts parse" {
+    const alloc = std.testing.allocator;
+
+    const root_url = try providerChatUrl(alloc, .{ .kind = .http, .name = "deepseek", .url = "https://api.deepseek.com/" }, "deepseek-chat");
+    defer alloc.free(root_url);
+    try std.testing.expectEqualStrings("https://api.deepseek.com/v1/chat/completions", root_url);
+
+    const v1_url = try providerChatUrl(alloc, .{ .kind = .http, .name = "groq", .url = "https://api.groq.com/openai/v1/" }, "llama");
+    defer alloc.free(v1_url);
+    try std.testing.expectEqualStrings("https://api.groq.com/openai/v1/chat/completions", v1_url);
+
+    const custom_path = try providerChatUrl(alloc, .{ .kind = .http, .name = "custom", .url = "http://127.0.0.1:8080/gateway/invoke" }, "m");
+    defer alloc.free(custom_path);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/gateway/invoke", custom_path);
+
+    const parts_reply = try parseOpenAIChatContent(
+        alloc,
+        "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"First line.\"},{\"type\":\"text\",\"text\":\"Second line.\"}]}}]}",
+    );
+    defer alloc.free(parts_reply);
+    try std.testing.expectEqualStrings("First line.\nSecond line.", parts_reply);
+
+    try std.testing.expect(!isRetryableProviderError(error.ProviderUnauthorized));
+    try std.testing.expect(!isRetryableProviderError(error.ProviderClientError));
+    try std.testing.expect(isRetryableProviderError(error.ProviderRequestFailed));
 }

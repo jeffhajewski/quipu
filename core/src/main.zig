@@ -27,7 +27,6 @@ const default_reranker_timeout_ms: u32 = 30_000;
 const default_chat_timeout_ms: u32 = 5 * 60 * 1000;
 
 const RuntimeConfig = struct {
-    command_index: usize = 1,
     config_path: ?[]const u8 = null,
     db_path: ?[]const u8 = null,
     socket_path: ?[]const u8 = null,
@@ -43,6 +42,7 @@ const RuntimeConfig = struct {
     embedding_provider: ?[]const u8 = null,
     embedding_url: ?[]const u8 = null,
     embedding_model: ?[]const u8 = null,
+    embedding_api_key: ?[]const u8 = null,
     answer_provider: ?[]const u8 = null,
     answer_url: ?[]const u8 = null,
     answer_model: ?[]const u8 = null,
@@ -66,9 +66,17 @@ const RuntimeConfig = struct {
     reranker_model: ?[]const u8 = null,
     reranker_api_key: ?[]const u8 = null,
     reranker_timeout_ms: ?u32 = null,
+    show_help: bool = false,
 };
 
 const FileConfig = struct {
+    db_path: ?[]const u8 = null,
+    socket_path: ?[]const u8 = null,
+    http_listen: ?[]const u8 = null,
+    page_size: ?u32 = null,
+    vector_dimensions: ?u16 = null,
+    background: ?[]const u8 = null,
+    consolidate: ?[]const u8 = null,
     llm_provider: ?[]const u8 = null,
     llm_url: ?[]const u8 = null,
     llm_model: ?[]const u8 = null,
@@ -78,6 +86,19 @@ const FileConfig = struct {
     embedding_provider: ?[]const u8 = null,
     embedding_url: ?[]const u8 = null,
     embedding_model: ?[]const u8 = null,
+    embedding_api_key: ?[]const u8 = null,
+    reranker_url: ?[]const u8 = null,
+    reranker_model: ?[]const u8 = null,
+    reranker_api_key: ?[]const u8 = null,
+    reranker_timeout_ms: ?u32 = null,
+};
+
+const ProviderRole = enum {
+    answer,
+    extract,
+    entity,
+    pattern,
+    expand,
 };
 
 const ProviderDefaults = struct {
@@ -192,16 +213,40 @@ const ConsolidateCliArgs = struct {
     scope: ScopeCliArgs = .{},
 };
 
+const ParsedCli = struct {
+    config: RuntimeConfig = .{},
+    command_args: []const [:0]const u8 = &.{},
+};
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var config = parseRuntimeConfig(args);
-    const file_config = try loadFileConfig(init.io, init.arena.allocator(), init.environ_map, config.config_path);
+    const arena = init.arena.allocator();
+    const raw_args = try init.minimal.args.toSlice(arena);
+    const exe_arg: ?[]const u8 = if (raw_args.len > 0) raw_args[0] else null;
+
+    var cli_err_msg: ?[]const u8 = null;
+    const parsed_cli = parseCliArgs(arena, raw_args, &cli_err_msg) catch {
+        try printStartupError(init.io, cli_err_msg orelse "invalid command-line arguments");
+        std.process.exit(1);
+    };
+    var config = parsed_cli.config;
+    const cmd_args = parsed_cli.command_args;
+
+    if (config.show_help or cmd_args.len == 0 or std.mem.eql(u8, cmd_args[0], "help")) {
+        try printUsageToStdout(init.io);
+        return;
+    }
+
+    const file_config = loadFileConfig(init.io, arena, init.environ_map, config.config_path) catch |err| {
+        const msg = try std.fmt.allocPrint(arena, "failed to load config file: {s}", .{@errorName(err)});
+        try printStartupError(init.io, msg);
+        std.process.exit(1);
+    };
 
     if (config.db_path == null and build_options.enable_lattice) {
-        config.db_path = init.environ_map.get("QUIPU_DB_PATH");
-        if (config.db_path == null and commandUsesDefaultDb(args, config.command_index)) {
-            config.db_path = try defaultDbPath(init.arena.allocator(), init.environ_map.get("HOME"));
+        config.db_path = init.environ_map.get("QUIPU_DB_PATH") orelse file_config.db_path;
+        if (config.db_path == null and commandUsesDefaultDb(cmd_args)) {
+            config.db_path = try defaultDbPath(arena, init.environ_map.get("HOME"));
         }
     }
 
@@ -215,10 +260,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const socket_path = daemon.resolveSocketPath(
-        init.arena.allocator(),
+        arena,
         init.io,
         config.socket_path,
-        init.environ_map.get("QUIPU_SOCKET_PATH"),
+        init.environ_map.get("QUIPU_SOCKET_PATH") orelse file_config.socket_path,
         config.db_path,
     ) catch |err| {
         if (err == error.NameTooLong) {
@@ -228,7 +273,20 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    const http_address: ?std.Io.net.IpAddress = if (config.http_listen orelse init.environ_map.get("QUIPU_HTTP_LISTEN")) |raw_http|
+    // Launch external Python tools before opening LatticeDB so the parent Zig
+    // process never holds an exclusive file lock while the child runs.
+    if (std.mem.eql(u8, cmd_args[0], "proxy") or std.mem.eql(u8, cmd_args[0], "dashboard")) {
+        const script_rel = if (std.mem.eql(u8, cmd_args[0], "proxy"))
+            "scripts/quipu_proxy.py"
+        else
+            "scripts/quipu_dashboard.py";
+        runPythonTool(init.io, allocator, init.environ_map, exe_arg, script_rel, cmd_args[1..], config.db_path, socket_path) catch {
+            std.process.exit(1);
+        };
+        return;
+    }
+
+    const http_address: ?std.Io.net.IpAddress = if (config.http_listen orelse init.environ_map.get("QUIPU_HTTP_LISTEN") orelse file_config.http_listen) |raw_http|
         daemon.parseHttpAddress(raw_http) catch {
             try printStartupError(init.io, "invalid --http address; expected [HOST:]PORT such as 127.0.0.1:7336");
             std.process.exit(1);
@@ -236,27 +294,59 @@ pub fn main(init: std.process.Init) !void {
     else
         null;
 
-    if (args.len > config.command_index and std.mem.eql(u8, args[config.command_index], "stop")) {
-        try runStopCommand(init.io, allocator, socket_path);
+    if (std.mem.eql(u8, cmd_args[0], "stop")) {
+        runStopCommand(init.io, allocator, socket_path) catch |err| {
+            if (err == error.CliCommandFailed) std.process.exit(1);
+            return err;
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd_args[0], "reindex")) {
+        runReindexCommand(init.io, allocator, init.environ_map, config, file_config, socket_path, cmd_args[1..]) catch |err| {
+            if (err == error.CliCommandFailed) std.process.exit(1);
+            const msg = try std.fmt.allocPrint(arena, "reindex failed: {s}", .{@errorName(err)});
+            try printStartupError(init.io, msg);
+            std.process.exit(1);
+        };
         return;
     }
 
     if (socket_path) |sp| {
-        if (commandCanProxyViaDaemon(args, config.command_index) and daemon.isDaemonAlive(allocator, init.io, sp)) {
-            if (try tryRunViaDaemon(init.io, allocator, args, config.command_index, sp)) return;
+        if (commandCanProxyViaDaemon(cmd_args) and daemon.isDaemonAlive(allocator, init.io, sp)) {
+            const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, sp) catch |err| {
+                if (err == error.CliCommandFailed) std.process.exit(1);
+                return err;
+            };
+            if (proxied) return;
         }
     }
 
     if (build_options.enable_lattice and config.db_path != null) {
-        const lattice_options = try latticeOptionsFromConfig(init.io, init.environ_map, config, file_config);
+        const lattice_options = latticeOptionsFromConfig(init.io, init.environ_map, config, file_config) catch |err| {
+            try reportLatticeConfigError(init.io, err);
+            std.process.exit(1);
+        };
         var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
-        runtime_options.background_workers = backgroundWorkersFromConfig(args, config, init.environ_map);
-        runtime_options.consolidate_updates = consolidateFromConfig(config, init.environ_map);
+        runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
+        runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
         var adapter_state = lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, lattice_options) catch |err| {
-            if (err == error.DatabaseLocked and socket_path != null and commandCanProxyViaDaemon(args, config.command_index)) {
+            if (err == error.DatabaseLocked and socket_path != null and commandCanProxyViaDaemon(cmd_args)) {
                 if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
-                    if (try tryRunViaDaemon(init.io, allocator, args, config.command_index, socket_path.?)) return;
+                    const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, socket_path.?) catch |proxy_err| {
+                        if (proxy_err == error.CliCommandFailed) std.process.exit(1);
+                        return proxy_err;
+                    };
+                    if (proxied) return;
                 }
+            }
+            if (err == error.DatabaseLocked) {
+                try printStartupError(init.io, "database is locked by another process; stop the other process or use 'quipu serve'");
+                std.process.exit(1);
+            }
+            if (err == error.VectorConfigMismatch) {
+                try printStartupError(init.io, "database vector dimensions do not match current embedding settings; run 'quipu reindex' to migrate vectors");
+                std.process.exit(1);
             }
             return err;
         };
@@ -267,18 +357,33 @@ pub fn main(init: std.process.Init) !void {
         health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
         var runtime = runtime_mod.Runtime.initWithNextIdAndOptions(adapter_state.adapter(), health, adapter_state.nextRuntimeId(), runtime_options);
         defer runtime.deinit();
-        try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter(), socket_path, http_address);
+        runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address) catch |err| {
+            if (err == error.CliCommandFailed) std.process.exit(1);
+            return err;
+        };
         return;
     }
 
     var adapter_state = in_memory_storage.InMemoryAdapter.init(allocator);
     defer adapter_state.deinit();
     var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
-    runtime_options.background_workers = backgroundWorkersFromConfig(args, config, init.environ_map);
-    runtime_options.consolidate_updates = consolidateFromConfig(config, init.environ_map);
+    runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
+    runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     var runtime = runtime_mod.Runtime.initWithOptions(adapter_state.adapter(), protocol.Health.default(), runtime_options);
     defer runtime.deinit();
-    try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter(), socket_path, http_address);
+    runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address) catch |err| {
+        if (err == error.CliCommandFailed) std.process.exit(1);
+        return err;
+    };
+}
+
+fn reportLatticeConfigError(io: std.Io, err: anyerror) !void {
+    switch (err) {
+        error.MissingOpenRouterApiKey => try printStartupError(io, "embedding provider 'openrouter' requires OPENROUTER_API_KEY or QUIPU_EMBEDDING_API_KEY"),
+        error.MissingOpenAiApiKey => try printStartupError(io, "embedding provider 'openai' requires OPENAI_API_KEY or QUIPU_EMBEDDING_API_KEY"),
+        error.InvalidEmbeddingProvider => try printStartupError(io, "unsupported --embedding-provider; expected hash, openai, openrouter, or openai-compatible"),
+        else => try printStartupError(io, @errorName(err)),
+    }
 }
 
 fn printStartupError(io: std.Io, message: []const u8) !void {
@@ -289,337 +394,191 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-fn parseRuntimeConfig(args: []const [:0]const u8) RuntimeConfig {
-    var config = RuntimeConfig{};
-    while (config.command_index < args.len) {
-        const arg = args[config.command_index];
-        if (std.mem.eql(u8, arg, "--db")) {
-            if (config.command_index + 1 < args.len) {
-                config.db_path = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--socket")) {
-            if (config.command_index + 1 < args.len) {
-                config.socket_path = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--http")) {
-            if (config.command_index + 1 < args.len) {
-                config.http_listen = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--config")) {
-            if (config.command_index + 1 < args.len) {
-                config.config_path = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-url") or std.mem.eql(u8, arg, "--llm-base-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-api-key")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_api_key = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-temperature")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_temperature = std.fmt.parseFloat(f32, args[config.command_index + 1]) catch null;
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--llm-max-tokens")) {
-            if (config.command_index + 1 < args.len) {
-                config.llm_max_tokens = std.fmt.parseInt(u32, args[config.command_index + 1], 10) catch null;
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--vector-dimensions")) {
-            if (config.command_index + 1 < args.len) {
-                config.vector_dimensions = std.fmt.parseInt(u16, args[config.command_index + 1], 10) catch null;
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--page-size")) {
-            if (config.command_index + 1 < args.len) {
-                config.page_size = std.fmt.parseInt(u32, args[config.command_index + 1], 10) catch null;
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--embedding-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.embedding_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--embedding-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.embedding_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--embedding-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.embedding_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--answer-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.answer_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--answer-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.answer_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--answer-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.answer_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--expand-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.expand_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--expand-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.expand_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--expand-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.expand_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--entity-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.entity_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--entity-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.entity_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--entity-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.entity_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--extract-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.extract_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--extract-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.extract_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--pattern-provider")) {
-            if (config.command_index + 1 < args.len) {
-                config.pattern_provider = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--pattern-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.pattern_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--pattern-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.pattern_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--consolidate")) {
-            if (config.command_index + 1 < args.len) {
-                config.consolidate = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--background")) {
-            if (config.command_index + 1 < args.len) {
-                config.background = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--extract-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.extract_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--reranker-url")) {
-            if (config.command_index + 1 < args.len) {
-                config.reranker_url = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--reranker-model")) {
-            if (config.command_index + 1 < args.len) {
-                config.reranker_model = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--reranker-api-key")) {
-            if (config.command_index + 1 < args.len) {
-                config.reranker_api_key = args[config.command_index + 1];
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        if (std.mem.eql(u8, arg, "--reranker-timeout-ms")) {
-            if (config.command_index + 1 < args.len) {
-                config.reranker_timeout_ms = std.fmt.parseInt(u32, args[config.command_index + 1], 10) catch null;
-                config.command_index += 2;
-                continue;
-            }
-            config.command_index += 1;
-            break;
-        }
-        break;
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n";
+
+fn printUsageToStdout(io: std.Io) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+    try stdout.print("{s}", .{usage_text});
+}
+
+fn requireFlagValue(
+    allocator: std.mem.Allocator,
+    args: []const [:0]const u8,
+    index: *usize,
+    flag: []const u8,
+    err_out: *?[]const u8,
+) ![]const u8 {
+    if (index.* + 1 >= args.len) {
+        err_out.* = try std.fmt.allocPrint(allocator, "option '{s}' requires a value", .{flag});
+        return error.InvalidCliArgs;
     }
-    return config;
+    index.* += 1;
+    return args[index.*];
+}
+
+fn validateSwitchValue(allocator: std.mem.Allocator, flag: []const u8, val: []const u8, err_out: *?[]const u8) ![]const u8 {
+    if (parseSwitchSetting(val) == null) {
+        err_out.* = try std.fmt.allocPrint(allocator, "invalid {s} value '{s}'; expected on or off", .{ flag, val });
+        return error.InvalidCliArgs;
+    }
+    return val;
+}
+
+/// Parses global flags anywhere on the command line (before or after the
+/// subcommand) and collects remaining positional/subcommand tokens into
+/// `command_args`.
+fn parseCliArgs(
+    allocator: std.mem.Allocator,
+    args: []const [:0]const u8,
+    err_out: *?[]const u8,
+) !ParsedCli {
+    var config = RuntimeConfig{};
+    var command_args = std.ArrayList([:0]const u8).empty;
+    errdefer command_args.deinit(allocator);
+
+    var i: usize = if (args.len > 0) 1 else 0;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (command_args.items.len == 0 and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
+            config.show_help = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--db")) {
+            config.db_path = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--socket")) {
+            config.socket_path = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--http")) {
+            config.http_listen = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            config.config_path = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--llm-provider")) {
+            config.llm_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--llm-url") or std.mem.eql(u8, arg, "--llm-base-url")) {
+            config.llm_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--llm-model")) {
+            config.llm_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--llm-api-key")) {
+            config.llm_api_key = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--llm-temperature")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseFloat(f32, raw) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --llm-temperature value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (!std.math.isFinite(val) or val < 0) {
+                err_out.* = try std.fmt.allocPrint(allocator, "--llm-temperature must be a non-negative finite number, got '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            }
+            config.llm_temperature = val;
+        } else if (std.mem.eql(u8, arg, "--llm-max-tokens")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseInt(u32, raw, 10) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --llm-max-tokens value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (val == 0) {
+                err_out.* = "--llm-max-tokens must be positive";
+                return error.InvalidCliArgs;
+            }
+            config.llm_max_tokens = val;
+        } else if (std.mem.eql(u8, arg, "--vector-dimensions")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseInt(u16, raw, 10) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --vector-dimensions value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (val == 0 or val > 4096) {
+                err_out.* = "--vector-dimensions must be between 1 and 4096";
+                return error.InvalidCliArgs;
+            }
+            config.vector_dimensions = val;
+        } else if (std.mem.eql(u8, arg, "--page-size")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseInt(u32, raw, 10) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --page-size value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (val < 512) {
+                err_out.* = "--page-size must be at least 512";
+                return error.InvalidCliArgs;
+            }
+            config.page_size = val;
+        } else if (std.mem.eql(u8, arg, "--embedding-provider")) {
+            config.embedding_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--embedding-url")) {
+            config.embedding_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--embedding-model")) {
+            config.embedding_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--embedding-api-key")) {
+            config.embedding_api_key = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--answer-provider")) {
+            config.answer_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--answer-url")) {
+            config.answer_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--answer-model")) {
+            config.answer_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--expand-provider")) {
+            config.expand_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--expand-url")) {
+            config.expand_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--expand-model")) {
+            config.expand_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--entity-provider")) {
+            config.entity_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--entity-url")) {
+            config.entity_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--entity-model")) {
+            config.entity_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--extract-provider")) {
+            config.extract_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--extract-url")) {
+            config.extract_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--extract-model")) {
+            config.extract_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--pattern-provider")) {
+            config.pattern_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--pattern-url")) {
+            config.pattern_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--pattern-model")) {
+            config.pattern_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--consolidate")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            config.consolidate = try validateSwitchValue(allocator, arg, raw, err_out);
+        } else if (std.mem.eql(u8, arg, "--background")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            config.background = try validateSwitchValue(allocator, arg, raw, err_out);
+        } else if (std.mem.eql(u8, arg, "--reranker-url")) {
+            config.reranker_url = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--reranker-model")) {
+            config.reranker_model = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--reranker-api-key")) {
+            config.reranker_api_key = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--reranker-timeout-ms")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseInt(u32, raw, 10) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --reranker-timeout-ms value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (val == 0) {
+                err_out.* = "--reranker-timeout-ms must be positive";
+                return error.InvalidCliArgs;
+            }
+            config.reranker_timeout_ms = val;
+        } else if (command_args.items.len == 0 and std.mem.startsWith(u8, arg, "-")) {
+            err_out.* = try std.fmt.allocPrint(allocator, "unknown option '{s}'", .{arg});
+            return error.InvalidCliArgs;
+        } else {
+            try command_args.append(allocator, args[i]);
+        }
+    }
+
+    return .{
+        .config = config,
+        .command_args = try command_args.toOwnedSlice(allocator),
+    };
 }
 
 fn loadFileConfig(
@@ -672,9 +631,24 @@ fn parseFileConfig(
             }
             continue;
         }
+        if (indent == 0) {
+            section = "";
+        }
         const value = try yamlScalar(allocator, environ_map, raw_value);
         if (value == null) continue;
-        if ((std.mem.eql(u8, section, "llm") and indent >= 2) or
+        if (indent == 0) {
+            if (std.mem.eql(u8, key, "db") or std.mem.eql(u8, key, "db_path") or std.mem.eql(u8, key, "dbPath")) config.db_path = value.?;
+            if (std.mem.eql(u8, key, "socket") or std.mem.eql(u8, key, "socket_path") or std.mem.eql(u8, key, "socketPath")) config.socket_path = value.?;
+            if (std.mem.eql(u8, key, "http") or std.mem.eql(u8, key, "http_listen") or std.mem.eql(u8, key, "httpListen")) config.http_listen = value.?;
+            if (std.mem.eql(u8, key, "background")) config.background = value.?;
+            if (std.mem.eql(u8, key, "consolidate")) config.consolidate = value.?;
+            if (std.mem.eql(u8, key, "vector_dimensions") or std.mem.eql(u8, key, "vectorDimensions")) {
+                config.vector_dimensions = std.fmt.parseInt(u16, value.?, 10) catch null;
+            }
+            if (std.mem.eql(u8, key, "page_size") or std.mem.eql(u8, key, "pageSize")) {
+                config.page_size = std.fmt.parseInt(u32, value.?, 10) catch null;
+            }
+        } else if ((std.mem.eql(u8, section, "llm") and indent >= 2) or
             (std.mem.eql(u8, section, "providers.primary") and indent >= 4))
         {
             if (std.mem.eql(u8, key, "provider") or std.mem.eql(u8, key, "service")) config.llm_provider = value.?;
@@ -686,7 +660,18 @@ fn parseFileConfig(
         } else if (std.mem.eql(u8, section, "embedding") and indent >= 2) {
             if (std.mem.eql(u8, key, "provider") or std.mem.eql(u8, key, "service")) config.embedding_provider = value.?;
             if (std.mem.eql(u8, key, "model")) config.embedding_model = value.?;
+            if (std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "apiKey")) config.embedding_api_key = value.?;
             if (std.mem.eql(u8, key, "base_url") or std.mem.eql(u8, key, "baseUrl") or std.mem.eql(u8, key, "url")) config.embedding_url = value.?;
+            if (std.mem.eql(u8, key, "dimensions") or std.mem.eql(u8, key, "vector_dimensions") or std.mem.eql(u8, key, "vectorDimensions")) {
+                config.vector_dimensions = std.fmt.parseInt(u16, value.?, 10) catch config.vector_dimensions;
+            }
+        } else if (std.mem.eql(u8, section, "reranker") and indent >= 2) {
+            if (std.mem.eql(u8, key, "url") or std.mem.eql(u8, key, "base_url") or std.mem.eql(u8, key, "baseUrl")) config.reranker_url = value.?;
+            if (std.mem.eql(u8, key, "model")) config.reranker_model = value.?;
+            if (std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "apiKey")) config.reranker_api_key = value.?;
+            if (std.mem.eql(u8, key, "timeout_ms") or std.mem.eql(u8, key, "timeoutMs")) {
+                config.reranker_timeout_ms = std.fmt.parseInt(u32, value.?, 10) catch null;
+            }
         }
     }
     return config;
@@ -713,37 +698,62 @@ fn latticeOptionsFromConfig(io: std.Io, environ_map: *std.process.Environ.Map, c
     if (comptime !build_options.enable_lattice) {
         return .{};
     }
-    const provider_name = config.embedding_provider orelse environ_map.get("QUIPU_EMBEDDING_PROVIDER") orelse file_config.embedding_provider orelse "hash";
+    const provider_name = config.embedding_provider orelse
+        environ_map.get("QUIPU_EMBEDDING_PROVIDER") orelse
+        file_config.embedding_provider orelse
+        "hash";
     const provider = try parseEmbeddingProvider(provider_name);
-    const hosted_openai_embeddings = provider == .openai_compatible and
-        (isProviderName(provider_name, "openrouter") or isProviderName(provider_name, "openai"));
+    const is_openrouter = isProviderName(provider_name, "openrouter");
+    const is_openai = isProviderName(provider_name, "openai");
+    const hosted_openai_embeddings = provider == .openai_compatible and (is_openrouter or is_openai);
     const configured_dimensions = config.vector_dimensions orelse
         envU16(environ_map, "QUIPU_VECTOR_DIMENSIONS") orelse
-        envU16(environ_map, "OPENROUTER_EMBEDDING_DIMENSIONS");
+        (if (is_openrouter) envU16(environ_map, "OPENROUTER_EMBEDDING_DIMENSIONS") else null) orelse
+        (if (is_openai) envU16(environ_map, "OPENAI_EMBEDDING_DIMENSIONS") else null) orelse
+        file_config.vector_dimensions;
     // Hosted models default to their native width; ask the provider to shorten
     // vectors only when a width was configured.
     const vector_dimensions = configured_dimensions orelse
         if (hosted_openai_embeddings) default_hosted_embedding_dimensions else @as(u16, 128);
     const requested_page_size = config.page_size orelse
         envU32(environ_map, "QUIPU_LATTICE_PAGE_SIZE") orelse
+        file_config.page_size orelse
         @as(u32, 4096);
     const page_size = normalizePageSize(@max(requested_page_size, pageSizeForVectorDimensions(vector_dimensions)));
     const embedding_model = config.embedding_model orelse
         environ_map.get("QUIPU_EMBEDDING_MODEL") orelse
-        environ_map.get("OPENROUTER_EMBEDDING_MODEL") orelse
+        (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_MODEL") else null) orelse
+        (if (is_openai) environ_map.get("OPENAI_EMBEDDING_MODEL") else null) orelse
         file_config.embedding_model orelse
-        if (provider == .openai_compatible and isProviderName(provider_name, "openrouter"))
+        if (provider == .openai_compatible and is_openrouter)
             "openai/text-embedding-3-small"
+        else if (provider == .openai_compatible and (is_openai or isProviderName(provider_name, "openai-compatible") or isProviderName(provider_name, "http")))
+            "text-embedding-3-small"
         else
             "lattice_hash_embed";
     const embedding_url = config.embedding_url orelse
         environ_map.get("QUIPU_EMBEDDING_URL") orelse
-        environ_map.get("OPENROUTER_EMBEDDING_URL") orelse
+        (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_URL") else null) orelse
+        (if (is_openai) environ_map.get("OPENAI_EMBEDDING_URL") else null) orelse
         file_config.embedding_url orelse
-        "https://openrouter.ai/api/v1/embeddings";
-    const embedding_api_key = environ_map.get("QUIPU_EMBEDDING_API_KEY") orelse environ_map.get("OPENROUTER_API_KEY");
-    if (provider == .openai_compatible and isProviderName(provider_name, "openrouter") and embedding_api_key == null) {
+        if (provider == .openai_compatible and is_openai)
+            "https://api.openai.com/v1/embeddings"
+        else
+            "https://openrouter.ai/api/v1/embeddings";
+    const embedding_api_key = config.embedding_api_key orelse
+        environ_map.get("QUIPU_EMBEDDING_API_KEY") orelse
+        file_config.embedding_api_key orelse
+        if (is_openai)
+            environ_map.get("OPENAI_API_KEY")
+        else if (is_openrouter)
+            environ_map.get("OPENROUTER_API_KEY")
+        else
+            (environ_map.get("OPENAI_API_KEY") orelse environ_map.get("OPENROUTER_API_KEY"));
+    if (provider == .openai_compatible and is_openrouter and embedding_api_key == null) {
         return error.MissingOpenRouterApiKey;
+    }
+    if (provider == .openai_compatible and is_openai and embedding_api_key == null) {
+        return error.MissingOpenAiApiKey;
     }
     return .{
         .io = io,
@@ -765,12 +775,14 @@ fn runtimeOptionsFromConfig(
     config: RuntimeConfig,
     file_config: FileConfig,
 ) runtime_mod.RuntimeOptions {
+    var ollama_probe_cache: ?bool = null;
     return .{
         .io = io,
         .answer_provider = providerEndpointFromConfig(
             allocator,
             io,
             environ_map,
+            .answer,
             config.answer_provider,
             config.answer_url,
             config.answer_model,
@@ -781,29 +793,17 @@ fn runtimeOptionsFromConfig(
             "QUIPU_ANSWER_MODEL",
             "OPENROUTER_ANSWER_MODEL",
             "openai/gpt-4o",
+            &ollama_probe_cache,
         ),
-        .expansion_provider = expansionEndpointFromConfig(allocator, io, environ_map, config, file_config),
-        .entity_provider = providerEndpointFromConfig(
-            allocator,
-            io,
-            environ_map,
-            config.entity_provider,
-            config.entity_url,
-            config.entity_model,
-            config,
-            file_config,
-            "QUIPU_ENTITY_PROVIDER",
-            "QUIPU_ENTITY_URL",
-            "QUIPU_ENTITY_MODEL",
-            "OPENROUTER_ENTITY_MODEL",
-            "openai/gpt-4o-mini",
-        ),
+        .expansion_provider = expansionEndpointFromConfig(allocator, io, environ_map, config, file_config, &ollama_probe_cache),
+        .entity_provider = entityEndpointFromConfig(allocator, io, environ_map, config, file_config, &ollama_probe_cache),
         // LLM fact extraction (`quipu jobs run extract`); falls back to the
-        // shared --llm-* settings like the answer and entity providers.
+        // shared --llm-* settings like the answer provider.
         .extract_provider = providerEndpointFromConfig(
             allocator,
             io,
             environ_map,
+            .extract,
             config.extract_provider,
             config.extract_url,
             config.extract_model,
@@ -814,10 +814,42 @@ fn runtimeOptionsFromConfig(
             "QUIPU_EXTRACT_MODEL",
             "OPENROUTER_EXTRACT_MODEL",
             "openai/gpt-4o-mini",
+            &ollama_probe_cache,
         ),
-        .pattern_provider = patternEndpointFromConfig(allocator, io, environ_map, config, file_config),
-        .reranker = rerankerEndpointFromConfig(environ_map, config),
+        .pattern_provider = patternEndpointFromConfig(allocator, io, environ_map, config, file_config, &ollama_probe_cache),
+        .reranker = rerankerEndpointFromConfig(environ_map, config, file_config),
     };
+}
+
+fn entityEndpointFromConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *std.process.Environ.Map,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    ollama_probe_cache: *?bool,
+) providers.ProviderEndpoint {
+    const provider = config.entity_provider orelse environ_map.get("QUIPU_ENTITY_PROVIDER");
+    const url = config.entity_url orelse environ_map.get("QUIPU_ENTITY_URL");
+    const model = config.entity_model orelse environ_map.get("QUIPU_ENTITY_MODEL");
+    if (provider == null and url == null and model == null) return .{};
+    return providerEndpointFromConfig(
+        allocator,
+        io,
+        environ_map,
+        .entity,
+        provider,
+        url,
+        model,
+        config,
+        file_config,
+        "QUIPU_ENTITY_PROVIDER",
+        "QUIPU_ENTITY_URL",
+        "QUIPU_ENTITY_MODEL",
+        "OPENROUTER_ENTITY_MODEL",
+        "openai/gpt-4o-mini",
+        ollama_probe_cache,
+    );
 }
 
 /// The provider for pattern jobs. With no `--pattern-*` flag or
@@ -830,6 +862,7 @@ fn patternEndpointFromConfig(
     environ_map: *std.process.Environ.Map,
     config: RuntimeConfig,
     file_config: FileConfig,
+    ollama_probe_cache: *?bool,
 ) providers.ProviderEndpoint {
     const provider = config.pattern_provider orelse environ_map.get("QUIPU_PATTERN_PROVIDER");
     const url = config.pattern_url orelse environ_map.get("QUIPU_PATTERN_URL");
@@ -840,6 +873,7 @@ fn patternEndpointFromConfig(
         allocator,
         io,
         environ_map,
+        .pattern,
         provider orelse config.extract_provider orelse environ_map.get("QUIPU_EXTRACT_PROVIDER"),
         url orelse if (same_provider) config.extract_url orelse environ_map.get("QUIPU_EXTRACT_URL") else null,
         model orelse if (same_provider) config.extract_model orelse environ_map.get("QUIPU_EXTRACT_MODEL") else null,
@@ -850,6 +884,7 @@ fn patternEndpointFromConfig(
         "QUIPU_PATTERN_MODEL",
         "OPENROUTER_PATTERN_MODEL",
         "openai/gpt-4o",
+        ollama_probe_cache,
     );
 }
 
@@ -863,6 +898,7 @@ fn expansionEndpointFromConfig(
     environ_map: *std.process.Environ.Map,
     config: RuntimeConfig,
     file_config: FileConfig,
+    ollama_probe_cache: *?bool,
 ) providers.ProviderEndpoint {
     const provider = config.expand_provider orelse environ_map.get("QUIPU_EXPAND_PROVIDER");
     const url = config.expand_url orelse environ_map.get("QUIPU_EXPAND_URL");
@@ -873,6 +909,7 @@ fn expansionEndpointFromConfig(
         allocator,
         io,
         environ_map,
+        .expand,
         provider orelse config.answer_provider orelse environ_map.get("QUIPU_ANSWER_PROVIDER"),
         url orelse if (same_provider) config.answer_url orelse environ_map.get("QUIPU_ANSWER_URL") else null,
         model orelse if (same_provider) config.answer_model orelse environ_map.get("QUIPU_ANSWER_MODEL") else null,
@@ -883,23 +920,25 @@ fn expansionEndpointFromConfig(
         "QUIPU_EXPAND_MODEL",
         "OPENROUTER_EXPAND_MODEL",
         "openai/gpt-4o-mini",
+        ollama_probe_cache,
     );
 }
 
 /// The optional cross-encoder reranker: a Cohere/Jina-compatible `/rerank`
 /// endpoint, off unless `--reranker-url` or `QUIPU_RERANKER_URL` is set. The
 /// API key, when present, is sent as a Bearer token.
-fn rerankerEndpointFromConfig(environ_map: *std.process.Environ.Map, config: RuntimeConfig) providers.ProviderEndpoint {
-    const url = config.reranker_url orelse environ_map.get("QUIPU_RERANKER_URL") orelse return .{};
+fn rerankerEndpointFromConfig(environ_map: *std.process.Environ.Map, config: RuntimeConfig, file_config: FileConfig) providers.ProviderEndpoint {
+    const url = config.reranker_url orelse environ_map.get("QUIPU_RERANKER_URL") orelse file_config.reranker_url orelse return .{};
     if (url.len == 0) return .{};
     return .{
         .kind = .http,
         .name = "reranker",
         .url = url,
-        .model = config.reranker_model orelse environ_map.get("QUIPU_RERANKER_MODEL"),
-        .api_key = config.reranker_api_key orelse environ_map.get("QUIPU_RERANKER_API_KEY"),
+        .model = config.reranker_model orelse environ_map.get("QUIPU_RERANKER_MODEL") orelse file_config.reranker_model,
+        .api_key = config.reranker_api_key orelse environ_map.get("QUIPU_RERANKER_API_KEY") orelse file_config.reranker_api_key,
         .timeout_ms = config.reranker_timeout_ms orelse
             envU32(environ_map, "QUIPU_RERANKER_TIMEOUT_MS") orelse
+            file_config.reranker_timeout_ms orelse
             default_reranker_timeout_ms,
     };
 }
@@ -908,6 +947,7 @@ fn providerEndpointFromConfig(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *std.process.Environ.Map,
+    role: ProviderRole,
     cli_provider: ?[]const u8,
     cli_url: ?[]const u8,
     cli_model: ?[]const u8,
@@ -918,14 +958,19 @@ fn providerEndpointFromConfig(
     model_env: []const u8,
     openrouter_model_env: []const u8,
     default_model: []const u8,
+    ollama_probe_cache: *?bool,
 ) providers.ProviderEndpoint {
     const provider_name = cli_provider orelse
         config.llm_provider orelse
         environ_map.get(provider_env) orelse
         environ_map.get("QUIPU_LLM_PROVIDER") orelse
         file_config.llm_provider orelse
-        detectProviderFromEnv(environ_map) orelse
-        if (ollamaAvailable(allocator, io)) "ollama" else "none";
+        detectProviderFromEnv(environ_map) orelse blk: {
+        if (ollama_probe_cache.* == null) {
+            ollama_probe_cache.* = ollamaAvailable(allocator, io);
+        }
+        break :blk if (ollama_probe_cache.*.?) "ollama" else "none";
+    };
     if (isProviderName(provider_name, "none") or isProviderName(provider_name, "off") or isProviderName(provider_name, "disabled")) {
         return .{ .kind = .none, .name = "none" };
     }
@@ -945,16 +990,22 @@ fn providerEndpointFromConfig(
         config.llm_model orelse
         environ_map.get(model_env) orelse
         environ_map.get("QUIPU_LLM_MODEL") orelse
-        environ_map.get(openrouter_model_env) orelse
-        providerSpecificModelEnv(environ_map, provider_name) orelse
+        (if (isProviderName(defaults.name, "openrouter")) environ_map.get(openrouter_model_env) else null) orelse
+        providerSpecificModelEnv(environ_map, provider_name, role) orelse
         file_config.llm_model orelse
         defaults.model;
+    const provider_api_key: ?[]const u8 = if (isProviderName(defaults.name, "google"))
+        (environ_map.get("GOOGLE_API_KEY") orelse environ_map.get("GEMINI_API_KEY"))
+    else if (defaults.api_key_env) |key|
+        environ_map.get(key)
+    else
+        null;
     const api_key = config.llm_api_key orelse
         environ_map.get("QUIPU_LLM_API_KEY") orelse
         environ_map.get("QUIPU_MODEL_API_KEY") orelse
-        environ_map.get("QUIPU_OPENROUTER_API_KEY") orelse
-        if (defaults.api_key_env) |key| environ_map.get(key) else null orelse
-            file_config.llm_api_key;
+        (if (isProviderName(defaults.name, "openrouter")) environ_map.get("QUIPU_OPENROUTER_API_KEY") else null) orelse
+        provider_api_key orelse
+        file_config.llm_api_key;
     return .{
         .kind = .http,
         .name = defaults.name,
@@ -1073,6 +1124,7 @@ fn detectProviderFromEnv(environ_map: *std.process.Environ.Map) ?[]const u8 {
     if (environ_map.get("OPENROUTER_API_KEY") != null) return "openrouter";
     if (environ_map.get("AZURE_OPENAI_API_KEY") != null) return "azure";
     if (environ_map.get("GROQ_API_KEY") != null) return "groq";
+    if (environ_map.get("TOGETHER_API_KEY") != null) return "together";
     if (environ_map.get("MISTRAL_API_KEY") != null) return "mistral";
     if (environ_map.get("DEEPSEEK_API_KEY") != null) return "deepseek";
     if (environ_map.get("MOONSHOT_API_KEY") != null) return "kimi";
@@ -1096,23 +1148,30 @@ fn providerSpecificUrlEnv(environ_map: *std.process.Environ.Map, provider_name: 
     return environ_map.get("QUIPU_LLM_BASE_URL");
 }
 
-fn providerSpecificModelEnv(environ_map: *std.process.Environ.Map, provider_name: []const u8) ?[]const u8 {
-    if (isProviderName(provider_name, "openai")) return environ_map.get("OPENAI_ANSWER_MODEL") orelse environ_map.get("OPENAI_MODEL");
-    if (isProviderName(provider_name, "anthropic")) return environ_map.get("ANTHROPIC_ANSWER_MODEL") orelse environ_map.get("ANTHROPIC_MODEL");
-    if (isProviderName(provider_name, "google") or isProviderName(provider_name, "gemini")) return environ_map.get("GOOGLE_ANSWER_MODEL") orelse environ_map.get("GOOGLE_MODEL") orelse environ_map.get("GEMINI_MODEL");
-    if (isProviderName(provider_name, "openrouter")) return environ_map.get("OPENROUTER_ANSWER_MODEL") orelse environ_map.get("OPENROUTER_MODEL");
-    if (isProviderName(provider_name, "azure") or isProviderName(provider_name, "azure-openai")) return environ_map.get("AZURE_OPENAI_ANSWER_MODEL") orelse environ_map.get("AZURE_OPENAI_DEPLOYMENT");
-    if (isProviderName(provider_name, "groq")) return environ_map.get("GROQ_ANSWER_MODEL") orelse environ_map.get("GROQ_MODEL");
-    if (isProviderName(provider_name, "ollama")) return environ_map.get("OLLAMA_ANSWER_MODEL") orelse environ_map.get("OLLAMA_MODEL");
-    if (isProviderName(provider_name, "together")) return environ_map.get("TOGETHER_ANSWER_MODEL") orelse environ_map.get("TOGETHER_MODEL");
-    if (isProviderName(provider_name, "mistral")) return environ_map.get("MISTRAL_ANSWER_MODEL") orelse environ_map.get("MISTRAL_MODEL");
-    if (isProviderName(provider_name, "deepseek")) return environ_map.get("DEEPSEEK_ANSWER_MODEL") orelse environ_map.get("DEEPSEEK_MODEL");
-    if (isProviderName(provider_name, "kimi") or isProviderName(provider_name, "moonshot")) return environ_map.get("MOONSHOT_ANSWER_MODEL") orelse environ_map.get("MOONSHOT_MODEL");
-    if (isProviderName(provider_name, "cohere")) return environ_map.get("COHERE_ANSWER_MODEL") orelse environ_map.get("COHERE_MODEL");
+fn providerSpecificModelEnv(environ_map: *std.process.Environ.Map, provider_name: []const u8, role: ProviderRole) ?[]const u8 {
+    const answer_role = role == .answer;
+    const extract_role = role == .extract;
+    if (isProviderName(provider_name, "openai")) return (if (answer_role) environ_map.get("OPENAI_ANSWER_MODEL") else if (extract_role) environ_map.get("OPENAI_EXTRACT_MODEL") else null) orelse environ_map.get("OPENAI_MODEL");
+    if (isProviderName(provider_name, "anthropic")) return (if (answer_role) environ_map.get("ANTHROPIC_ANSWER_MODEL") else if (extract_role) environ_map.get("ANTHROPIC_EXTRACT_MODEL") else null) orelse environ_map.get("ANTHROPIC_MODEL");
+    if (isProviderName(provider_name, "google") or isProviderName(provider_name, "gemini")) return (if (answer_role) environ_map.get("GOOGLE_ANSWER_MODEL") else if (extract_role) environ_map.get("GOOGLE_EXTRACT_MODEL") else null) orelse environ_map.get("GOOGLE_MODEL") orelse environ_map.get("GEMINI_MODEL");
+    if (isProviderName(provider_name, "openrouter")) return (if (answer_role) environ_map.get("OPENROUTER_ANSWER_MODEL") else if (extract_role) environ_map.get("OPENROUTER_EXTRACT_MODEL") else null) orelse environ_map.get("OPENROUTER_MODEL");
+    if (isProviderName(provider_name, "azure") or isProviderName(provider_name, "azure-openai")) return (if (answer_role) environ_map.get("AZURE_OPENAI_ANSWER_MODEL") else if (extract_role) environ_map.get("AZURE_OPENAI_EXTRACT_MODEL") else null) orelse environ_map.get("AZURE_OPENAI_DEPLOYMENT");
+    if (isProviderName(provider_name, "groq")) return (if (answer_role) environ_map.get("GROQ_ANSWER_MODEL") else if (extract_role) environ_map.get("GROQ_EXTRACT_MODEL") else null) orelse environ_map.get("GROQ_MODEL");
+    if (isProviderName(provider_name, "ollama")) return (if (answer_role) environ_map.get("OLLAMA_ANSWER_MODEL") else if (extract_role) environ_map.get("OLLAMA_EXTRACT_MODEL") else null) orelse environ_map.get("OLLAMA_MODEL");
+    if (isProviderName(provider_name, "together")) return (if (answer_role) environ_map.get("TOGETHER_ANSWER_MODEL") else if (extract_role) environ_map.get("TOGETHER_EXTRACT_MODEL") else null) orelse environ_map.get("TOGETHER_MODEL");
+    if (isProviderName(provider_name, "mistral")) return (if (answer_role) environ_map.get("MISTRAL_ANSWER_MODEL") else if (extract_role) environ_map.get("MISTRAL_EXTRACT_MODEL") else null) orelse environ_map.get("MISTRAL_MODEL");
+    if (isProviderName(provider_name, "deepseek")) return (if (answer_role) environ_map.get("DEEPSEEK_ANSWER_MODEL") else if (extract_role) environ_map.get("DEEPSEEK_EXTRACT_MODEL") else null) orelse environ_map.get("DEEPSEEK_MODEL");
+    if (isProviderName(provider_name, "kimi") or isProviderName(provider_name, "moonshot")) return (if (answer_role) environ_map.get("MOONSHOT_ANSWER_MODEL") else if (extract_role) environ_map.get("MOONSHOT_EXTRACT_MODEL") else null) orelse environ_map.get("MOONSHOT_MODEL");
+    if (isProviderName(provider_name, "cohere")) return (if (answer_role) environ_map.get("COHERE_ANSWER_MODEL") else if (extract_role) environ_map.get("COHERE_EXTRACT_MODEL") else null) orelse environ_map.get("COHERE_MODEL");
     return null;
 }
 
-fn ollamaAvailable(allocator: std.mem.Allocator, io: std.Io) bool {
+const OllamaProbeOutcome = union(enum) {
+    available: bool,
+    deadline: std.Io.Cancelable!void,
+};
+
+fn ollamaProbeOnce(allocator: std.mem.Allocator, io: std.Io) bool {
     var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
     var response_body: std.Io.Writer.Allocating = .init(allocator);
@@ -1124,6 +1183,19 @@ fn ollamaAvailable(allocator: std.mem.Allocator, io: std.Io) bool {
         .headers = .{ .user_agent = .{ .override = "quipu/0.1.0" } },
     }) catch return false;
     return result.status.class() == .success;
+}
+
+fn ollamaAvailable(allocator: std.mem.Allocator, io: std.Io) bool {
+    var buffer: [2]OllamaProbeOutcome = undefined;
+    var select = std.Io.Select(OllamaProbeOutcome).init(io, &buffer);
+    defer while (select.cancel()) |_| {};
+    select.concurrent(.available, ollamaProbeOnce, .{ allocator, io }) catch
+        return ollamaProbeOnce(allocator, io);
+    select.concurrent(.deadline, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(250), .awake }) catch {};
+    return switch (select.await() catch return false) {
+        .available => |ok| ok,
+        .deadline => false,
+    };
 }
 
 fn parseEmbeddingProvider(provider: []const u8) !LatticeEmbeddingProviderKind {
@@ -1157,31 +1229,64 @@ fn envF32(environ_map: *std.process.Environ.Map, key: []const u8) ?f32 {
     return std.fmt.parseFloat(f32, value) catch null;
 }
 
-/// Whether this invocation drains long-term jobs in the background. Only a
-/// serving daemon does, and only when asked with `--background on` or
-/// `QUIPU_BACKGROUND=on`: the worker sends stored messages to the extract
-/// model on its own, and that model may have been picked up from an API key
-/// in the environment, so starting a daemon must not be enough to begin it.
-fn backgroundWorkersFromConfig(args: []const [:0]const u8, config: RuntimeConfig, environ_map: *std.process.Environ.Map) bool {
-    if (args.len <= config.command_index) return false;
-    const command = args[config.command_index];
-    if (!std.mem.eql(u8, command, "serve") and !std.mem.eql(u8, command, "serve-stdio")) return false;
-    return switchIsOn(config.background orelse environ_map.get("QUIPU_BACKGROUND"));
+/// Whether this invocation drains long-term jobs in the background.
+/// Standalone `quipu serve` enables background workers automatically whenever
+/// an HTTP extract provider is configured unless explicitly set to `off`;
+/// `quipu serve-stdio` stays opt-in (`--background on` or `QUIPU_BACKGROUND=on`).
+fn backgroundWorkersFromConfig(
+    cmd_args: []const [:0]const u8,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    environ_map: *std.process.Environ.Map,
+    extract_provider: providers.ProviderEndpoint,
+) bool {
+    if (cmd_args.len == 0) return false;
+    const command = cmd_args[0];
+    const is_serve = std.mem.eql(u8, command, "serve");
+    const is_serve_stdio = std.mem.eql(u8, command, "serve-stdio");
+    if (!is_serve and !is_serve_stdio) return false;
+    if (parseSwitchSetting(config.background orelse environ_map.get("QUIPU_BACKGROUND") orelse file_config.background)) |explicit| {
+        return explicit;
+    }
+    return is_serve and extract_provider.kind == .http;
 }
 
-/// `--consolidate on` or `QUIPU_CONSOLIDATE=on`: extraction queues a
-/// `consolidate` job for each conversation's claims. Off by default; the
-/// jobs cost one more model call per conversation.
-fn consolidateFromConfig(config: RuntimeConfig, environ_map: *std.process.Environ.Map) bool {
-    return switchIsOn(config.consolidate orelse environ_map.get("QUIPU_CONSOLIDATE"));
+/// `--consolidate on|off` or `QUIPU_CONSOLIDATE=on|off`. Standalone `quipu serve`
+/// enables consolidation automatically when an HTTP extract provider is
+/// configured unless explicitly turned off.
+fn consolidateFromConfig(
+    cmd_args: []const [:0]const u8,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    environ_map: *std.process.Environ.Map,
+    extract_provider: providers.ProviderEndpoint,
+) bool {
+    if (parseSwitchSetting(config.consolidate orelse environ_map.get("QUIPU_CONSOLIDATE") orelse file_config.consolidate)) |explicit| {
+        return explicit;
+    }
+    if (cmd_args.len > 0 and std.mem.eql(u8, cmd_args[0], "serve") and extract_provider.kind == .http) {
+        return true;
+    }
+    return false;
 }
 
-fn switchIsOn(setting: ?[]const u8) bool {
-    const value = setting orelse return false;
-    return std.ascii.eqlIgnoreCase(value, "on") or
+fn parseSwitchSetting(setting: ?[]const u8) ?bool {
+    const value = setting orelse return null;
+    if (std.ascii.eqlIgnoreCase(value, "on") or
         std.ascii.eqlIgnoreCase(value, "1") or
         std.ascii.eqlIgnoreCase(value, "true") or
-        std.ascii.eqlIgnoreCase(value, "yes");
+        std.ascii.eqlIgnoreCase(value, "yes"))
+    {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(value, "off") or
+        std.ascii.eqlIgnoreCase(value, "0") or
+        std.ascii.eqlIgnoreCase(value, "false") or
+        std.ascii.eqlIgnoreCase(value, "no"))
+    {
+        return false;
+    }
+    return null;
 }
 
 fn wallClockMs(io: std.Io) i64 {
@@ -1212,19 +1317,28 @@ fn normalizePageSize(minimum: u32) u32 {
 fn runCommand(
     io: std.Io,
     allocator: std.mem.Allocator,
-    args: []const [:0]const u8,
-    command_index: usize,
+    cmd_args: []const [:0]const u8,
+    config: RuntimeConfig,
     runtime: *runtime_mod.Runtime,
     store: storage.Adapter,
     socket_path: ?[]const u8,
     http_address: ?std.Io.net.IpAddress,
 ) !void {
+    _ = config;
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
     defer stdout.flush() catch {};
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "init")) {
+    if (cmd_args.len == 0) {
+        try stdout.print("{s}", .{usage_text});
+        return;
+    }
+    const command = cmd_args[0];
+    const sub_args = cmd_args[1..];
+
+    if (std.mem.eql(u8, command, "init")) {
+        if (sub_args.len != 0) return printCliError(stdout, allocator, "init takes no positional arguments");
         try schema.ensure(allocator, store);
         const response = try stringifyAlloc(allocator, .{
             .status = "ok",
@@ -1236,7 +1350,7 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "quickstart")) {
+    if (std.mem.eql(u8, command, "quickstart")) {
         try schema.ensure(allocator, store);
         const remember_request =
             \\{"jsonrpc":"2.0","id":"quickstart_remember","method":"memory.remember","params":{"sessionId":"quickstart","scope":{"projectId":"repo:quipu-quickstart"},"messages":[{"role":"user","content":"For this repo, use pnpm and run just test before committing. Please be concise in responses."}],"extract":true}}
@@ -1254,14 +1368,14 @@ fn runCommand(
             .daemon = .{
                 .status = "ready",
                 .command = "quipu serve",
-                .transport = "stdio",
+                .transport = "unix-socket",
             },
             .sample = .{
                 .remember = .{ .rawJson = remember_response },
                 .retrieve = .{ .rawJson = retrieve_response },
             },
             .nextSteps = &[_][]const u8{
-                "Run `quipu serve` to keep a local stdio daemon process open.",
+                "Run `quipu serve` to keep a local multi-client Unix socket daemon open.",
                 "Use `Quipu()` in Python or `await Quipu.local()` / `new Quipu()` in TypeScript.",
                 "Store memory with memory.remember and retrieve context with memory.retrieve.",
             },
@@ -1271,7 +1385,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "health")) {
+    if (std.mem.eql(u8, command, "health")) {
+        if (sub_args.len != 0) return printCliError(stdout, allocator, "health takes no arguments");
         const response = try runtime.dispatch(
             allocator,
             "{\"jsonrpc\":\"2.0\",\"id\":\"cli_health\",\"method\":\"system.health\",\"params\":{}}",
@@ -1281,11 +1396,19 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and (std.mem.eql(u8, args[command_index], "llm-check") or std.mem.eql(u8, args[command_index], "provider-check"))) {
-        const endpoint = if (runtime.options.answer_provider.kind == .none)
-            providers.ProviderEndpoint{ .kind = .deterministic, .name = "deterministic" }
-        else
-            runtime.options.answer_provider;
+    if (std.mem.eql(u8, command, "llm-check") or std.mem.eql(u8, command, "provider-check")) {
+        const endpoint = runtime.options.answer_provider;
+        if (endpoint.kind == .none) {
+            const response = try stringifyAlloc(allocator, .{
+                .status = "error",
+                .provider = endpoint.name,
+                .model = endpoint.model,
+                .message = "no LLM provider configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or --llm-provider",
+            });
+            defer allocator.free(response);
+            try stdout.print("{s}\n", .{response});
+            return error.CliCommandFailed;
+        }
         const probe = providers.generateAnswer(allocator, runtime.options.io, endpoint, .{ .question = "Reply with OK." }) catch |err| {
             const message = try providerErrorMessage(allocator, endpoint, err);
             defer allocator.free(message);
@@ -1297,7 +1420,7 @@ fn runCommand(
             });
             defer allocator.free(response);
             try stdout.print("{s}\n", .{response});
-            return;
+            return error.CliCommandFailed;
         };
         defer allocator.free(probe);
         const response = try stringifyAlloc(allocator, .{
@@ -1313,7 +1436,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "status")) {
+    if (std.mem.eql(u8, command, "status")) {
+        if (sub_args.len != 0) return printCliError(stdout, allocator, "status takes no arguments");
         const response = try runtime.dispatch(
             allocator,
             "{\"jsonrpc\":\"2.0\",\"id\":\"cli_status\",\"method\":\"system.health\",\"params\":{}}",
@@ -1323,8 +1447,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "verify")) {
-        const plan = try parseVerifyChecks(allocator, args[command_index + 1 ..]);
+    if (std.mem.eql(u8, command, "verify")) {
+        const plan = try parseVerifyChecks(allocator, sub_args);
         defer allocator.free(plan.checks);
         const schema_issues = try schema.verify(allocator, store);
         defer freeVerificationIssues(allocator, schema_issues);
@@ -1343,21 +1467,16 @@ fn runCommand(
         });
         defer allocator.free(response);
         try stdout.print("{s}\n", .{response});
+        if (issues.len != 0) return error.CliCommandFailed;
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "jobs")) {
-        if (args.len <= command_index + 1) {
-            const response = try stringifyAlloc(allocator, .{
-                .status = "error",
-                .message = "usage: quipu [--db PATH] jobs materialize|lease|complete|fail ...",
-            });
-            defer allocator.free(response);
-            try stdout.print("{s}\n", .{response});
-            return;
+    if (std.mem.eql(u8, command, "jobs")) {
+        if (sub_args.len == 0) {
+            return printCliError(stdout, allocator, "usage: quipu [--db PATH] jobs materialize|lease|complete|fail|run ...");
         }
-        if (std.mem.eql(u8, args[command_index + 1], "lease")) {
-            var parsed = parseLeaseArgs(args[command_index + 2 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "lease")) {
+            var parsed = parseLeaseArgs(sub_args[1..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs lease arguments");
             };
             parsed.now_ms = wallClockMs(io);
@@ -1372,8 +1491,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "complete")) {
-            const qid = parseJobQid(args[command_index + 2 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "complete")) {
+            const qid = parseJobQid(sub_args[1..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs complete arguments");
             };
             try jobs.completeJob(allocator, store, qid, wallClockMs(io));
@@ -1382,8 +1501,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "fail")) {
-            const parsed = parseFailArgs(args[command_index + 2 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "fail")) {
+            const parsed = parseFailArgs(sub_args[1..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs fail arguments");
             };
             const status = try jobs.failJob(allocator, store, parsed.qid, parsed.error_json, wallClockMs(io));
@@ -1392,8 +1511,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "run") and args.len > command_index + 2 and std.mem.eql(u8, args[command_index + 2], "consolidate")) {
-            const parsed = parseExtractRunArgs(args[command_index + 3 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "run") and sub_args.len > 1 and std.mem.eql(u8, sub_args[1], "consolidate")) {
+            const parsed = parseExtractRunArgs(sub_args[2..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs run consolidate arguments");
             };
             const result = runtime.runConsolidateJobs(allocator, parsed.owner, parsed.limit, parsed.concurrency) catch |err| {
@@ -1419,8 +1538,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "run") and args.len > command_index + 2 and std.mem.eql(u8, args[command_index + 2], "summaries")) {
-            const parsed = parseExtractRunArgs(args[command_index + 3 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "run") and sub_args.len > 1 and std.mem.eql(u8, sub_args[1], "summaries")) {
+            const parsed = parseExtractRunArgs(sub_args[2..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs run summaries arguments");
             };
             const result = runtime.runSummaryJobs(allocator, parsed.owner, parsed.limit) catch |err| {
@@ -1444,8 +1563,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "run") and args.len > command_index + 2 and std.mem.eql(u8, args[command_index + 2], "patterns")) {
-            const parsed = parseExtractRunArgs(args[command_index + 3 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "run") and sub_args.len > 1 and std.mem.eql(u8, sub_args[1], "patterns")) {
+            const parsed = parseExtractRunArgs(sub_args[2..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs run patterns arguments");
             };
             const result = runtime.runPatternJobs(allocator, parsed.owner, parsed.limit) catch |err| {
@@ -1469,8 +1588,8 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "run") and args.len > command_index + 2 and std.mem.eql(u8, args[command_index + 2], "extract")) {
-            const parsed = parseExtractRunArgs(args[command_index + 3 ..]) catch {
+        if (std.mem.eql(u8, sub_args[0], "run") and sub_args.len > 1 and std.mem.eql(u8, sub_args[1], "extract")) {
+            const parsed = parseExtractRunArgs(sub_args[2..]) catch {
                 return printCliError(stdout, allocator, "invalid jobs run extract arguments");
             };
             const result = runtime.runExtractJobs(allocator, parsed.owner, parsed.limit, parsed.concurrency) catch |err| {
@@ -1499,11 +1618,11 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (std.mem.eql(u8, args[command_index + 1], "run")) {
-            if (args.len <= command_index + 2 or !std.mem.eql(u8, args[command_index + 2], "entity-resolve")) {
-                return printCliError(stdout, allocator, "usage: quipu jobs run entity-resolve|extract [--limit N] [--owner ID]");
+        if (std.mem.eql(u8, sub_args[0], "run")) {
+            if (sub_args.len <= 1 or !std.mem.eql(u8, sub_args[1], "entity-resolve")) {
+                return printCliError(stdout, allocator, "usage: quipu jobs run entity-resolve|extract|consolidate|summaries|patterns [--limit N] [--owner ID]");
             }
-            const parsed = parseLeaseArgsWithDefault(args[command_index + 3 ..], streams.workerKindForStream(streams.entity_resolve_requested)) catch {
+            const parsed = parseLeaseArgsWithDefault(sub_args[2..], streams.workerKindForStream(streams.entity_resolve_requested)) catch {
                 return printCliError(stdout, allocator, "invalid jobs run entity-resolve arguments");
             };
             const result = try runtime.runEntityResolveJobs(allocator, parsed.owner, parsed.limit);
@@ -1520,17 +1639,11 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
-        if (!std.mem.eql(u8, args[command_index + 1], "materialize")) {
+        if (!std.mem.eql(u8, sub_args[0], "materialize")) {
             return printCliError(stdout, allocator, "unsupported jobs subcommand");
         }
-        var parsed = parseMaterializeArgs(allocator, args[command_index + 2 ..]) catch {
-            const response = try stringifyAlloc(allocator, .{
-                .status = "error",
-                .message = "invalid jobs materialize arguments",
-            });
-            defer allocator.free(response);
-            try stdout.print("{s}\n", .{response});
-            return;
+        var parsed = parseMaterializeArgs(allocator, sub_args[1..]) catch {
+            return printCliError(stdout, allocator, "invalid jobs materialize arguments");
         };
         defer parsed.deinit(allocator);
 
@@ -1561,8 +1674,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "remember")) {
-        const request = buildRememberRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "remember")) {
+        const request = buildRememberRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid remember arguments");
         };
         defer allocator.free(request);
@@ -1570,8 +1683,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "retrieve")) {
-        const request = buildRetrieveRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "retrieve")) {
+        const request = buildRetrieveRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid retrieve arguments");
         };
         defer allocator.free(request);
@@ -1579,8 +1692,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "answer")) {
-        const request = buildAnswerRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "answer")) {
+        const request = buildAnswerRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid answer arguments");
         };
         defer allocator.free(request);
@@ -1588,8 +1701,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "inspect")) {
-        const request = buildInspectRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "inspect")) {
+        const request = buildInspectRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid inspect arguments");
         };
         defer allocator.free(request);
@@ -1597,8 +1710,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "forget")) {
-        const request = buildForgetRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "forget")) {
+        const request = buildForgetRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid forget arguments");
         };
         defer allocator.free(request);
@@ -1606,8 +1719,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "feedback")) {
-        const request = buildFeedbackRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "feedback")) {
+        const request = buildFeedbackRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid feedback arguments");
         };
         defer allocator.free(request);
@@ -1615,8 +1728,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "consolidate")) {
-        const request = buildConsolidateRequest(allocator, args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "consolidate")) {
+        const request = buildConsolidateRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid consolidate arguments");
         };
         defer allocator.free(request);
@@ -1624,8 +1737,8 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "compile-core")) {
-        const parsed = parseConsolidateArgs(args[command_index + 1 ..]) catch {
+    if (std.mem.eql(u8, command, "compile-core")) {
+        const parsed = parseConsolidateArgs(sub_args) catch {
             return printCliError(stdout, allocator, "invalid compile-core arguments");
         };
         if (parsed.scope.project_id == null and parsed.scope.user_id == null) {
@@ -1665,19 +1778,7 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "proxy")) {
-        try stdout.flush();
-        try runPythonTool(io, allocator, "scripts/quipu_proxy.py", args[command_index + 1 ..]);
-        return;
-    }
-
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "dashboard")) {
-        try stdout.flush();
-        try runPythonTool(io, allocator, "scripts/quipu_dashboard.py", args[command_index + 1 ..]);
-        return;
-    }
-
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "rpc-stdin")) {
+    if (std.mem.eql(u8, command, "rpc-stdin")) {
         var stdin_buffer: [4096]u8 = undefined;
         var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_buffer);
         const request = try stdin_file_reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
@@ -1688,7 +1789,7 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "serve-stdio")) {
+    if (std.mem.eql(u8, command, "serve-stdio")) {
         return daemon.serve(io, allocator, runtime, stdout, .{
             .socket_path = socket_path,
             .socket_required = false,
@@ -1697,7 +1798,7 @@ fn runCommand(
         });
     }
 
-    if (args.len > command_index and std.mem.eql(u8, args[command_index], "serve")) {
+    if (std.mem.eql(u8, command, "serve")) {
         if (socket_path != null or http_address != null) {
             return daemon.serve(io, allocator, runtime, null, .{
                 .socket_path = socket_path,
@@ -1711,12 +1812,15 @@ fn runCommand(
         });
     }
 
-    try stdout.print("quipu core scaffold\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n", .{});
+    const unknown_msg = try std.fmt.allocPrint(allocator, "unknown command '{s}'; run 'quipu --help' for usage", .{command});
+    defer allocator.free(unknown_msg);
+    try printStartupError(io, unknown_msg);
+    return error.CliCommandFailed;
 }
 
-fn commandCanProxyViaDaemon(args: []const [:0]const u8, command_index: usize) bool {
-    if (args.len <= command_index) return false;
-    const command = args[command_index];
+fn commandCanProxyViaDaemon(cmd_args: []const [:0]const u8) bool {
+    if (cmd_args.len == 0) return false;
+    const command = cmd_args[0];
     return std.mem.eql(u8, command, "serve-stdio") or
         std.mem.eql(u8, command, "rpc-stdin") or
         std.mem.eql(u8, command, "health") or
@@ -1734,17 +1838,17 @@ fn commandCanProxyViaDaemon(args: []const [:0]const u8, command_index: usize) bo
 fn tryRunViaDaemon(
     io: std.Io,
     allocator: std.mem.Allocator,
-    args: []const [:0]const u8,
-    command_index: usize,
+    cmd_args: []const [:0]const u8,
     socket_path: []const u8,
 ) !bool {
-    if (args.len <= command_index) return false;
+    if (cmd_args.len == 0) return false;
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
     defer stdout.flush() catch {};
 
-    const command = args[command_index];
+    const command = cmd_args[0];
+    const sub_args = cmd_args[1..];
     if (std.mem.eql(u8, command, "serve-stdio")) {
         try daemon.proxyStdio(io, allocator, socket_path, stdout);
         return true;
@@ -1760,6 +1864,9 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "health") or std.mem.eql(u8, command, "status")) {
+        if (sub_args.len != 0) {
+            return printCliError(stdout, allocator, "command takes no arguments");
+        }
         const req = if (std.mem.eql(u8, command, "health"))
             "{\"jsonrpc\":\"2.0\",\"id\":\"cli_health\",\"method\":\"system.health\",\"params\":{}}"
         else
@@ -1770,9 +1877,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "remember")) {
-        const request = buildRememberRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid remember arguments");
-            return true;
+        const request = buildRememberRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid remember arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1781,9 +1887,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "retrieve")) {
-        const request = buildRetrieveRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid retrieve arguments");
-            return true;
+        const request = buildRetrieveRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid retrieve arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1792,9 +1897,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "answer")) {
-        const request = buildAnswerRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid answer arguments");
-            return true;
+        const request = buildAnswerRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid answer arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1803,9 +1907,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "inspect")) {
-        const request = buildInspectRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid inspect arguments");
-            return true;
+        const request = buildInspectRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid inspect arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1814,9 +1917,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "forget")) {
-        const request = buildForgetRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid forget arguments");
-            return true;
+        const request = buildForgetRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid forget arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1825,9 +1927,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "feedback")) {
-        const request = buildFeedbackRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid feedback arguments");
-            return true;
+        const request = buildFeedbackRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid feedback arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1836,9 +1937,8 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "consolidate")) {
-        const request = buildConsolidateRequest(allocator, args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid consolidate arguments");
-            return true;
+        const request = buildConsolidateRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid consolidate arguments");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -1847,13 +1947,11 @@ fn tryRunViaDaemon(
         return true;
     }
     if (std.mem.eql(u8, command, "compile-core")) {
-        const parsed = parseConsolidateArgs(args[command_index + 1 ..]) catch {
-            try printCliError(stdout, allocator, "invalid compile-core arguments");
-            return true;
+        const parsed = parseConsolidateArgs(sub_args) catch {
+            return printCliError(stdout, allocator, "invalid compile-core arguments");
         };
         if (parsed.scope.project_id == null and parsed.scope.user_id == null) {
-            try printCliError(stdout, allocator, "compile-core requires --project ID and/or --user ID");
-            return true;
+            return printCliError(stdout, allocator, "compile-core requires --project ID and/or --user ID");
         }
         const project_response = if (parsed.scope.project_id) |project_id| blk: {
             const req = try stringifyAlloc(allocator, .{
@@ -1891,6 +1989,53 @@ fn tryRunViaDaemon(
     return false;
 }
 
+fn runReindexCommand(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    environ_map: *std.process.Environ.Map,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    socket_path: ?[]const u8,
+    sub_args: []const [:0]const u8,
+) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    if (comptime !build_options.enable_lattice) {
+        return printCliError(stdout, allocator, "reindex requires a LatticeDB-enabled build");
+    }
+    if (sub_args.len != 0) {
+        return printCliError(stdout, allocator, "reindex takes no positional arguments; pass --embedding-provider / --vector-dimensions");
+    }
+    const db_path = config.db_path orelse {
+        return printCliError(stdout, allocator, "reindex requires --db PATH or HOME/.quipu/default/quipu.lattice");
+    };
+    if (socket_path) |sp| {
+        if (daemon.isDaemonAlive(allocator, io, sp)) {
+            return printCliError(stdout, allocator, "cannot reindex while 'quipu serve' is running; run 'quipu stop' first");
+        }
+    }
+    const lattice_options = latticeOptionsFromConfig(io, environ_map, config, file_config) catch |err| {
+        try reportLatticeConfigError(io, err);
+        return error.CliCommandFailed;
+    };
+    const stats = try lattice_storage.LatticeAdapter.reindexStore(allocator, db_path, lattice_options);
+    const response = try stringifyAlloc(allocator, .{
+        .status = "ok",
+        .dbPath = db_path,
+        .nodesCopied = stats.nodesCopied,
+        .edgesCopied = stats.edgesCopied,
+        .streamsCopied = stats.streamsCopied,
+        .vectorsEmbedded = stats.vectorsEmbedded,
+        .vectorDimensions = stats.vectorDimensions,
+        .embeddingModel = stats.embeddingModel,
+    });
+    defer allocator.free(response);
+    try stdout.print("{s}\n", .{response});
+}
+
 fn runStopCommand(io: std.Io, allocator: std.mem.Allocator, socket_path: ?[]const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -1898,8 +2043,7 @@ fn runStopCommand(io: std.Io, allocator: std.mem.Allocator, socket_path: ?[]cons
     defer stdout.flush() catch {};
 
     const sp = socket_path orelse {
-        try printCliError(stdout, allocator, "stop requires --db or --socket");
-        return;
+        return printCliError(stdout, allocator, "stop requires --db or --socket");
     };
     const response = daemon.requestShutdown(allocator, io, sp) catch {
         const not_running = try stringifyAlloc(allocator, .{
@@ -1914,14 +2058,15 @@ fn runStopCommand(io: std.Io, allocator: std.mem.Allocator, socket_path: ?[]cons
     try stdout.print("{s}\n", .{response});
 }
 
-fn commandUsesDefaultDb(args: []const [:0]const u8, command_index: usize) bool {
-    if (args.len <= command_index) return false;
-    const command = args[command_index];
+fn commandUsesDefaultDb(cmd_args: []const [:0]const u8) bool {
+    if (cmd_args.len == 0) return false;
+    const command = cmd_args[0];
     return std.mem.eql(u8, command, "init") or
         std.mem.eql(u8, command, "quickstart") or
         std.mem.eql(u8, command, "serve") or
         std.mem.eql(u8, command, "serve-stdio") or
         std.mem.eql(u8, command, "stop") or
+        std.mem.eql(u8, command, "reindex") or
         std.mem.eql(u8, command, "status") or
         std.mem.eql(u8, command, "health") or
         std.mem.eql(u8, command, "rpc-stdin") or
@@ -1973,10 +2118,21 @@ fn dispatchAndPrint(stdout: *std.Io.Writer, allocator: std.mem.Allocator, runtim
 
 fn providerErrorMessage(allocator: std.mem.Allocator, endpoint: providers.ProviderEndpoint, err: anyerror) ![]u8 {
     if (err == error.MissingProviderApiKey) {
+        const hint = if (isProviderName(endpoint.name, "google"))
+            "GOOGLE_API_KEY or GEMINI_API_KEY"
+        else
+            (providers.apiKeyEnvName(endpoint.name) orelse "QUIPU_LLM_API_KEY");
         return std.fmt.allocPrint(
             allocator,
             "provider '{s}' is missing an API key; set {s} or QUIPU_LLM_API_KEY",
-            .{ endpoint.name, providers.apiKeyEnvName(endpoint.name) orelse "QUIPU_LLM_API_KEY" },
+            .{ endpoint.name, hint },
+        );
+    }
+    if (err == error.ProviderUnauthorized) {
+        return std.fmt.allocPrint(
+            allocator,
+            "provider '{s}' rejected the configured API key (HTTP 401/403)",
+            .{endpoint.name},
         );
     }
     if (err == error.InvalidProviderConfig) {
@@ -2011,19 +2167,64 @@ fn dispatchCoreConsolidate(
     return runtime.dispatch(allocator, request);
 }
 
+fn resolvePythonToolPath(io: std.Io, allocator: std.mem.Allocator, exe_arg: ?[]const u8, script_rel: []const u8) ![]u8 {
+    if (std.Io.Dir.cwd().openFile(io, script_rel, .{})) |f| {
+        f.close(io);
+        return allocator.dupe(u8, script_rel);
+    } else |_| {}
+
+    if (exe_arg) |arg0| {
+        // Check <exe_dir>/../../../<script_rel> for core/zig-out/bin/quipu and <exe_dir>/../<script_rel> for ~/.quipu/bin/quipu.
+        if (std.fs.path.dirname(arg0)) |exe_dir| {
+            for ([_][]const u8{ "../../..", "../..", ".." }) |rel_root| {
+                const candidate = try std.fs.path.resolve(allocator, &.{ exe_dir, rel_root, script_rel });
+                const file = if (std.fs.path.isAbsolute(candidate))
+                    std.Io.Dir.openFileAbsolute(io, candidate, .{})
+                else
+                    std.Io.Dir.cwd().openFile(io, candidate, .{});
+                if (file) |f| {
+                    f.close(io);
+                    return candidate;
+                } else |_| {
+                    allocator.free(candidate);
+                }
+            }
+        }
+    }
+    return allocator.dupe(u8, script_rel);
+}
+
 fn runPythonTool(
     io: std.Io,
     allocator: std.mem.Allocator,
+    parent_env: *std.process.Environ.Map,
+    exe_arg: ?[]const u8,
     script: []const u8,
     args: []const [:0]const u8,
+    db_path: ?[]const u8,
+    socket_path: ?[]const u8,
 ) !void {
+    const resolved_script = try resolvePythonToolPath(io, allocator, exe_arg, script);
+    defer allocator.free(resolved_script);
+
+    var child_env = try parent_env.clone(allocator);
+    defer child_env.deinit();
+    if (db_path) |db| try child_env.put("QUIPU_DB_PATH", db);
+    if (socket_path) |sp| try child_env.put("QUIPU_SOCKET_PATH", sp);
+    if (exe_arg) |arg0| {
+        if (child_env.get("QUIPU_CORE_BINARY") == null and std.mem.indexOfScalar(u8, arg0, std.fs.path.sep) != null) {
+            try child_env.put("QUIPU_CORE_BINARY", arg0);
+        }
+    }
+
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, "python3");
-    try argv.append(allocator, script);
+    try argv.append(allocator, resolved_script);
     for (args) |arg| try argv.append(allocator, arg);
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
+        .environ_map = &child_env,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -2035,13 +2236,14 @@ fn runPythonTool(
     }
 }
 
-fn printCliError(stdout: *std.Io.Writer, allocator: std.mem.Allocator, message: []const u8) !void {
-    const response = try stringifyAlloc(allocator, .{
+fn printCliError(stdout: *std.Io.Writer, allocator: std.mem.Allocator, message: []const u8) anyerror {
+    const response = stringifyAlloc(allocator, .{
         .status = "error",
         .message = message,
-    });
+    }) catch return error.OutOfMemory;
     defer allocator.free(response);
-    try stdout.print("{s}\n", .{response});
+    stdout.print("{s}\n", .{response}) catch return error.WriteFailed;
+    return error.CliCommandFailed;
 }
 
 fn parseMaterializeArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !MaterializeCliArgs {
@@ -2577,4 +2779,95 @@ fn stringifyAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     errdefer writer.deinit();
     try std.json.Stringify.value(value, .{}, &writer.writer);
     return writer.toOwnedSlice();
+}
+
+test "parseCliArgs accepts global flags before or after subcommands and rejects invalid flags" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var err_msg: ?[]const u8 = null;
+    const after = try parseCliArgs(
+        arena,
+        &.{ "quipu", "remember", "--text", "hello", "--db", "/tmp/x.lattice", "--llm-provider", "openai" },
+        &err_msg,
+    );
+    try std.testing.expectEqualStrings("/tmp/x.lattice", after.config.db_path.?);
+    try std.testing.expectEqualStrings("openai", after.config.llm_provider.?);
+    try std.testing.expectEqual(@as(usize, 3), after.command_args.len);
+    try std.testing.expectEqualStrings("remember", after.command_args[0]);
+    try std.testing.expectEqualStrings("--text", after.command_args[1]);
+    try std.testing.expectEqualStrings("hello", after.command_args[2]);
+
+    // Unknown pre-command flag fails with an actionable error.
+    err_msg = null;
+    try std.testing.expectError(
+        error.InvalidCliArgs,
+        parseCliArgs(arena, &.{ "quipu", "--unknown-flag", "status" }, &err_msg),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, err_msg.?, "--unknown-flag") != null);
+
+    // Invalid numeric flag value fails instead of silently dropping to null.
+    err_msg = null;
+    try std.testing.expectError(
+        error.InvalidCliArgs,
+        parseCliArgs(arena, &.{ "quipu", "--vector-dimensions", "notanumber", "status" }, &err_msg),
+    );
+}
+
+test "openai embedding config, GEMINI_API_KEY, parseFileConfig, and smart serve defaults resolve cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("GEMINI_API_KEY", "gem-secret");
+    try env.put("OPENAI_API_KEY", "sk-openai-test");
+    try env.put("OPENROUTER_EMBEDDING_MODEL", "should-not-bleed-into-openai");
+
+    const yaml =
+        \\db: /tmp/from-yaml.lattice
+        \\background: on
+        \\llm:
+        \\  provider: google
+        \\embedding:
+        \\  provider: openai
+        \\  dimensions: 512
+        \\reranker:
+        \\  url: http://127.0.0.1:7341/v1/rerank
+        \\  model: bge-reranker
+        \\consolidate: off
+    ;
+    const file_cfg = try parseFileConfig(arena, &env, yaml);
+    try std.testing.expectEqualStrings("/tmp/from-yaml.lattice", file_cfg.db_path.?);
+    try std.testing.expectEqualStrings("on", file_cfg.background.?);
+    try std.testing.expectEqualStrings("off", file_cfg.consolidate.?);
+    try std.testing.expectEqualStrings("google", file_cfg.llm_provider.?);
+    try std.testing.expectEqualStrings("openai", file_cfg.embedding_provider.?);
+    try std.testing.expectEqual(@as(?u16, 512), file_cfg.vector_dimensions);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7341/v1/rerank", file_cfg.reranker_url.?);
+
+    const runtime_opts = runtimeOptionsFromConfig(std.testing.io, arena, &env, .{}, file_cfg);
+    try std.testing.expectEqualStrings("google", runtime_opts.answer_provider.name);
+    try std.testing.expectEqualStrings("gem-secret", runtime_opts.answer_provider.api_key.?);
+    try std.testing.expectEqual(providers.ProviderKind.none, runtime_opts.entity_provider.kind);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7341/v1/rerank", runtime_opts.reranker.url.?);
+
+    if (comptime build_options.enable_lattice) {
+        const lattice_opts = try latticeOptionsFromConfig(std.testing.io, &env, .{}, file_cfg);
+        try std.testing.expectEqualStrings("https://api.openai.com/v1/embeddings", lattice_opts.embedding_url);
+        try std.testing.expectEqualStrings("text-embedding-3-small", lattice_opts.embedding_model);
+        try std.testing.expectEqualStrings("sk-openai-test", lattice_opts.embedding_api_key.?);
+        try std.testing.expectEqual(@as(u16, 512), lattice_opts.vector_dimensions);
+        try std.testing.expect(lattice_opts.embedding_request_dimensions);
+    }
+
+    // Smart defaults: standalone `serve` enables background & consolidate with an HTTP extractor,
+    // while `serve-stdio` stays opt-in unless explicitly enabled.
+    const http_extractor = providers.ProviderEndpoint{ .kind = .http, .name = "openai", .url = "https://api.openai.com/v1/chat/completions", .model = "gpt-4o-mini" };
+    try std.testing.expect(backgroundWorkersFromConfig(&.{"serve"}, .{}, .{}, &env, http_extractor));
+    try std.testing.expect(consolidateFromConfig(&.{"serve"}, .{}, .{}, &env, http_extractor));
+    try std.testing.expect(!backgroundWorkersFromConfig(&.{"serve-stdio"}, .{}, .{}, &env, http_extractor));
+    try std.testing.expect(!consolidateFromConfig(&.{"serve-stdio"}, .{}, .{}, &env, http_extractor));
+    try std.testing.expect(!consolidateFromConfig(&.{"serve"}, .{}, file_cfg, &env, http_extractor));
 }

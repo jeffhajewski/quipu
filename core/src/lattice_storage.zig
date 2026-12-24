@@ -1,5 +1,7 @@
 const std = @import("std");
+const patterns = @import("patterns.zig");
 const storage = @import("storage.zig");
+const streams = @import("streams.zig");
 
 const c = @cImport({
     @cInclude("lattice.h");
@@ -286,6 +288,276 @@ pub const LatticeAdapter = struct {
 
     pub fn nextRuntimeId(self: *const LatticeAdapter) u64 {
         return @max(self.next_runtime_id, 1);
+    }
+
+    pub const ReindexStats = struct {
+        nodesCopied: usize = 0,
+        edgesCopied: usize = 0,
+        streamsCopied: usize = 0,
+        vectorsEmbedded: usize = 0,
+        vectorDimensions: u16 = 0,
+        embeddingModel: []const u8 = "",
+    };
+
+    /// Rebuilds an existing LatticeDB store into a fresh file configured with
+    /// `options` (new vector dimensions, page size, and embedding model/provider),
+    /// re-embedding all searchable vector-indexed nodes plus active `Summary` and
+    /// `Assertion` quantized vectors, verifying store integrity, and atomically
+    /// swapping the rebuilt database into place.
+    pub fn reindexStore(allocator: std.mem.Allocator, path: []const u8, options: Options) !ReindexStats {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const ExportNode = struct {
+            qid: []u8,
+            label: []u8,
+            properties_json: []u8,
+        };
+        const ExportEdge = struct {
+            qid: []u8,
+            from_qid: []u8,
+            to_qid: []u8,
+            edge_type: []u8,
+            properties_json: []u8,
+        };
+
+        const path_z = try arena.dupeZ(u8, path);
+        var read_opts = c.lattice_open_options_v5{
+            .struct_size = @sizeOf(c.lattice_open_options_v5),
+            .create = false,
+            .read_only = true,
+            .cache_size_mb = 100,
+            .page_size = default_page_size,
+            .enable_vector = false,
+            .vector_dimensions = default_vector_dimensions,
+            .enable_wal = true,
+            .enable_adjacency_cache = false,
+            .lock = true,
+            .sync_mode = c.LATTICE_SYNC_MODE_DEFAULT,
+            .full_fsync = c.LATTICE_FULL_FSYNC_DEFAULT,
+            .vector_metric = 0,
+            .vector_m = 0,
+            .vector_ef_construction = 0,
+            .changefeed_retention = 0,
+            .changefeed_retention_value = 0,
+        };
+        var old_db: ?*c.lattice_database = null;
+        try check(c.lattice_open_v5(path_z.ptr, &read_opts, &old_db));
+        var old_db_closed = false;
+        defer if (!old_db_closed) if (old_db) |db| {
+            _ = c.lattice_close(db);
+        };
+
+        var exported_nodes = std.ArrayList(ExportNode).empty;
+        var exported_edges = std.ArrayList(ExportEdge).empty;
+        var exported_streams = std.ArrayList(storage.StreamEntry).empty;
+        var old_next_runtime_id: u64 = 1;
+
+        {
+            var old_tx: ?*c.lattice_txn = null;
+            try check(c.lattice_begin(old_db, c.LATTICE_TXN_READ_ONLY, &old_tx));
+            defer _ = c.lattice_rollback(old_tx);
+
+            var old_id_to_qid = std.AutoHashMap(u64, []const u8).init(arena);
+            const node_ids = try nodesWithLabel(arena, old_tx.?, node_label);
+            try exported_nodes.ensureTotalCapacity(arena, node_ids.len);
+            for (node_ids) |node_id| {
+                const qid = (try readNodeString(arena, old_tx.?, node_id, "qid")) orelse continue;
+                const label = (try readNodeString(arena, old_tx.?, node_id, "quipuLabel")) orelse continue;
+                const props = (try readNodeString(arena, old_tx.?, node_id, "propertiesJson")) orelse try arena.dupe(u8, "{}");
+                try old_id_to_qid.put(node_id, qid);
+                exported_nodes.appendAssumeCapacity(.{
+                    .qid = qid,
+                    .label = label,
+                    .properties_json = props,
+                });
+            }
+
+            const meta_ids = try nodesWithLabel(arena, old_tx.?, meta_label);
+            if (meta_ids.len > 0) {
+                if (try readNodeInt(old_tx.?, meta_ids[0], "nextRuntimeId")) |stored_next| {
+                    if (stored_next > 0) old_next_runtime_id = @intCast(stored_next);
+                }
+            }
+
+            var edge_res: ?*c.lattice_edge_result = null;
+            try check(c.lattice_edge_scan(old_tx.?, null, 0, &edge_res));
+            defer if (edge_res) |ptr| c.lattice_edge_result_free(ptr);
+            const edge_count = c.lattice_edge_result_count(edge_res);
+            try exported_edges.ensureTotalCapacity(arena, edge_count);
+            var idx: u32 = 0;
+            while (idx < edge_count) : (idx += 1) {
+                var src_id: c.lattice_node_id = 0;
+                var dst_id: c.lattice_node_id = 0;
+                var type_ptr: [*c]const u8 = null;
+                var type_len: c_uint = 0;
+                try check(c.lattice_edge_result_get(edge_res, idx, &src_id, &dst_id, &type_ptr, &type_len));
+                var edge_id: c.lattice_edge_id = 0;
+                try check(c.lattice_edge_result_get_id(edge_res, idx, &edge_id));
+                const edge_qid = (try readEdgeString(arena, old_tx.?, edge_id, "qid")) orelse continue;
+                const from_qid = (try readEdgeString(arena, old_tx.?, edge_id, "fromQid")) orelse
+                    (if (old_id_to_qid.get(src_id)) |q| try arena.dupe(u8, q) else continue);
+                const to_qid = (try readEdgeString(arena, old_tx.?, edge_id, "toQid")) orelse
+                    (if (old_id_to_qid.get(dst_id)) |q| try arena.dupe(u8, q) else continue);
+                const edge_type = try arena.dupe(u8, type_ptr[0..type_len]);
+                const props = (try readEdgeString(arena, old_tx.?, edge_id, "propertiesJson")) orelse try arena.dupe(u8, "{}");
+                exported_edges.appendAssumeCapacity(.{
+                    .qid = edge_qid,
+                    .from_qid = from_qid,
+                    .to_qid = to_qid,
+                    .edge_type = edge_type,
+                    .properties_json = props,
+                });
+            }
+        }
+
+        for (streams.materialized_streams) |spec| {
+            var after_seq: u64 = 0;
+            while (true) {
+                var batch: ?*c.lattice_stream_batch = null;
+                try check(c.lattice_stream_read(old_db, spec.name.ptr, spec.name.len, after_seq, 1000, 0, &batch));
+                defer if (batch) |ptr| c.lattice_stream_batch_free(ptr);
+                const ptr = batch orelse break;
+                const count = c.lattice_stream_batch_count(ptr);
+                if (count == 0) break;
+                var i: usize = 0;
+                while (i < count) : (i += 1) {
+                    var sequence: u64 = 0;
+                    var kind_ptr: [*c]const u8 = null;
+                    var kind_len: usize = 0;
+                    var payload_val: ?*const c.lattice_value = null;
+                    try check(c.lattice_stream_batch_get(ptr, i, &sequence, &kind_ptr, &kind_len, &payload_val));
+                    after_seq = @max(after_seq, sequence);
+                    const value = payload_val orelse continue;
+                    if (value.type != c.LATTICE_VALUE_STRING) continue;
+                    const str = value.data.string_val;
+                    const payload = if (str.len == 0) try arena.dupe(u8, "") else try arena.dupe(u8, str.ptr[0..str.len]);
+                    try exported_streams.append(arena, .{
+                        .stream = spec.name,
+                        .sequence = sequence,
+                        .payload_json = payload,
+                    });
+                }
+                if (count < 1000) break;
+            }
+        }
+
+        std.mem.sort(storage.StreamEntry, exported_streams.items, {}, struct {
+            fn before(_: void, a: storage.StreamEntry, b: storage.StreamEntry) bool {
+                return a.sequence < b.sequence;
+            }
+        }.before);
+
+        const tmp_path = try std.fmt.allocPrint(arena, "{s}.reindex.tmp", .{path});
+        const tmp_wal_path = try std.fmt.allocPrint(arena, "{s}-wal", .{tmp_path});
+        deletePathQuiet(options.io, tmp_path);
+        deletePathQuiet(options.io, tmp_wal_path);
+        errdefer {
+            deletePathQuiet(options.io, tmp_path);
+            deletePathQuiet(options.io, tmp_wal_path);
+        }
+
+        var stats = ReindexStats{
+            .vectorDimensions = options.vector_dimensions,
+            .embeddingModel = options.embedding_model,
+        };
+
+        {
+            var target = try LatticeAdapter.open(allocator, tmp_path, options);
+            defer target.deinit();
+            const target_adapter = target.adapter();
+
+            // Collect texts that need embeddings in the target store.
+            var embed_texts = std.ArrayList([]const u8).empty;
+            for (exported_nodes.items) |item| {
+                if (try searchTextFor(arena, item.label, item.properties_json)) |text| {
+                    if (isVectorIndexedLabel(item.label)) {
+                        try embed_texts.append(arena, text);
+                    }
+                }
+                if (try quantizedVectorTextForReindex(arena, item.label, item.properties_json)) |qtext| {
+                    try embed_texts.append(arena, qtext);
+                }
+            }
+
+            var batch_start: usize = 0;
+            while (batch_start < embed_texts.items.len) {
+                const batch_end = @min(batch_start + 64, embed_texts.items.len);
+                try target_adapter.prefetchEmbeddings(embed_texts.items[batch_start..batch_end]);
+                batch_start = batch_end;
+            }
+            defer target_adapter.clearPrefetchedEmbeddings();
+
+            const tx_token = try target_adapter.beginTransaction();
+            errdefer target_adapter.rollbackTransaction(tx_token) catch {};
+
+            for (exported_nodes.items) |item| {
+                const updated_props = try rewriteNodePropertiesForReindex(
+                    arena,
+                    target_adapter,
+                    item.label,
+                    item.properties_json,
+                    options.embedding_model,
+                );
+                if (isVectorIndexedLabel(item.label)) {
+                    if (try searchTextFor(arena, item.label, updated_props)) |_| {
+                        stats.vectorsEmbedded += 1;
+                    }
+                }
+                try target_adapter.putNode(.{
+                    .qid = item.qid,
+                    .label = item.label,
+                    .properties_json = updated_props,
+                });
+                stats.nodesCopied += 1;
+            }
+
+            for (exported_edges.items) |edge| {
+                try target_adapter.putEdge(.{
+                    .qid = edge.qid,
+                    .from_qid = edge.from_qid,
+                    .to_qid = edge.to_qid,
+                    .edge_type = edge.edge_type,
+                    .properties_json = edge.properties_json,
+                });
+                stats.edgesCopied += 1;
+            }
+
+            var last_seq: u64 = 0;
+            for (exported_streams.items) |entry| {
+                while (last_seq + 1 < entry.sequence) {
+                    const pad = try target_adapter.appendStream("__quipu.reindex.pad", "{}");
+                    last_seq = pad.sequence;
+                }
+                const published = try target_adapter.appendStream(entry.stream, entry.payload_json);
+                last_seq = published.sequence;
+                stats.streamsCopied += 1;
+            }
+
+            target.next_runtime_id = @max(target.next_runtime_id, old_next_runtime_id);
+            try target_adapter.commitTransaction(tx_token);
+
+            const issues = try target_adapter.verify(allocator);
+            defer {
+                freeIssues(allocator, issues);
+                allocator.free(issues);
+            }
+            if (issues.len > 0) return error.VerificationFailed;
+        }
+
+        // Release old file lock right before atomic swap.
+        if (old_db) |db| {
+            _ = c.lattice_close(db);
+            old_db = null;
+            old_db_closed = true;
+        }
+        const old_wal_path = try std.fmt.allocPrint(arena, "{s}-wal", .{path});
+        deletePathQuiet(options.io, old_wal_path);
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, options.io);
+        deletePathQuiet(options.io, tmp_wal_path);
+
+        return stats;
     }
 
     fn capabilities(context: *anyopaque) storage.Capabilities {
@@ -3560,4 +3832,149 @@ test "lattice adapter stems regular plurals without mangling invariable words" {
     try expectSearch(adapter, "news", 10, &.{"q_msg_3"});
     try expectSearch(adapter, "Paris", 10, &.{"q_msg_2"});
     try expectSearch(adapter, "statuses", 10, &.{"q_msg_2"});
+}
+
+fn deletePathQuiet(io: std.Io, path: []const u8) void {
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+}
+
+fn quantizedVectorTextForReindex(
+    allocator: std.mem.Allocator,
+    label: []const u8,
+    properties_json: []const u8,
+) !?[]u8 {
+    if (!std.mem.eql(u8, label, "Summary") and !std.mem.eql(u8, label, "Assertion")) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch return null;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |object| object,
+        else => return null,
+    };
+    if (jsonBool(obj.get("deleted")) == true) return null;
+    if (!obj.contains("vector")) return null;
+    if (std.mem.eql(u8, label, "Summary")) {
+        const text = jsonString(obj.get("text")) orelse return null;
+        if (text.len == 0) return null;
+        return try allocator.dupe(u8, text);
+    }
+    return searchTextFromObject(allocator, label, obj);
+}
+
+fn rewriteNodePropertiesForReindex(
+    arena: std.mem.Allocator,
+    target_adapter: storage.Adapter,
+    label: []const u8,
+    properties_json: []const u8,
+    embedding_model: []const u8,
+) ![]const u8 {
+    var value = std.json.parseFromSliceLeaky(std.json.Value, arena, properties_json, .{ .allocate = .alloc_always }) catch return properties_json;
+    var mutated = false;
+    switch (value) {
+        .object => |*obj| {
+            if (jsonBool(obj.get("deleted")) == true) return properties_json;
+
+            // Drop stale per-sentence vectors from a different model so pattern
+            // jobs cleanly rebuild them at the new model's dimensions.
+            if (obj.contains("sentenceVectors")) {
+                const old_model = jsonString(obj.get("sentenceVectorModel")) orelse "";
+                if (!std.mem.eql(u8, old_model, embedding_model)) {
+                    _ = obj.swapRemove("sentenceVectors");
+                    _ = obj.swapRemove("sentenceVectorModel");
+                    mutated = true;
+                }
+            }
+
+            if ((std.mem.eql(u8, label, "Summary") or std.mem.eql(u8, label, "Assertion")) and obj.contains("vector")) {
+                const maybe_text = if (std.mem.eql(u8, label, "Summary"))
+                    jsonString(obj.get("text"))
+                else
+                    try searchTextFromObject(arena, label, obj.*);
+                if (maybe_text) |text| {
+                    if (text.len > 0) {
+                        const vec = try target_adapter.embedText(arena, text);
+                        const dims = patterns.storedDims(vec.len);
+                        if (dims > 0) {
+                            const quantized = try arena.alloc(i8, dims);
+                            patterns.quantize(vec, quantized);
+                            try obj.put(arena, "vector", .{ .string = try patterns.encodeVectors(arena, quantized) });
+                            try obj.put(arena, "vectorModel", .{ .string = embedding_model });
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+        },
+        else => return properties_json,
+    }
+    if (!mutated) return properties_json;
+    return stringifyAlloc(arena, value);
+}
+
+test "lattice adapter reindexStore migrates vector dimensions, nodes, edges, summaries, and streams" {
+    const allocator = std.testing.allocator;
+    var fake: FakeEmbeddingServer = undefined;
+    try fake.start(false);
+    defer fake.stop();
+
+    var store = try TestStore.init("reindex.lattice");
+    defer store.deinit();
+
+    // 1. Populate a 128-dim hash-embedded store.
+    {
+        var state = try store.open();
+        defer state.deinit();
+        const adapter = state.adapter();
+
+        try testPut(adapter, "q_msg_10", "Message", "{\"content\":\"we adopted a beagle\",\"role\":\"user\",\"deleted\":false}");
+        try testPut(adapter, "q_sum_11", "Summary", "{\"summaryType\":\"topic\",\"state\":\"current\",\"searchable\":false,\"title\":\"Pets\",\"text\":\"Pets: Adopted a beagle.\",\"evidenceQid\":\"q_msg_10\",\"vector\":\"AAAA\",\"vectorModel\":\"lattice_hash_embed\"}");
+        try testEdge(adapter, "q_edge_12", "q_sum_11", "q_msg_10", "EVIDENCED_BY", "{}");
+        const ev = try adapter.appendStream(streams.extract_requested, "{\"messageQid\":\"q_msg_10\"}");
+        try std.testing.expectEqual(@as(u64, 1), ev.sequence);
+    }
+
+    // 2. Opening the 128-dim store directly with 8-dim HTTP options fails with VectorConfigMismatch.
+    try std.testing.expectError(
+        error.VectorConfigMismatch,
+        LatticeAdapter.open(allocator, store.path, fake.options()),
+    );
+
+    // 3. Reindex upgrades the store in place to the 8-dim embedding provider.
+    const stats = try LatticeAdapter.reindexStore(allocator, store.path, fake.options());
+    try std.testing.expectEqual(@as(usize, 2), stats.nodesCopied);
+    try std.testing.expectEqual(@as(usize, 1), stats.edgesCopied);
+    try std.testing.expectEqual(@as(usize, 1), stats.streamsCopied);
+    try std.testing.expectEqual(@as(usize, 1), stats.vectorsEmbedded);
+    try std.testing.expectEqual(@as(u16, 8), stats.vectorDimensions);
+
+    // 4. Reopened at 8 dimensions: vector search, FTS, edges, Summary vectorModel, nextRuntimeId, and streams all work.
+    var upgraded = try LatticeAdapter.open(allocator, store.path, fake.options());
+    defer upgraded.deinit();
+    const adapter = upgraded.adapter();
+
+    try expectFakeVectorHits(adapter, "we adopted a beagle", &.{"q_msg_10"});
+    try expectSearch(adapter, "beagle", 5, &.{"q_msg_10"});
+    try std.testing.expect(upgraded.nextRuntimeId() >= 13);
+
+    const sum_node = (try adapter.getNode(allocator, "q_sum_11")).?;
+    defer adapter.freeNode(allocator, sum_node);
+    try std.testing.expect(std.mem.indexOf(u8, sum_node.properties_json, "\"vectorModel\":\"fake-embedding\"") != null);
+
+    const edges = try adapter.findEdges(allocator, .{ .from_qid = "q_sum_11", .edge_type = "EVIDENCED_BY" });
+    defer adapter.freeEdges(allocator, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+
+    const stream_entries = try adapter.readStream(allocator, streams.extract_requested, 0, 10);
+    defer {
+        for (stream_entries) |entry| {
+            allocator.free(entry.stream);
+            allocator.free(entry.payload_json);
+        }
+        allocator.free(stream_entries);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stream_entries.len);
+    try std.testing.expectEqual(@as(u64, 1), stream_entries[0].sequence);
 }

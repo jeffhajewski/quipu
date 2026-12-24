@@ -19,6 +19,7 @@ test {
     _ = @import("forgetting_test.zig");
     _ = @import("runtime.zig");
     _ = @import("daemon.zig");
+    _ = @import("main.zig");
     if (build_options.enable_lattice) {
         _ = @import("lattice_storage.zig");
     }
