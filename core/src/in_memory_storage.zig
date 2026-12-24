@@ -72,8 +72,28 @@ const StreamRecord = struct {
     }
 };
 
+const PendingStreamPublish = struct {
+    stream: []u8,
+    sequence: u64,
+};
+
+const SpinMutex = struct {
+    locked: std.atomic.Value(u8) = .init(0),
+
+    fn lock(self: *SpinMutex) void {
+        while (self.locked.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SpinMutex) void {
+        self.locked.store(0, .release);
+    }
+};
+
 pub const InMemoryAdapter = struct {
     allocator: std.mem.Allocator,
+    io: ?std.Io = null,
     /// Qid to position in `records`. Keys are owned.
     nodes: std.StringHashMap(usize),
     /// Nodes in creation order; a node's `seq` is its position plus one.
@@ -87,6 +107,12 @@ pub const InMemoryAdapter = struct {
     edges_to: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
     streams: std.ArrayList(StreamRecord),
     stream_sequences: std.StringHashMapUnmanaged(u64) = .empty,
+    stream_lock: SpinMutex = .{},
+    stream_epoch: std.atomic.Value(u32) = .init(0),
+    closing: std.atomic.Value(bool) = .init(false),
+    stream_notify: ?storage.StreamNotify = null,
+    tx_depth: usize = 0,
+    tx_pending_publishes: std.ArrayList(PendingStreamPublish) = .empty,
     next_tx_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) InMemoryAdapter {
@@ -99,7 +125,25 @@ pub const InMemoryAdapter = struct {
         };
     }
 
+    pub fn initWithIo(allocator: std.mem.Allocator, io: std.Io) InMemoryAdapter {
+        var self = init(allocator);
+        self.io = io;
+        return self;
+    }
+
+    pub fn setIo(self: *InMemoryAdapter, io: std.Io) void {
+        self.io = io;
+    }
+
     pub fn deinit(self: *InMemoryAdapter) void {
+        self.stream_lock.lock();
+        self.closing.store(true, .release);
+        _ = self.stream_epoch.fetchAdd(1, .release);
+        self.stream_lock.unlock();
+        if (self.io) |io| {
+            io.futexWake(u32, &self.stream_epoch.raw, std.math.maxInt(u32));
+        }
+
         var key_it = self.nodes.keyIterator();
         while (key_it.next()) |key| self.allocator.free(key.*);
         self.nodes.deinit();
@@ -115,6 +159,11 @@ pub const InMemoryAdapter = struct {
         self.edge_index.deinit(self.allocator);
         deinitAdjacency(self.allocator, &self.edges_from);
         deinitAdjacency(self.allocator, &self.edges_to);
+
+        for (self.tx_pending_publishes.items) |pending| {
+            self.allocator.free(pending.stream);
+        }
+        self.tx_pending_publishes.deinit(self.allocator);
 
         for (self.streams.items) |entry| {
             entry.deinit(self.allocator);
@@ -543,40 +592,69 @@ pub const InMemoryAdapter = struct {
         const owned_payload = try self.allocator.dupe(u8, payload_json);
         errdefer if (!record_transferred) self.allocator.free(owned_payload);
 
-        const seq_entry = try self.stream_sequences.getOrPut(self.allocator, stream);
-        if (!seq_entry.found_existing) {
-            seq_entry.key_ptr.* = self.allocator.dupe(u8, stream) catch |err| {
-                self.stream_sequences.removeByPtr(seq_entry.key_ptr);
-                return err;
+        var notify_now: ?storage.StreamNotify = null;
+        var wake_now = false;
+        var result_entry: storage.StreamEntry = undefined;
+        {
+            self.stream_lock.lock();
+            defer self.stream_lock.unlock();
+
+            const seq_entry = try self.stream_sequences.getOrPut(self.allocator, stream);
+            if (!seq_entry.found_existing) {
+                seq_entry.key_ptr.* = self.allocator.dupe(u8, stream) catch |err| {
+                    self.stream_sequences.removeByPtr(seq_entry.key_ptr);
+                    return err;
+                };
+                seq_entry.value_ptr.* = 0;
+            }
+            const sequence = seq_entry.value_ptr.* + 1;
+            const record = StreamRecord{
+                .stream = owned_stream,
+                .sequence = sequence,
+                .payload_json = owned_payload,
             };
-            seq_entry.value_ptr.* = 0;
+            record_transferred = true;
+            errdefer record.deinit(self.allocator);
+            try self.streams.append(self.allocator, record);
+            seq_entry.value_ptr.* = sequence;
+
+            if (self.tx_depth == 0) {
+                _ = self.stream_epoch.fetchAdd(1, .release);
+                notify_now = self.stream_notify;
+                wake_now = true;
+            } else {
+                const pending_stream = try self.allocator.dupe(u8, stream);
+                errdefer self.allocator.free(pending_stream);
+                try self.tx_pending_publishes.append(self.allocator, .{
+                    .stream = pending_stream,
+                    .sequence = sequence,
+                });
+            }
+            result_entry = .{
+                .stream = record.stream,
+                .sequence = record.sequence,
+                .payload_json = record.payload_json,
+            };
         }
-        const sequence = seq_entry.value_ptr.* + 1;
-        const record = StreamRecord{
-            .stream = owned_stream,
-            .sequence = sequence,
-            .payload_json = owned_payload,
-        };
-        record_transferred = true;
-        errdefer record.deinit(self.allocator);
-        try self.streams.append(self.allocator, record);
-        seq_entry.value_ptr.* = sequence;
-        return .{
-            .stream = record.stream,
-            .sequence = record.sequence,
-            .payload_json = record.payload_json,
-        };
+
+        if (wake_now) {
+            if (self.io) |io| {
+                io.futexWake(u32, &self.stream_epoch.raw, std.math.maxInt(u32));
+            }
+            if (notify_now) |notify| {
+                notify.on_publish(notify.context, stream, result_entry.sequence);
+            }
+        }
+        return result_entry;
     }
 
-    fn readStream(
-        context: *anyopaque,
+    fn readStreamLocked(
+        self: *InMemoryAdapter,
         allocator: std.mem.Allocator,
         stream: []const u8,
         after_sequence: u64,
         limit: usize,
     ) ![]storage.StreamEntry {
-        const self = ctx(context);
-        if (limit == 0) return allocator.alloc(storage.StreamEntry, 0);
         var entries = std.ArrayList(storage.StreamEntry).empty;
         errdefer {
             for (entries.items) |entry| {
@@ -602,16 +680,126 @@ pub const InMemoryAdapter = struct {
         return entries.toOwnedSlice(allocator);
     }
 
+    fn readStream(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        stream: []const u8,
+        after_sequence: u64,
+        limit: usize,
+    ) ![]storage.StreamEntry {
+        const self = ctx(context);
+        if (limit == 0) return allocator.alloc(storage.StreamEntry, 0);
+        self.stream_lock.lock();
+        defer self.stream_lock.unlock();
+        return self.readStreamLocked(allocator, stream, after_sequence, limit);
+    }
+
+    fn waitForStream(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        stream: []const u8,
+        after_sequence: u64,
+        limit: usize,
+        timeout_ms: u32,
+    ) ![]storage.StreamEntry {
+        const self = ctx(context);
+        if (limit == 0) return allocator.alloc(storage.StreamEntry, 0);
+        const io_opt = self.io;
+        const started = if (io_opt) |io| std.Io.Timestamp.now(io, .awake) else null;
+
+        while (true) {
+            self.stream_lock.lock();
+            if (self.closing.load(.acquire)) {
+                self.stream_lock.unlock();
+                return error.InvalidRequest;
+            }
+            const observed_epoch = self.stream_epoch.load(.acquire);
+            const entries = self.readStreamLocked(allocator, stream, after_sequence, limit) catch |err| {
+                self.stream_lock.unlock();
+                return err;
+            };
+            self.stream_lock.unlock();
+
+            if (entries.len > 0 or timeout_ms == 0 or io_opt == null) {
+                return entries;
+            }
+            allocator.free(entries);
+
+            const io = io_opt.?;
+            const elapsed_ms = started.?.untilNow(io, .awake).toMilliseconds();
+            if (elapsed_ms >= timeout_ms) {
+                return allocator.alloc(storage.StreamEntry, 0);
+            }
+            const remaining_ms: i64 = @as(i64, timeout_ms) - @max(elapsed_ms, 0);
+            io.futexWaitTimeout(u32, &self.stream_epoch.raw, observed_epoch, .{
+                .duration = .{
+                    .clock = .awake,
+                    .raw = .fromMilliseconds(remaining_ms),
+                },
+            }) catch {};
+        }
+    }
+
+    fn setStreamNotify(context: *anyopaque, notify: ?storage.StreamNotify) void {
+        const self = ctx(context);
+        self.stream_lock.lock();
+        defer self.stream_lock.unlock();
+        self.stream_notify = notify;
+    }
+
     fn beginTransaction(context: *anyopaque) !storage.Transaction {
         const self = ctx(context);
+        self.stream_lock.lock();
+        self.tx_depth += 1;
         const tx = storage.Transaction{ .id = self.next_tx_id };
         self.next_tx_id += 1;
+        self.stream_lock.unlock();
         return tx;
     }
 
-    fn commitTransaction(_: *anyopaque, _: storage.Transaction) !void {}
+    fn commitTransaction(context: *anyopaque, _: storage.Transaction) !void {
+        const self = ctx(context);
+        var pending = std.ArrayList(PendingStreamPublish).empty;
+        var notify_now: ?storage.StreamNotify = null;
+        var wake_now = false;
+        {
+            self.stream_lock.lock();
+            defer self.stream_lock.unlock();
+            if (self.tx_depth > 0) self.tx_depth -= 1;
+            if (self.tx_depth == 0 and self.tx_pending_publishes.items.len > 0) {
+                pending = self.tx_pending_publishes;
+                self.tx_pending_publishes = .empty;
+                _ = self.stream_epoch.fetchAdd(1, .release);
+                notify_now = self.stream_notify;
+                wake_now = true;
+            }
+        }
+        defer {
+            for (pending.items) |item| self.allocator.free(item.stream);
+            pending.deinit(self.allocator);
+        }
+        if (wake_now) {
+            if (self.io) |io| {
+                io.futexWake(u32, &self.stream_epoch.raw, std.math.maxInt(u32));
+            }
+            if (notify_now) |notify| {
+                for (pending.items) |item| {
+                    notify.on_publish(notify.context, item.stream, item.sequence);
+                }
+            }
+        }
+    }
 
-    fn rollbackTransaction(_: *anyopaque, _: storage.Transaction) !void {}
+    fn rollbackTransaction(context: *anyopaque, _: storage.Transaction) !void {
+        const self = ctx(context);
+        self.stream_lock.lock();
+        defer self.stream_lock.unlock();
+        if (self.tx_depth > 0) self.tx_depth -= 1;
+        if (self.tx_depth == 0) {
+            for (self.tx_pending_publishes.items) |item| self.allocator.free(item.stream);
+            self.tx_pending_publishes.clearRetainingCapacity();
+        }
+    }
 
     fn verify(context: *anyopaque, allocator: std.mem.Allocator) ![]storage.VerificationIssue {
         const self = ctx(context);
@@ -800,6 +988,8 @@ pub const InMemoryAdapter = struct {
         .vector_search = vectorSearch,
         .append_stream = appendStream,
         .read_stream = readStream,
+        .wait_stream = waitForStream,
+        .set_stream_notify = setStreamNotify,
         .begin_transaction = beginTransaction,
         .commit_transaction = commitTransaction,
         .rollback_transaction = rollbackTransaction,
@@ -1230,4 +1420,82 @@ test "in-memory adapter deletes edges, stems plurals, and sequences streams inde
     try std.testing.expectEqual(@as(u64, 1), (try adapter.appendStream("s.a", "{}")).sequence);
     try std.testing.expectEqual(@as(u64, 1), (try adapter.appendStream("s.b", "{}")).sequence);
     try std.testing.expectEqual(@as(u64, 2), (try adapter.appendStream("s.a", "{}")).sequence);
+}
+
+test "in-memory adapter waitForStream wakes immediately on commit and notifies listeners" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var adapter_state = InMemoryAdapter.initWithIo(allocator, io);
+    defer adapter_state.deinit();
+    const adapter = adapter_state.adapter();
+
+    const NotifyTracker = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        last_seq: std.atomic.Value(u64) = .init(0),
+
+        fn onPublish(ctx_ptr: *anyopaque, stream: []const u8, seq: u64) void {
+            if (!std.mem.eql(u8, stream, "quipu.extract.requested")) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.last_seq.store(seq, .release);
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+    var tracker = NotifyTracker{};
+    adapter.setStreamNotify(.{ .context = &tracker, .on_publish = NotifyTracker.onPublish });
+
+    const Waiter = struct {
+        store: storage.Adapter,
+        allocator: std.mem.Allocator,
+        ready: std.atomic.Value(bool) = .init(false),
+        got_count: usize = 0,
+        got_seq: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.ready.store(true, .release);
+            const entries = self.store.waitForStream(self.allocator, "quipu.extract.requested", 0, 10, 5000) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer {
+                for (entries) |entry| {
+                    self.allocator.free(entry.stream);
+                    self.allocator.free(entry.payload_json);
+                }
+                self.allocator.free(entries);
+            }
+            self.got_count = entries.len;
+            if (entries.len > 0) self.got_seq = entries[0].sequence;
+        }
+    };
+
+    var waiter = Waiter{ .store = adapter, .allocator = allocator };
+    const started = std.Io.Timestamp.now(io, .awake);
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    while (!waiter.ready.load(.acquire)) std.atomic.spinLoopHint();
+    _ = io.sleep(std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+
+    // Rolled-back transaction must not notify; committed transaction wakes immediately.
+    {
+        const rolled_tx = try adapter.beginTransaction();
+        try adapter.rollbackTransaction(rolled_tx);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracker.count.load(.acquire));
+
+    {
+        const tx = try adapter.beginTransaction();
+        _ = try adapter.appendStream("quipu.extract.requested", "{\"job\":1}");
+        try std.testing.expectEqual(@as(usize, 0), tracker.count.load(.acquire));
+        try adapter.commitTransaction(tx);
+    }
+
+    thread.join();
+    const elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
+    try std.testing.expectEqual(@as(?anyerror, null), waiter.err);
+    try std.testing.expectEqual(@as(usize, 1), waiter.got_count);
+    try std.testing.expectEqual(@as(u64, 1), waiter.got_seq);
+    try std.testing.expectEqual(@as(usize, 1), tracker.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), tracker.last_seq.load(.acquire));
+    try std.testing.expect(elapsed_ms < 1000);
 }

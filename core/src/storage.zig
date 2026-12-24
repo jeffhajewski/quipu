@@ -330,6 +330,11 @@ pub const StreamEntry = struct {
     payload_json: []const u8,
 };
 
+pub const StreamNotify = struct {
+    context: *anyopaque,
+    on_publish: *const fn (context: *anyopaque, stream: []const u8, sequence: u64) void,
+};
+
 pub const Transaction = struct {
     id: u64,
 };
@@ -361,6 +366,8 @@ pub const Adapter = struct {
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
         append_stream: *const fn (*anyopaque, []const u8, []const u8) anyerror!StreamEntry,
         read_stream: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize) anyerror![]StreamEntry,
+        wait_stream: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize, u32) anyerror![]StreamEntry = null,
+        set_stream_notify: ?*const fn (*anyopaque, ?StreamNotify) void = null,
         begin_transaction: *const fn (*anyopaque) anyerror!Transaction,
         commit_transaction: *const fn (*anyopaque, Transaction) anyerror!void,
         rollback_transaction: *const fn (*anyopaque, Transaction) anyerror!void,
@@ -463,6 +470,30 @@ pub const Adapter = struct {
         limit: usize,
     ) ![]StreamEntry {
         return self.vtable.read_stream(self.context, allocator, stream, after_sequence, limit);
+    }
+
+    /// Reads up to `limit` stream records after `after_sequence`, waiting up to
+    /// `timeout_ms` for a commit wakeup when no matching records are immediately
+    /// available. Returns an empty slice when `timeout_ms` elapses.
+    pub fn waitForStream(
+        self: Adapter,
+        allocator: std.mem.Allocator,
+        stream: []const u8,
+        after_sequence: u64,
+        limit: usize,
+        timeout_ms: u32,
+    ) ![]StreamEntry {
+        if (self.vtable.wait_stream) |wait_fn| {
+            return wait_fn(self.context, allocator, stream, after_sequence, limit, timeout_ms);
+        }
+        return self.vtable.read_stream(self.context, allocator, stream, after_sequence, limit);
+    }
+
+    /// Registers or clears a callback invoked when a stream entry is committed.
+    pub fn setStreamNotify(self: Adapter, notify: ?StreamNotify) void {
+        if (self.vtable.set_stream_notify) |set_fn| {
+            set_fn(self.context, notify);
+        }
     }
 
     pub fn beginTransaction(self: Adapter) !Transaction {

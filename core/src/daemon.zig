@@ -12,10 +12,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const in_memory_storage = @import("in_memory_storage.zig");
+const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
 const protocol = @import("protocol.zig");
 const runtime_mod = @import("runtime.zig");
 const schema = @import("schema.zig");
+const streams = @import("streams.zig");
 
 const Value = std.json.Value;
 
@@ -24,6 +26,7 @@ const Value = std.json.Value;
 pub const max_socket_path_bytes: usize = 100;
 pub const max_request_line_bytes: usize = 1024 * 1024;
 pub const max_response_line_bytes: usize = 16 * 1024 * 1024;
+pub const default_worker_interval_ms: u32 = 2_000;
 
 pub const oversized_request = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"system.invalid\",\"params\":{}}";
 
@@ -35,6 +38,10 @@ pub const ServeOptions = struct {
     http_address: ?std.Io.net.IpAddress = null,
     http_port_out: ?*std.atomic.Value(u16) = null,
     enable_stdio: bool = false,
+    /// Idle fallback interval between background worker sweeps when background
+    /// workers are enabled. Stream commits and write RPCs wake workers
+    /// immediately without waiting for this interval.
+    worker_interval_ms: u32 = default_worker_interval_ms,
 };
 
 /// Resolves the Unix domain socket path for a store:
@@ -310,6 +317,8 @@ const DaemonEvent = union(enum) {
     stdio_failed: anyerror,
     call: *PendingCall,
     work_done,
+    stream_published,
+    worker_tick,
 };
 
 const DaemonQueue = std.Io.Queue(DaemonEvent);
@@ -323,6 +332,62 @@ const ServeWake = struct {
         _ = self.queue.putUncancelable(self.io, &.{.work_done}, 0) catch {};
     }
 };
+
+const StreamWake = struct {
+    io: std.Io,
+    queue: *DaemonQueue,
+    dirty: std.atomic.Value(bool) = .init(false),
+    queued: std.atomic.Value(bool) = .init(false),
+
+    fn onPublish(context: *anyopaque, stream: []const u8, _: u64) void {
+        if (!isWorkerStream(stream)) return;
+        const self: *StreamWake = @ptrCast(@alignCast(context));
+        self.dirty.store(true, .release);
+        if (!self.queued.swap(true, .acq_rel)) {
+            _ = self.queue.putUncancelable(self.io, &.{.stream_published}, 0) catch {
+                self.queued.store(false, .release);
+            };
+        }
+    }
+};
+
+fn isWorkerStream(stream: []const u8) bool {
+    for (streams.worker_streams) |spec| {
+        if (std.mem.eql(u8, stream, spec.name)) return true;
+    }
+    return false;
+}
+
+const WorkerTickerContext = struct {
+    io: std.Io,
+    queue: *DaemonQueue,
+    stop_event: *std.Io.Event,
+    stopping: *std.atomic.Value(bool),
+    tick_queued: std.atomic.Value(bool) = .init(false),
+    interval_ms: u32,
+};
+
+fn workerTickerLoop(ctx: *WorkerTickerContext) void {
+    const interval_ms: i64 = @intCast(@max(ctx.interval_ms, 1));
+    while (!ctx.stopping.load(.acquire)) {
+        ctx.stop_event.waitTimeout(ctx.io, .{
+            .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(interval_ms),
+            },
+        }) catch |err| switch (err) {
+            error.Timeout => {
+                if (ctx.stopping.load(.acquire)) return;
+                if (!ctx.tick_queued.swap(true, .acq_rel)) {
+                    _ = ctx.queue.putUncancelable(ctx.io, &.{.worker_tick}, 0) catch return;
+                }
+                continue;
+            },
+            error.Canceled => return,
+        };
+        return;
+    }
+}
 
 const ClientRegistry = struct {
     mutex: std.Io.Mutex = .init,
@@ -494,19 +559,34 @@ pub fn serve(
     }
 
     var wake = ServeWake{ .io = io, .queue = &queue };
+    var stream_wake = StreamWake{ .io = io, .queue = &queue };
+    var stop_event: std.Io.Event = .unset;
+    var ticker_ctx = WorkerTickerContext{
+        .io = io,
+        .queue = &queue,
+        .stop_event = &stop_event,
+        .stopping = &stopping,
+        .interval_ms = if (options.worker_interval_ms == 0) default_worker_interval_ms else options.worker_interval_ms,
+    };
+    var ticker_thread: ?std.Thread = null;
     if (runtime.backgroundEnabled()) {
         runtime.background_notify = .{ .context = &wake, .wake = ServeWake.wake };
+        runtime.store.setStreamNotify(.{ .context = &stream_wake, .on_publish = StreamWake.onPublish });
+        ticker_thread = std.Thread.spawn(.{}, workerTickerLoop, .{&ticker_ctx}) catch null;
     }
 
     defer {
         if (runtime.backgroundEnabled()) {
+            runtime.store.setStreamNotify(null);
             runtime.cancelBackgroundWork();
             runtime.background_notify = null;
         }
         stopping.store(true, .release);
+        stop_event.set(io);
         queue.close(io);
         drainClosedQueue(io, allocator, &queue);
 
+        if (ticker_thread) |t| t.join();
         if (stdio_future) |*future| {
             future.cancel(io);
         }
@@ -530,17 +610,22 @@ pub fn serve(
     }
 
     if (runtime.backgroundEnabled()) {
-        advanceBackground(io, allocator, runtime);
+        advanceBackground(io, allocator, runtime, true, true);
     }
 
     while (true) {
         const event = queue.getOne(io) catch return;
+        var check_streams = false;
+        var force_dirty = false;
         switch (event) {
             .stdio_line => |line| {
                 defer allocator.free(line);
                 if (stdout) |out| {
                     try respondToStdio(allocator, runtime, out, line);
                 }
+                const saw_stream = stream_wake.dirty.swap(false, .acq_rel);
+                check_streams = saw_stream;
+                force_dirty = saw_stream;
             },
             .stdio_oversized => {
                 if (stdout) |out| {
@@ -553,11 +638,28 @@ pub fn serve(
             .call => |call| {
                 const should_stop = handlePendingCall(io, allocator, runtime, call);
                 if (should_stop) return;
+                const saw_stream = stream_wake.dirty.swap(false, .acq_rel);
+                check_streams = saw_stream;
+                force_dirty = saw_stream;
             },
-            .work_done => {},
+            .work_done => {
+                check_streams = stream_wake.dirty.swap(false, .acq_rel);
+            },
+            .stream_published => {
+                stream_wake.queued.store(false, .release);
+                _ = stream_wake.dirty.swap(false, .acq_rel);
+                check_streams = true;
+                force_dirty = true;
+            },
+            .worker_tick => {
+                ticker_ctx.tick_queued.store(false, .release);
+                _ = stream_wake.dirty.swap(false, .acq_rel);
+                check_streams = true;
+                force_dirty = true;
+            },
         }
         if (runtime.backgroundEnabled()) {
-            advanceBackground(io, allocator, runtime);
+            advanceBackground(io, allocator, runtime, check_streams, force_dirty);
         }
     }
 }
@@ -893,9 +995,30 @@ fn buildShutdownResponseIfRequested(allocator: std.mem.Allocator, raw_request: [
     return writer.toOwnedSlice() catch null;
 }
 
-fn advanceBackground(io: std.Io, allocator: std.mem.Allocator, runtime: *runtime_mod.Runtime) void {
+fn advanceBackground(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    runtime: *runtime_mod.Runtime,
+    check_streams: bool,
+    force_dirty: bool,
+) void {
     if (runtime.backgroundReady()) {
         _ = runtime.finishBackgroundWork(allocator) catch |err| reportBackgroundError(io, "finishing", err);
+    }
+    if (check_streams) {
+        if (jobs.materializeDefaultStreams(allocator, runtime.store, .{})) |summaries| {
+            defer allocator.free(summaries);
+            for (summaries) |summary| {
+                if (summary.createdCount > 0) {
+                    runtime.background_dirty = true;
+                }
+            }
+        } else |err| {
+            reportBackgroundError(io, "materializing", err);
+        }
+    }
+    if (force_dirty and !runtime.backgroundActive()) {
+        runtime.background_dirty = true;
     }
     _ = runtime.startBackgroundWork(allocator) catch |err| reportBackgroundError(io, "starting", err);
 }
@@ -1365,4 +1488,196 @@ test "daemon serializes concurrent Unix socket clients against one LatticeDB sto
     const issues = try adapter_state.adapter().verify(allocator);
     defer allocator.free(issues);
     try std.testing.expectEqual(@as(usize, 0), issues.len);
+}
+
+test "daemon wakes background workers immediately on remember and stream publish under 5000ms worker interval" {
+    const providers = @import("providers.zig");
+    const summaries = @import("summaries.zig");
+    const storage = @import("storage.zig");
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_abs);
+
+    const raw_sock = try std.fmt.allocPrint(allocator, "{s}/wakeup.sock", .{tmp_abs});
+    defer allocator.free(raw_sock);
+    const socket_path = (try resolveSocketPath(allocator, io, null, null, raw_sock)).?;
+    defer allocator.free(socket_path);
+    defer unlinkSocketFile(io, socket_path);
+
+    const WakeupExtractor = struct {
+        extract_calls: std.atomic.Value(usize) = .init(0),
+
+        fn respond(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+            if (std.mem.startsWith(u8, turn.system_prompt, summaries.session_prompt) or
+                std.mem.startsWith(u8, turn.system_prompt, summaries.topic_prompt))
+            {
+                return alloc.dupe(u8, "{\"title\":\"Pets\",\"summary\":\"The user adopted pets.\"}");
+            }
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            _ = self.extract_calls.fetchAdd(1, .acq_rel);
+            if (std.mem.indexOf(u8, turn.user_content, "corgi named Waffle") != null) {
+                return alloc.dupe(
+                    u8,
+                    "{\"assertions\":[{\"text\":\"The user adopted a corgi named Waffle.\",\"messageIndex\":0,\"quote\":\"adopted a corgi named Waffle\"}]}",
+                );
+            }
+            if (std.mem.indexOf(u8, turn.user_content, "parrot named Mango") != null) {
+                return alloc.dupe(
+                    u8,
+                    "{\"assertions\":[{\"text\":\"The user adopted a parrot named Mango.\",\"messageIndex\":0,\"quote\":\"adopted a parrot named Mango\"}]}",
+                );
+            }
+            return alloc.dupe(u8, "{\"assertions\":[]}");
+        }
+
+        fn endpoint(self: *@This()) providers.ProviderEndpoint {
+            return .{
+                .kind = .callback,
+                .name = "wakeup-test-extractor",
+                .model = "wakeup-test-model",
+                .callback = .{ .context = self, .respond = respond },
+            };
+        }
+    };
+
+    var extractor = WakeupExtractor{};
+    var mem_store: if (!build_options.enable_lattice) in_memory_storage.InMemoryAdapter else void =
+        if (comptime !build_options.enable_lattice) in_memory_storage.InMemoryAdapter.initWithIo(allocator, io) else {};
+    defer if (comptime !build_options.enable_lattice) mem_store.deinit();
+
+    const db_path = try std.fmt.allocPrint(allocator, "{s}/wakeup.lattice", .{tmp_abs});
+    defer allocator.free(db_path);
+    var lat_store: if (build_options.enable_lattice) lattice_storage.LatticeAdapter else void =
+        if (comptime build_options.enable_lattice) try lattice_storage.LatticeAdapter.open(allocator, db_path, .{ .io = io }) else {};
+    defer if (comptime build_options.enable_lattice) lat_store.deinit();
+
+    const store: storage.Adapter = if (comptime build_options.enable_lattice) lat_store.adapter() else mem_store.adapter();
+    try schema.ensure(allocator, store);
+
+    var health = protocol.Health.default();
+    if (build_options.enable_lattice) {
+        health.db_path = db_path;
+        health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
+    }
+    var runtime = runtime_mod.Runtime.initWithOptions(store, health, .{
+        .io = io,
+        .extract_provider = extractor.endpoint(),
+        .background_workers = true,
+    });
+    defer runtime.deinit();
+
+    const DaemonRunner = struct {
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        runtime: *runtime_mod.Runtime,
+        socket_path: []const u8,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            serve(self.io, self.allocator, self.runtime, null, .{
+                .socket_path = self.socket_path,
+                .socket_required = true,
+                .worker_interval_ms = 5000,
+            }) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+
+    var runner = DaemonRunner{
+        .io = io,
+        .allocator = allocator,
+        .runtime = &runtime,
+        .socket_path = socket_path,
+    };
+    const server_thread = try std.Thread.spawn(.{}, DaemonRunner.run, .{&runner});
+    var server_joined = false;
+    defer if (!server_joined) {
+        if (requestShutdown(allocator, io, socket_path)) |resp| {
+            allocator.free(resp);
+        } else |_| {}
+        server_thread.join();
+    };
+    try std.testing.expect(waitForDaemon(allocator, io, socket_path, 2000));
+    // Let the initial startup sweep settle so the daemon is parked idle.
+    _ = io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+
+    // 1. First `memory.remember` wakes background worker immediately (well under 5000ms).
+    const first_start = std.Io.Timestamp.now(io, .awake);
+    const remember_1 = try sendOneRequest(
+        allocator,
+        io,
+        socket_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s-waffle\",\"scope\":{\"projectId\":\"proj-wake\"},\"messages\":[{\"role\":\"user\",\"content\":\"We adopted a corgi named Waffle today.\"}],\"extract\":true}}",
+    );
+    defer allocator.free(remember_1);
+    try std.testing.expect(std.mem.indexOf(u8, remember_1, "\"queuedJobs\"") != null);
+
+    var found_waffle = false;
+    while (first_start.untilNow(io, .awake).toMilliseconds() < 1500) {
+        const search_resp = try sendOneRequest(
+            allocator,
+            io,
+            socket_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"memory.search\",\"params\":{\"query\":\"Waffle\",\"scope\":{\"projectId\":\"proj-wake\"},\"mode\":\"fts\",\"labels\":[\"Assertion\"],\"limit\":5}}",
+        );
+        const hit = std.mem.indexOf(u8, search_resp, "\"type\":\"assertion\"") != null and
+            std.mem.indexOf(u8, search_resp, "corgi named Waffle") != null;
+        allocator.free(search_resp);
+        if (hit) {
+            found_waffle = true;
+            break;
+        }
+        _ = io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    const first_elapsed_ms = first_start.untilNow(io, .awake).toMilliseconds();
+    try std.testing.expect(found_waffle);
+    try std.testing.expect(first_elapsed_ms < 1500);
+
+    // 2. Second `memory.remember` after returning to idle also wakes immediately.
+    _ = io.sleep(std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+    const second_start = std.Io.Timestamp.now(io, .awake);
+    const remember_2 = try sendOneRequest(
+        allocator,
+        io,
+        socket_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s-mango\",\"scope\":{\"projectId\":\"proj-wake\"},\"messages\":[{\"role\":\"user\",\"content\":\"We adopted a parrot named Mango yesterday.\"}],\"extract\":true}}",
+    );
+    defer allocator.free(remember_2);
+
+    var found_mango = false;
+    while (second_start.untilNow(io, .awake).toMilliseconds() < 1500) {
+        const search_resp = try sendOneRequest(
+            allocator,
+            io,
+            socket_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"memory.search\",\"params\":{\"query\":\"Mango\",\"scope\":{\"projectId\":\"proj-wake\"},\"mode\":\"fts\",\"labels\":[\"Assertion\"],\"limit\":5}}",
+        );
+        const hit = std.mem.indexOf(u8, search_resp, "\"type\":\"assertion\"") != null and
+            std.mem.indexOf(u8, search_resp, "parrot named Mango") != null;
+        allocator.free(search_resp);
+        if (hit) {
+            found_mango = true;
+            break;
+        }
+        _ = io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    const second_elapsed_ms = second_start.untilNow(io, .awake).toMilliseconds();
+    try std.testing.expect(found_mango);
+    try std.testing.expect(second_elapsed_ms < 1500);
+    try std.testing.expect(extractor.extract_calls.load(.acquire) >= 2);
+
+    // 3. Shutdown cancels the 5000ms idle ticker immediately without hanging.
+    const stop_start = std.Io.Timestamp.now(io, .awake);
+    const stop_resp = try requestShutdown(allocator, io, socket_path);
+    defer allocator.free(stop_resp);
+    server_thread.join();
+    server_joined = true;
+    try std.testing.expect(stop_start.untilNow(io, .awake).toMilliseconds() < 1000);
+    try std.testing.expectEqual(@as(?anyerror, null), runner.err);
 }

@@ -16,9 +16,12 @@ const LatticeOptions = if (build_options.enable_lattice) lattice_storage.Options
 const LatticeEmbeddingProviderKind = if (build_options.enable_lattice) lattice_storage.EmbeddingProviderKind else enum {
     hash,
     openai_compatible,
+    ollama,
 };
 /// Native width of `text-embedding-3-small`, the default hosted embedding model.
 const default_hosted_embedding_dimensions: u16 = 1536;
+/// Native width of `nomic-embed-text`, the default local Ollama embedding model.
+const default_ollama_embedding_dimensions: u16 = 768;
 /// A rerank call past this deadline is abandoned and retrieval keeps fused order.
 const default_reranker_timeout_ms: u32 = 30_000;
 /// How long one chat call to a model provider may take. A connection that
@@ -62,6 +65,7 @@ const RuntimeConfig = struct {
     background: ?[]const u8 = null,
     /// `--consolidate on|off`: whether extraction queues consolidation jobs.
     consolidate: ?[]const u8 = null,
+    worker_interval_ms: ?u32 = null,
     reranker_url: ?[]const u8 = null,
     reranker_model: ?[]const u8 = null,
     reranker_api_key: ?[]const u8 = null,
@@ -77,6 +81,7 @@ const FileConfig = struct {
     vector_dimensions: ?u16 = null,
     background: ?[]const u8 = null,
     consolidate: ?[]const u8 = null,
+    worker_interval_ms: ?u32 = null,
     llm_provider: ?[]const u8 = null,
     llm_url: ?[]const u8 = null,
     llm_model: ?[]const u8 = null,
@@ -322,8 +327,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    const worker_interval_ms = workerIntervalFromConfig(config, file_config, init.environ_map);
+
     if (build_options.enable_lattice and config.db_path != null) {
-        const lattice_options = latticeOptionsFromConfig(init.io, init.environ_map, config, file_config) catch |err| {
+        const lattice_options = latticeOptionsFromConfig(arena, init.io, init.environ_map, config, file_config, true) catch |err| {
             try reportLatticeConfigError(init.io, err);
             std.process.exit(1);
         };
@@ -357,21 +364,21 @@ pub fn main(init: std.process.Init) !void {
         health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
         var runtime = runtime_mod.Runtime.initWithNextIdAndOptions(adapter_state.adapter(), health, adapter_state.nextRuntimeId(), runtime_options);
         defer runtime.deinit();
-        runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address) catch |err| {
+        runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address, worker_interval_ms) catch |err| {
             if (err == error.CliCommandFailed) std.process.exit(1);
             return err;
         };
         return;
     }
 
-    var adapter_state = in_memory_storage.InMemoryAdapter.init(allocator);
+    var adapter_state = in_memory_storage.InMemoryAdapter.initWithIo(allocator, init.io);
     defer adapter_state.deinit();
     var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
     runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     var runtime = runtime_mod.Runtime.initWithOptions(adapter_state.adapter(), protocol.Health.default(), runtime_options);
     defer runtime.deinit();
-    runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address) catch |err| {
+    runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address, worker_interval_ms) catch |err| {
         if (err == error.CliCommandFailed) std.process.exit(1);
         return err;
     };
@@ -381,7 +388,7 @@ fn reportLatticeConfigError(io: std.Io, err: anyerror) !void {
     switch (err) {
         error.MissingOpenRouterApiKey => try printStartupError(io, "embedding provider 'openrouter' requires OPENROUTER_API_KEY or QUIPU_EMBEDDING_API_KEY"),
         error.MissingOpenAiApiKey => try printStartupError(io, "embedding provider 'openai' requires OPENAI_API_KEY or QUIPU_EMBEDDING_API_KEY"),
-        error.InvalidEmbeddingProvider => try printStartupError(io, "unsupported --embedding-provider; expected hash, openai, openrouter, or openai-compatible"),
+        error.InvalidEmbeddingProvider => try printStartupError(io, "unsupported --embedding-provider; expected hash, ollama, openai, openrouter, or openai-compatible"),
         else => try printStartupError(io, @errorName(err)),
     }
 }
@@ -394,7 +401,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -550,6 +557,17 @@ fn parseCliArgs(
         } else if (std.mem.eql(u8, arg, "--background")) {
             const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
             config.background = try validateSwitchValue(allocator, arg, raw, err_out);
+        } else if (std.mem.eql(u8, arg, "--worker-interval-ms")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            const val = std.fmt.parseInt(u32, raw, 10) catch {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --worker-interval-ms value '{s}'", .{raw});
+                return error.InvalidCliArgs;
+            };
+            if (val == 0) {
+                err_out.* = "--worker-interval-ms must be positive";
+                return error.InvalidCliArgs;
+            }
+            config.worker_interval_ms = val;
         } else if (std.mem.eql(u8, arg, "--reranker-url")) {
             config.reranker_url = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--reranker-model")) {
@@ -642,6 +660,16 @@ fn parseFileConfig(
             if (std.mem.eql(u8, key, "http") or std.mem.eql(u8, key, "http_listen") or std.mem.eql(u8, key, "httpListen")) config.http_listen = value.?;
             if (std.mem.eql(u8, key, "background")) config.background = value.?;
             if (std.mem.eql(u8, key, "consolidate")) config.consolidate = value.?;
+            if (std.mem.eql(u8, key, "worker_interval_ms") or std.mem.eql(u8, key, "workerIntervalMs")) {
+                const parsed = std.fmt.parseInt(u32, value.?, 10) catch null;
+                if (parsed) |ms| if (ms > 0) {
+                    config.worker_interval_ms = ms;
+                };
+            }
+            if (std.mem.eql(u8, key, "embedding_provider") or std.mem.eql(u8, key, "embeddingProvider")) config.embedding_provider = value.?;
+            if (std.mem.eql(u8, key, "embedding_model") or std.mem.eql(u8, key, "embeddingModel")) config.embedding_model = value.?;
+            if (std.mem.eql(u8, key, "embedding_url") or std.mem.eql(u8, key, "embeddingUrl")) config.embedding_url = value.?;
+            if (std.mem.eql(u8, key, "embedding_api_key") or std.mem.eql(u8, key, "embeddingApiKey")) config.embedding_api_key = value.?;
             if (std.mem.eql(u8, key, "vector_dimensions") or std.mem.eql(u8, key, "vectorDimensions")) {
                 config.vector_dimensions = std.fmt.parseInt(u16, value.?, 10) catch null;
             }
@@ -694,7 +722,14 @@ fn yamlScalar(allocator: std.mem.Allocator, environ_map: *std.process.Environ.Ma
     return try allocator.dupe(u8, value);
 }
 
-fn latticeOptionsFromConfig(io: std.Io, environ_map: *std.process.Environ.Map, config: RuntimeConfig, file_config: FileConfig) !LatticeOptions {
+fn latticeOptionsFromConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *std.process.Environ.Map,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    inspect_existing_db: bool,
+) !LatticeOptions {
     if (comptime !build_options.enable_lattice) {
         return .{};
     }
@@ -705,33 +740,55 @@ fn latticeOptionsFromConfig(io: std.Io, environ_map: *std.process.Environ.Map, c
     const provider = try parseEmbeddingProvider(provider_name);
     const is_openrouter = isProviderName(provider_name, "openrouter");
     const is_openai = isProviderName(provider_name, "openai");
+    const is_ollama = provider == .ollama;
     const hosted_openai_embeddings = provider == .openai_compatible and (is_openrouter or is_openai);
     const configured_dimensions = config.vector_dimensions orelse
         envU16(environ_map, "QUIPU_VECTOR_DIMENSIONS") orelse
         (if (is_openrouter) envU16(environ_map, "OPENROUTER_EMBEDDING_DIMENSIONS") else null) orelse
         (if (is_openai) envU16(environ_map, "OPENAI_EMBEDDING_DIMENSIONS") else null) orelse
+        (if (is_ollama) envU16(environ_map, "OLLAMA_EMBEDDING_DIMENSIONS") else null) orelse
         file_config.vector_dimensions;
-    // Hosted models default to their native width; ask the provider to shorten
-    // vectors only when a width was configured.
+    const existing_db_dimensions: ?u16 = if (is_ollama and configured_dimensions == null and inspect_existing_db and config.db_path != null)
+        lattice_storage.LatticeAdapter.storedVectorDimensions(io, config.db_path.?)
+    else
+        null;
+    // Hosted models and local Ollama default to their native widths; existing
+    // Ollama stores preserve their recorded dimensions when none were stated.
     const vector_dimensions = configured_dimensions orelse
-        if (hosted_openai_embeddings) default_hosted_embedding_dimensions else @as(u16, 128);
+        existing_db_dimensions orelse
+        if (is_ollama)
+            default_ollama_embedding_dimensions
+        else if (hosted_openai_embeddings)
+            default_hosted_embedding_dimensions
+        else
+            @as(u16, 128);
     const requested_page_size = config.page_size orelse
         envU32(environ_map, "QUIPU_LATTICE_PAGE_SIZE") orelse
         file_config.page_size orelse
         @as(u32, 4096);
     const page_size = normalizePageSize(@max(requested_page_size, pageSizeForVectorDimensions(vector_dimensions)));
     const embedding_model = config.embedding_model orelse
+        (if (is_ollama) environ_map.get("OLLAMA_EMBEDDING_MODEL") else null) orelse
         environ_map.get("QUIPU_EMBEDDING_MODEL") orelse
         (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_MODEL") else null) orelse
         (if (is_openai) environ_map.get("OPENAI_EMBEDDING_MODEL") else null) orelse
         file_config.embedding_model orelse
-        if (provider == .openai_compatible and is_openrouter)
+        if (is_ollama)
+            "nomic-embed-text"
+        else if (provider == .openai_compatible and is_openrouter)
             "openai/text-embedding-3-small"
         else if (provider == .openai_compatible and (is_openai or isProviderName(provider_name, "openai-compatible") or isProviderName(provider_name, "http")))
             "text-embedding-3-small"
         else
             "lattice_hash_embed";
-    const embedding_url = config.embedding_url orelse
+    const embedding_url: []const u8 = if (is_ollama) blk: {
+        if (config.embedding_url) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
+        if (environ_map.get("OLLAMA_EMBEDDING_URL")) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
+        if (environ_map.get("QUIPU_EMBEDDING_URL")) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
+        if (environ_map.get("OLLAMA_BASE_URL")) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, true);
+        if (file_config.embedding_url) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
+        break :blk lattice_storage.default_ollama_embedding_url;
+    } else config.embedding_url orelse
         environ_map.get("QUIPU_EMBEDDING_URL") orelse
         (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_URL") else null) orelse
         (if (is_openai) environ_map.get("OPENAI_EMBEDDING_URL") else null) orelse
@@ -743,7 +800,9 @@ fn latticeOptionsFromConfig(io: std.Io, environ_map: *std.process.Environ.Map, c
     const embedding_api_key = config.embedding_api_key orelse
         environ_map.get("QUIPU_EMBEDDING_API_KEY") orelse
         file_config.embedding_api_key orelse
-        if (is_openai)
+        if (is_ollama)
+            environ_map.get("OLLAMA_API_KEY")
+        else if (is_openai)
             environ_map.get("OPENAI_API_KEY")
         else if (is_openrouter)
             environ_map.get("OPENROUTER_API_KEY")
@@ -759,6 +818,7 @@ fn latticeOptionsFromConfig(io: std.Io, environ_map: *std.process.Environ.Map, c
         .io = io,
         .page_size = page_size,
         .vector_dimensions = vector_dimensions,
+        .adopt_existing_dimensions = is_ollama and configured_dimensions == null and inspect_existing_db,
         .embedding_provider = provider,
         .embedding_url = embedding_url,
         .embedding_model = embedding_model,
@@ -1200,6 +1260,7 @@ fn ollamaAvailable(allocator: std.mem.Allocator, io: std.Io) bool {
 
 fn parseEmbeddingProvider(provider: []const u8) !LatticeEmbeddingProviderKind {
     if (isProviderName(provider, "hash") or isProviderName(provider, "lattice_hash_embed")) return .hash;
+    if (isProviderName(provider, "ollama")) return .ollama;
     if (isProviderName(provider, "openrouter") or
         isProviderName(provider, "openai") or
         isProviderName(provider, "openai-compatible") or
@@ -1301,6 +1362,18 @@ fn envBool(environ_map: *std.process.Environ.Map, key: []const u8) bool {
         std.ascii.eqlIgnoreCase(value, "on");
 }
 
+fn workerIntervalFromConfig(
+    config: RuntimeConfig,
+    file_config: FileConfig,
+    environ_map: *std.process.Environ.Map,
+) u32 {
+    const configured = config.worker_interval_ms orelse
+        envU32(environ_map, "QUIPU_WORKER_INTERVAL_MS") orelse
+        file_config.worker_interval_ms orelse
+        daemon.default_worker_interval_ms;
+    return if (configured == 0) daemon.default_worker_interval_ms else configured;
+}
+
 fn pageSizeForVectorDimensions(dimensions: u16) u32 {
     const vector_bytes = @as(u32, dimensions) * @sizeOf(f32);
     return normalizePageSize(vector_bytes + 1024);
@@ -1323,6 +1396,7 @@ fn runCommand(
     store: storage.Adapter,
     socket_path: ?[]const u8,
     http_address: ?std.Io.net.IpAddress,
+    worker_interval_ms: u32,
 ) !void {
     _ = config;
     var stdout_buffer: [4096]u8 = undefined;
@@ -1795,6 +1869,7 @@ fn runCommand(
             .socket_required = false,
             .http_address = http_address,
             .enable_stdio = true,
+            .worker_interval_ms = worker_interval_ms,
         });
     }
 
@@ -1805,10 +1880,12 @@ fn runCommand(
                 .socket_required = socket_path != null,
                 .http_address = http_address,
                 .enable_stdio = false,
+                .worker_interval_ms = worker_interval_ms,
             });
         }
         return daemon.serve(io, allocator, runtime, stdout, .{
             .enable_stdio = true,
+            .worker_interval_ms = worker_interval_ms,
         });
     }
 
@@ -2017,7 +2094,9 @@ fn runReindexCommand(
             return printCliError(stdout, allocator, "cannot reindex while 'quipu serve' is running; run 'quipu stop' first");
         }
     }
-    const lattice_options = latticeOptionsFromConfig(io, environ_map, config, file_config) catch |err| {
+    var reindex_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer reindex_arena_state.deinit();
+    const lattice_options = latticeOptionsFromConfig(reindex_arena_state.allocator(), io, environ_map, config, file_config, false) catch |err| {
         try reportLatticeConfigError(io, err);
         return error.CliCommandFailed;
     };
@@ -2854,7 +2933,7 @@ test "openai embedding config, GEMINI_API_KEY, parseFileConfig, and smart serve 
     try std.testing.expectEqualStrings("http://127.0.0.1:7341/v1/rerank", runtime_opts.reranker.url.?);
 
     if (comptime build_options.enable_lattice) {
-        const lattice_opts = try latticeOptionsFromConfig(std.testing.io, &env, .{}, file_cfg);
+        const lattice_opts = try latticeOptionsFromConfig(arena, std.testing.io, &env, .{}, file_cfg, true);
         try std.testing.expectEqualStrings("https://api.openai.com/v1/embeddings", lattice_opts.embedding_url);
         try std.testing.expectEqualStrings("text-embedding-3-small", lattice_opts.embedding_model);
         try std.testing.expectEqualStrings("sk-openai-test", lattice_opts.embedding_api_key.?);
@@ -2870,4 +2949,121 @@ test "openai embedding config, GEMINI_API_KEY, parseFileConfig, and smart serve 
     try std.testing.expect(!backgroundWorkersFromConfig(&.{"serve-stdio"}, .{}, .{}, &env, http_extractor));
     try std.testing.expect(!consolidateFromConfig(&.{"serve-stdio"}, .{}, .{}, &env, http_extractor));
     try std.testing.expect(!consolidateFromConfig(&.{"serve"}, .{}, file_cfg, &env, http_extractor));
+}
+
+test "ollama embedding config, URL normalization, existing store dimensions, and worker interval resolve cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(LatticeEmbeddingProviderKind.hash, try parseEmbeddingProvider("hash"));
+    try std.testing.expectEqual(LatticeEmbeddingProviderKind.ollama, try parseEmbeddingProvider("ollama"));
+    try std.testing.expectEqual(LatticeEmbeddingProviderKind.ollama, try parseEmbeddingProvider("OLLAMA"));
+
+    // CLI parsing accepts --embedding-provider ollama and --worker-interval-ms.
+    var err_msg: ?[]const u8 = null;
+    const cli = try parseCliArgs(
+        arena,
+        &.{ "quipu", "--embedding-provider", "ollama", "--worker-interval-ms", "5000", "serve" },
+        &err_msg,
+    );
+    try std.testing.expectEqualStrings("ollama", cli.config.embedding_provider.?);
+    try std.testing.expectEqual(@as(?u32, 5000), cli.config.worker_interval_ms);
+
+    err_msg = null;
+    try std.testing.expectError(
+        error.InvalidCliArgs,
+        parseCliArgs(arena, &.{ "quipu", "--worker-interval-ms", "0", "serve" }, &err_msg),
+    );
+
+    var env = std.process.Environ.Map.init(arena);
+    // Unrelated hosted keys must not leak into local Ollama auth headers.
+    try env.put("OPENAI_API_KEY", "sk-unrelated");
+    try env.put("OPENROUTER_API_KEY", "or-unrelated");
+
+    // Top-level quipu.yaml `embeddingProvider: ollama` and `workerIntervalMs`.
+    const yaml =
+        \\embeddingProvider: ollama
+        \\workerIntervalMs: 4500
+    ;
+    const file_cfg = try parseFileConfig(arena, &env, yaml);
+    try std.testing.expectEqualStrings("ollama", file_cfg.embedding_provider.?);
+    try std.testing.expectEqual(@as(?u32, 4500), file_cfg.worker_interval_ms);
+    try std.testing.expectEqual(@as(u32, 4500), workerIntervalFromConfig(.{}, file_cfg, &env));
+    try std.testing.expectEqual(@as(u32, 5000), workerIntervalFromConfig(cli.config, file_cfg, &env));
+
+    if (comptime build_options.enable_lattice) {
+        // 1. Global default when no embedding provider is set stays `hash` (128 dims).
+        const default_opts = try latticeOptionsFromConfig(arena, std.testing.io, &env, .{}, .{}, true);
+        try std.testing.expectEqual(LatticeEmbeddingProviderKind.hash, default_opts.embedding_provider);
+        try std.testing.expectEqual(@as(u16, 128), default_opts.vector_dimensions);
+        try std.testing.expectEqualStrings("lattice_hash_embed", default_opts.embedding_model);
+
+        // 2. `--embedding-provider ollama` defaults to `nomic-embed-text`, 768 dims, and `/api/embed`.
+        const ollama_defaults = try latticeOptionsFromConfig(
+            arena,
+            std.testing.io,
+            &env,
+            .{ .embedding_provider = "ollama" },
+            .{},
+            true,
+        );
+        try std.testing.expectEqual(LatticeEmbeddingProviderKind.ollama, ollama_defaults.embedding_provider);
+        try std.testing.expectEqual(@as(u16, 768), ollama_defaults.vector_dimensions);
+        try std.testing.expectEqualStrings("nomic-embed-text", ollama_defaults.embedding_model);
+        try std.testing.expectEqualStrings("http://localhost:11434/api/embed", ollama_defaults.embedding_url);
+        try std.testing.expectEqual(@as(?[]const u8, null), ollama_defaults.embedding_api_key);
+
+        // 3. `OLLAMA_BASE_URL` root and `/v1` normalize cleanly; `OLLAMA_EMBEDDING_URL` and `OLLAMA_EMBEDDING_MODEL` win.
+        try env.put("QUIPU_EMBEDDING_PROVIDER", "ollama");
+        try env.put("OLLAMA_BASE_URL", "http://127.0.0.1:11434/");
+        try env.put("QUIPU_EMBEDDING_MODEL", "mxbai-embed-large");
+        const from_base = try latticeOptionsFromConfig(arena, std.testing.io, &env, .{}, .{}, true);
+        try std.testing.expectEqualStrings("http://127.0.0.1:11434/api/embed", from_base.embedding_url);
+        try std.testing.expectEqualStrings("mxbai-embed-large", from_base.embedding_model);
+
+        try env.put("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1/");
+        try env.put("OLLAMA_EMBEDDING_MODEL", "snowflake-arctic-embed");
+        const from_v1 = try latticeOptionsFromConfig(arena, std.testing.io, &env, .{}, .{}, true);
+        try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/embeddings", from_v1.embedding_url);
+        try std.testing.expectEqualStrings("snowflake-arctic-embed", from_v1.embedding_model);
+
+        try env.put("OLLAMA_EMBEDDING_URL", "http://127.0.0.1:11434/api/embeddings");
+        const from_explicit_env = try latticeOptionsFromConfig(arena, std.testing.io, &env, .{}, .{}, true);
+        try std.testing.expectEqualStrings("http://127.0.0.1:11434/api/embeddings", from_explicit_env.embedding_url);
+
+        // 4. Opening an existing `.lattice` store with `--embedding-provider ollama` and no explicit
+        // `--vector-dimensions` preserves the store's recorded dimensions (384), while `reindex` targets 768.
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const existing_path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/existing-384.lattice", .{tmp.sub_path[0..]});
+        {
+            var created = try lattice_storage.LatticeAdapter.open(std.testing.allocator, existing_path, .{
+                .io = std.testing.io,
+                .vector_dimensions = 384,
+            });
+            created.deinit();
+        }
+        const preserved_opts = try latticeOptionsFromConfig(
+            arena,
+            std.testing.io,
+            &env,
+            .{ .db_path = existing_path, .embedding_provider = "ollama" },
+            .{},
+            true,
+        );
+        try std.testing.expectEqual(@as(u16, 384), preserved_opts.vector_dimensions);
+        var reopened = try lattice_storage.LatticeAdapter.open(std.testing.allocator, existing_path, preserved_opts);
+        reopened.deinit();
+
+        const reindex_opts = try latticeOptionsFromConfig(
+            arena,
+            std.testing.io,
+            &env,
+            .{ .db_path = existing_path, .embedding_provider = "ollama" },
+            .{},
+            false,
+        );
+        try std.testing.expectEqual(@as(u16, 768), reindex_opts.vector_dimensions);
+    }
 }

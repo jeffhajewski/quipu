@@ -26,9 +26,16 @@ const max_term_len: usize = 64;
 
 const default_page_size: u32 = 4096;
 const default_vector_dimensions: u16 = 128;
+pub const default_ollama_vector_dimensions: u16 = 768;
 const default_embedding_model = "lattice_hash_embed";
 const default_openrouter_embedding_url = "https://openrouter.ai/api/v1/embeddings";
 const default_openrouter_embedding_model = "openai/text-embedding-3-small";
+pub const default_ollama_embedding_url = "http://localhost:11434/api/embed";
+pub const default_ollama_embedding_model = "nomic-embed-text";
+const lattice_file_magic: u32 = 0x4C54_4442; // "LTDB"
+const lattice_ext_magic: u32 = 0x3458_544C; // "LTX4"
+const lattice_header_ext_offset: usize = 200;
+const lattice_header_dims_offset: usize = 204;
 /// Most inputs one batched embedding request carries. OpenAI accepts 2048.
 const embedding_batch_max_inputs: usize = 128;
 /// Most text bytes one batched embedding request carries. Every token covers at
@@ -39,12 +46,17 @@ const default_embedding_timeout_ms: u32 = 60_000;
 pub const EmbeddingProviderKind = enum {
     hash,
     openai_compatible,
+    ollama,
 };
 
 pub const Options = struct {
     io: std.Io,
     page_size: u32 = default_page_size,
     vector_dimensions: u16 = default_vector_dimensions,
+    /// When true and `path` already exists with a recorded vector index,
+    /// preserve the store's recorded vector dimensions instead of failing
+    /// with `error.VectorConfigMismatch`.
+    adopt_existing_dimensions: bool = false,
     embedding_provider: EmbeddingProviderKind = .hash,
     embedding_url: []const u8 = default_openrouter_embedding_url,
     embedding_model: []const u8 = default_embedding_model,
@@ -115,6 +127,11 @@ const TxUndoEntry = struct {
     }
 };
 
+const PendingStreamPublish = struct {
+    stream: []u8,
+    sequence: u64,
+};
+
 const ReadTx = struct {
     tx: *c.lattice_txn,
     owned: bool,
@@ -153,20 +170,54 @@ pub const LatticeAdapter = struct {
     tx_saved_persisted_runtime_id: u64 = 0,
     tx_saved_meta_node_id: ?u64 = null,
     tx_undo: std.ArrayList(TxUndoEntry) = .empty,
+    tx_pending_publishes: std.ArrayList(PendingStreamPublish) = .empty,
+    stream_notify: ?storage.StreamNotify = null,
     next_tx_id: u64 = 1,
     next_runtime_id: u64 = 1,
     /// Vectors from `prefetchEmbeddings`, keyed by the exact text embedded.
     /// Keys and values are owned and live until `clearPrefetched`.
     prefetched: std.StringHashMapUnmanaged([]f32) = .empty,
 
+    /// Inspects an existing `.lattice` database header without acquiring a
+    /// file lock and returns its recorded vector dimensions, or null when the
+    /// file does not exist or has no recorded format-4 vector configuration.
+    pub fn storedVectorDimensions(io: std.Io, path: []const u8) ?u16 {
+        const file = (if (std.fs.path.isAbsolute(path))
+            std.Io.Dir.openFileAbsolute(io, path, .{})
+        else
+            std.Io.Dir.cwd().openFile(io, path, .{})) catch return null;
+        defer file.close(io);
+
+        var header: [208]u8 = undefined;
+        const read_len = file.readPositionalAll(io, &header, 0) catch return null;
+        if (read_len < lattice_header_dims_offset + 2) return null;
+        const magic = std.mem.readInt(u32, header[0..4], .little);
+        if (magic != lattice_file_magic) return null;
+        const ext_magic = std.mem.readInt(u32, header[lattice_header_ext_offset..][0..4], .little);
+        if (ext_magic != lattice_ext_magic) return null;
+        const dims = std.mem.readInt(u16, header[lattice_header_dims_offset..][0..2], .little);
+        if (dims == 0 or dims > 4096) return null;
+        return dims;
+    }
+
     pub fn open(allocator: std.mem.Allocator, path: []const u8, options: Options) !LatticeAdapter {
         const owned_path = try allocator.dupe(u8, path);
         var owned_path_transferred = false;
         errdefer if (!owned_path_transferred) allocator.free(owned_path);
-        const owned_embedding_url = try allocator.dupeZ(u8, options.embedding_url);
+        const owned_embedding_url = if (options.embedding_provider == .ollama)
+            if (std.mem.eql(u8, options.embedding_url, default_openrouter_embedding_url))
+                try allocator.dupeZ(u8, default_ollama_embedding_url)
+            else
+                try normalizeOllamaEmbeddingUrl(allocator, options.embedding_url, false)
+        else
+            try allocator.dupeZ(u8, options.embedding_url);
         var owned_embedding_url_transferred = false;
         errdefer if (!owned_embedding_url_transferred) allocator.free(owned_embedding_url);
-        const owned_embedding_model = try allocator.dupeZ(u8, options.embedding_model);
+        const resolved_model = if (options.embedding_provider == .ollama and std.mem.eql(u8, options.embedding_model, default_embedding_model))
+            default_ollama_embedding_model
+        else
+            options.embedding_model;
+        const owned_embedding_model = try allocator.dupeZ(u8, resolved_model);
         var owned_embedding_model_transferred = false;
         errdefer if (!owned_embedding_model_transferred) allocator.free(owned_embedding_model);
         const owned_embedding_api_key = if (options.embedding_api_key) |api_key| try allocator.dupeZ(u8, api_key) else null;
@@ -176,17 +227,25 @@ pub const LatticeAdapter = struct {
         const path_z = try allocator.dupeZ(u8, path);
         defer allocator.free(path_z);
 
+        var effective_dimensions: u16 = options.vector_dimensions;
+        if (options.adopt_existing_dimensions) {
+            if (storedVectorDimensions(options.io, path)) |existing_dims| {
+                effective_dimensions = existing_dims;
+            }
+        }
+        const effective_page_size = @max(options.page_size, minPageSizeForDimensions(effective_dimensions));
+
         var opts = c.lattice_open_options_v5{
             .struct_size = @sizeOf(c.lattice_open_options_v5),
             .create = true,
             .read_only = false,
             .cache_size_mb = 100,
-            .page_size = options.page_size,
+            .page_size = effective_page_size,
             .enable_vector = true,
             // A store that already has a vector index opens only with the
             // dimensions and metric it records; anything else is
             // `error.VectorConfigMismatch`.
-            .vector_dimensions = options.vector_dimensions,
+            .vector_dimensions = effective_dimensions,
             .enable_wal = true,
             .enable_adjacency_cache = false,
             .lock = true,
@@ -203,7 +262,16 @@ pub const LatticeAdapter = struct {
             .changefeed_retention_value = 0,
         };
         var db: ?*c.lattice_database = null;
-        try check(c.lattice_open_v5(path_z.ptr, &opts, &db));
+        const open_rc = c.lattice_open_v5(path_z.ptr, &opts, &db);
+        if (open_rc == c.LATTICE_ERROR_CONFIG_MISMATCH and options.adopt_existing_dimensions) {
+            opts.vector_dimensions = 0;
+            try check(c.lattice_open_v5(path_z.ptr, &opts, &db));
+            if (storedVectorDimensions(options.io, path)) |folded_dims| {
+                effective_dimensions = folded_dims;
+            }
+        } else {
+            try check(open_rc);
+        }
 
         var self = LatticeAdapter{
             .allocator = allocator,
@@ -212,8 +280,8 @@ pub const LatticeAdapter = struct {
             .path = owned_path,
             .qid_to_node = std.StringHashMap(NodeIndex).init(allocator),
             .node_to_qid = std.AutoHashMap(u64, []const u8).init(allocator),
-            .page_size = options.page_size,
-            .vector_dimensions = options.vector_dimensions,
+            .page_size = effective_page_size,
+            .vector_dimensions = effective_dimensions,
             .embedding_provider = options.embedding_provider,
             .embedding_url = owned_embedding_url,
             .embedding_model = owned_embedding_model,
@@ -246,6 +314,8 @@ pub const LatticeAdapter = struct {
         }
         self.clearTxUndo();
         self.tx_undo.deinit(self.allocator);
+        self.clearTxPendingPublishes();
+        self.tx_pending_publishes.deinit(self.allocator);
         if (self.http_client) |*client| {
             client.deinit();
             self.http_client = null;
@@ -739,6 +809,11 @@ pub const LatticeAdapter = struct {
     fn clearTxUndo(self: *LatticeAdapter) void {
         for (self.tx_undo.items) |entry| entry.deinit(self.allocator);
         self.tx_undo.clearRetainingCapacity();
+    }
+
+    fn clearTxPendingPublishes(self: *LatticeAdapter) void {
+        for (self.tx_pending_publishes.items) |entry| self.allocator.free(entry.stream);
+        self.tx_pending_publishes.clearRetainingCapacity();
     }
 
     fn replayTxUndo(self: *LatticeAdapter) void {
@@ -1367,7 +1442,7 @@ pub const LatticeAdapter = struct {
     /// texts one request at a time, as it would without a prefetch.
     fn prefetchEmbeddings(context: *anyopaque, texts: []const []const u8) !void {
         const self = ctx(context);
-        if (self.embedding_provider != .openai_compatible) return;
+        if (self.embedding_provider == .hash) return;
 
         var pending = std.ArrayList([]const u8).empty;
         defer pending.deinit(self.allocator);
@@ -1392,7 +1467,7 @@ pub const LatticeAdapter = struct {
     }
 
     fn prefetchBatch(self: *LatticeAdapter, texts: []const []const u8) !void {
-        const vectors = try self.openAiCompatibleEmbedBatch(self.allocator, texts);
+        const vectors = try self.providerEmbedBatch(self.allocator, texts);
         defer self.allocator.free(vectors);
         var stored: usize = 0;
         defer for (vectors[stored..]) |vector| self.allocator.free(vector);
@@ -1425,21 +1500,33 @@ pub const LatticeAdapter = struct {
         var payload = stringValue(payload_json);
         var sequence: u64 = 0;
         try check(c.lattice_stream_publish_get_sequence(tx, stream.ptr, stream.len, "message", "message".len, &payload, &sequence));
-        if (write_tx.standalone) try check(c.lattice_commit(tx));
+        if (write_tx.standalone) {
+            try check(c.lattice_commit(tx));
+            if (self.stream_notify) |notify| {
+                notify.on_publish(notify.context, stream, sequence);
+            }
+        } else {
+            const owned_stream = try self.allocator.dupe(u8, stream);
+            errdefer self.allocator.free(owned_stream);
+            try self.tx_pending_publishes.append(self.allocator, .{
+                .stream = owned_stream,
+                .sequence = sequence,
+            });
+        }
         return .{ .stream = stream, .sequence = sequence, .payload_json = payload_json };
     }
 
-    fn readStream(
-        context: *anyopaque,
+    fn readStreamInternal(
+        self: *LatticeAdapter,
         allocator: std.mem.Allocator,
         stream: []const u8,
         after_sequence: u64,
         limit: usize,
+        timeout_ms: u32,
     ) ![]storage.StreamEntry {
-        const self = ctx(context);
         if (limit == 0) return allocator.alloc(storage.StreamEntry, 0);
         var batch: ?*c.lattice_stream_batch = null;
-        try check(c.lattice_stream_read(self.db, stream.ptr, stream.len, after_sequence, limit, 0, &batch));
+        try check(c.lattice_stream_read(self.db, stream.ptr, stream.len, after_sequence, limit, timeout_ms, &batch));
         defer if (batch) |ptr| c.lattice_stream_batch_free(ptr);
 
         const ptr = batch orelse return allocator.alloc(storage.StreamEntry, 0);
@@ -1480,12 +1567,38 @@ pub const LatticeAdapter = struct {
         return entries.toOwnedSlice(allocator);
     }
 
+    fn readStream(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        stream: []const u8,
+        after_sequence: u64,
+        limit: usize,
+    ) ![]storage.StreamEntry {
+        return ctx(context).readStreamInternal(allocator, stream, after_sequence, limit, 0);
+    }
+
+    fn waitForStream(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        stream: []const u8,
+        after_sequence: u64,
+        limit: usize,
+        timeout_ms: u32,
+    ) ![]storage.StreamEntry {
+        return ctx(context).readStreamInternal(allocator, stream, after_sequence, limit, timeout_ms);
+    }
+
+    fn setStreamNotify(context: *anyopaque, notify: ?storage.StreamNotify) void {
+        ctx(context).stream_notify = notify;
+    }
+
     fn abortOuterTransaction(self: *LatticeAdapter) void {
         if (self.active_tx) |tx| {
             self.rollbackQuiet(tx);
             self.active_tx = null;
         }
         self.replayTxUndo();
+        self.clearTxPendingPublishes();
         self.next_runtime_id = self.tx_saved_runtime_id;
         self.persisted_runtime_id = self.tx_saved_persisted_runtime_id;
         self.meta_node_id = self.tx_saved_meta_node_id;
@@ -1503,6 +1616,7 @@ pub const LatticeAdapter = struct {
             self.tx_saved_persisted_runtime_id = self.persisted_runtime_id;
             self.tx_saved_meta_node_id = self.meta_node_id;
             self.clearTxUndo();
+            self.clearTxPendingPublishes();
         } else if (self.tx_aborted) {
             return error.TransactionAborted;
         }
@@ -1537,6 +1651,17 @@ pub const LatticeAdapter = struct {
         self.tx_depth = 0;
         self.tx_aborted = false;
         self.clearTxUndo();
+        var pending = self.tx_pending_publishes;
+        self.tx_pending_publishes = .empty;
+        defer {
+            for (pending.items) |entry| self.allocator.free(entry.stream);
+            pending.deinit(self.allocator);
+        }
+        if (self.stream_notify) |notify| {
+            for (pending.items) |entry| {
+                notify.on_publish(notify.context, entry.stream, entry.sequence);
+            }
+        }
     }
 
     fn rollbackTransaction(context: *anyopaque, _: storage.Transaction) !void {
@@ -1786,21 +1911,55 @@ pub const LatticeAdapter = struct {
     fn embed(self: *LatticeAdapter, allocator: std.mem.Allocator, text: []const u8) ![]f32 {
         return switch (self.embedding_provider) {
             .hash => hashEmbed(allocator, text, self.vector_dimensions),
-            .openai_compatible => try self.openAiCompatibleEmbed(allocator, text),
+            .openai_compatible, .ollama => try self.providerEmbed(allocator, text),
         };
     }
 
-    fn openAiCompatibleEmbed(self: *LatticeAdapter, allocator: std.mem.Allocator, text: []const u8) ![]f32 {
-        const response = try self.postEmbeddings(allocator, text);
+    fn providerEmbed(self: *LatticeAdapter, allocator: std.mem.Allocator, text: []const u8) ![]f32 {
+        const response = if (self.embedding_provider == .ollama and isLegacyOllamaEmbeddingsEndpoint(self.embedding_url))
+            try self.postLegacyOllamaEmbedding(allocator, text)
+        else
+            try self.postEmbeddings(allocator, text);
         defer allocator.free(response);
         return parseEmbeddingResponse(allocator, response, self.vector_dimensions);
     }
 
-    /// One request for all of `texts`; the vectors come back in input order.
-    fn openAiCompatibleEmbedBatch(self: *LatticeAdapter, allocator: std.mem.Allocator, texts: []const []const u8) ![][]f32 {
+    /// One request for all of `texts` (except legacy Ollama `/api/embeddings`,
+    /// which accepts only a single `prompt` per call); vectors come back in
+    /// input order.
+    fn providerEmbedBatch(self: *LatticeAdapter, allocator: std.mem.Allocator, texts: []const []const u8) ![][]f32 {
+        if (self.embedding_provider == .ollama and isLegacyOllamaEmbeddingsEndpoint(self.embedding_url)) {
+            const vectors = try allocator.alloc([]f32, texts.len);
+            var filled: usize = 0;
+            errdefer {
+                for (vectors[0..filled]) |vec| allocator.free(vec);
+                allocator.free(vectors);
+            }
+            for (texts) |text| {
+                vectors[filled] = try self.providerEmbed(allocator, text);
+                filled += 1;
+            }
+            return vectors;
+        }
         const response = try self.postEmbeddings(allocator, texts);
         defer allocator.free(response);
         return parseBatchEmbeddingResponse(allocator, response, texts.len, self.vector_dimensions);
+    }
+
+    fn postLegacyOllamaEmbedding(self: *LatticeAdapter, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+        const request_body = try stringifyAlloc(allocator, .{
+            .model = self.embedding_model,
+            .prompt = prompt,
+        });
+        defer allocator.free(request_body);
+
+        const authorization = if (self.embedding_api_key) |api_key|
+            try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key})
+        else
+            null;
+        defer if (authorization) |value| allocator.free(value);
+
+        return self.postEmbeddingsBytesWithRetries(allocator, request_body, authorization);
     }
 
     fn resetHttpClient(self: *LatticeAdapter) void {
@@ -1979,6 +2138,8 @@ pub const LatticeAdapter = struct {
         .vector_search = vectorSearch,
         .append_stream = appendStream,
         .read_stream = readStream,
+        .wait_stream = waitForStream,
+        .set_stream_notify = setStreamNotify,
         .begin_transaction = beginTransaction,
         .commit_transaction = commitTransaction,
         .rollback_transaction = rollbackTransaction,
@@ -2296,6 +2457,72 @@ fn hashEmbed(allocator: std.mem.Allocator, text: []const u8, dimensions: u16) ![
     return try allocator.dupe(f32, vector_ptr[0..dims]);
 }
 
+pub fn normalizeOllamaEmbeddingUrl(
+    allocator: std.mem.Allocator,
+    raw_url: []const u8,
+    is_base_url: bool,
+) ![:0]u8 {
+    const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
+    if (trimmed.len == 0) {
+        return allocator.dupeZ(u8, default_ollama_embedding_url);
+    }
+    const with_scheme = if (std.mem.startsWith(u8, trimmed, "http://") or std.mem.startsWith(u8, trimmed, "https://"))
+        try allocator.dupe(u8, trimmed)
+    else
+        try std.fmt.allocPrint(allocator, "http://{s}", .{trimmed});
+    defer allocator.free(with_scheme);
+
+    const scheme_end = (std.mem.indexOf(u8, with_scheme, "://") orelse 0) + 3;
+    var clean = with_scheme;
+    while (clean.len > scheme_end and clean[clean.len - 1] == '/') {
+        clean = clean[0 .. clean.len - 1];
+    }
+
+    const slash_pos = std.mem.indexOfScalarPos(u8, clean, scheme_end, '/');
+    const path = if (slash_pos) |idx| clean[idx..] else "";
+
+    if (path.len == 0) {
+        const full = try std.fmt.allocPrint(allocator, "{s}/api/embed", .{clean});
+        defer allocator.free(full);
+        return allocator.dupeZ(u8, full);
+    }
+    if (std.mem.endsWith(u8, path, "/v1")) {
+        const full = try std.fmt.allocPrint(allocator, "{s}/embeddings", .{clean});
+        defer allocator.free(full);
+        return allocator.dupeZ(u8, full);
+    }
+    if (std.mem.endsWith(u8, path, "/api")) {
+        const full = try std.fmt.allocPrint(allocator, "{s}/embed", .{clean});
+        defer allocator.free(full);
+        return allocator.dupeZ(u8, full);
+    }
+    if (is_base_url and
+        !std.mem.endsWith(u8, path, "/embed") and
+        !std.mem.endsWith(u8, path, "/embeddings"))
+    {
+        const full = try std.fmt.allocPrint(allocator, "{s}/api/embed", .{clean});
+        defer allocator.free(full);
+        return allocator.dupeZ(u8, full);
+    }
+    return allocator.dupeZ(u8, clean);
+}
+
+fn isLegacyOllamaEmbeddingsEndpoint(url: []const u8) bool {
+    const query_pos = std.mem.indexOfScalar(u8, url, '?') orelse url.len;
+    const without_query = std.mem.trimEnd(u8, url[0..query_pos], "/");
+    return std.mem.endsWith(u8, without_query, "/api/embeddings");
+}
+
+fn minPageSizeForDimensions(dimensions: u16) u32 {
+    const vector_bytes = @as(u32, dimensions) * @sizeOf(f32);
+    const minimum = vector_bytes + 1024;
+    var page_size: u32 = default_page_size;
+    while (page_size < minimum) {
+        page_size *= 2;
+    }
+    return page_size;
+}
+
 fn parseEmbeddingResponse(allocator: std.mem.Allocator, response: []const u8, expected_dimensions: u16) ![]f32 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
     defer parsed.deinit();
@@ -2303,18 +2530,31 @@ fn parseEmbeddingResponse(allocator: std.mem.Allocator, response: []const u8, ex
         .object => |object| object,
         else => return error.InvalidEmbeddingResponse,
     };
-    const data_value = root.get("data") orelse return error.InvalidEmbeddingResponse;
-    const data = switch (data_value) {
-        .array => |array| array,
-        else => return error.InvalidEmbeddingResponse,
-    };
-    if (data.items.len == 0) return error.InvalidEmbeddingResponse;
-    return parseEmbeddingItem(allocator, data.items[0], expected_dimensions);
+    if (root.get("data")) |data_value| {
+        const data = switch (data_value) {
+            .array => |array| array,
+            else => return error.InvalidEmbeddingResponse,
+        };
+        if (data.items.len == 0) return error.InvalidEmbeddingResponse;
+        return parseEmbeddingItem(allocator, data.items[0], expected_dimensions);
+    }
+    if (root.get("embeddings")) |embeddings_value| {
+        const embeddings = switch (embeddings_value) {
+            .array => |array| array,
+            else => return error.InvalidEmbeddingResponse,
+        };
+        if (embeddings.items.len == 0) return error.InvalidEmbeddingResponse;
+        return parseVectorArray(allocator, embeddings.items[0], expected_dimensions);
+    }
+    if (root.get("embedding")) |embedding_value| {
+        return parseVectorArray(allocator, embedding_value, expected_dimensions);
+    }
+    return error.InvalidEmbeddingResponse;
 }
 
-/// The vectors of a batched embeddings response, in input order. Items are
-/// placed by their `index` (their position when it is absent), so a provider
-/// may return them in any order, but every input must get exactly one vector.
+/// The vectors of a batched embeddings response, in input order. OpenAI-format
+/// items (`data[]`) are placed by `index` (or position when absent); Ollama
+/// `/api/embed` responses (`embeddings[]`) arrive in input order.
 fn parseBatchEmbeddingResponse(allocator: std.mem.Allocator, response: []const u8, count: usize, expected_dimensions: u16) ![][]f32 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
     defer parsed.deinit();
@@ -2322,31 +2562,64 @@ fn parseBatchEmbeddingResponse(allocator: std.mem.Allocator, response: []const u
         .object => |object| object,
         else => return error.InvalidEmbeddingResponse,
     };
-    const data = switch (root.get("data") orelse return error.InvalidEmbeddingResponse) {
-        .array => |array| array,
-        else => return error.InvalidEmbeddingResponse,
-    };
-    if (data.items.len != count) return error.InvalidEmbeddingResponse;
-
-    const slots = try allocator.alloc(?[]f32, count);
-    defer allocator.free(slots);
-    @memset(slots, null);
-    errdefer for (slots) |slot| if (slot) |vector| allocator.free(vector);
-    for (data.items, 0..) |item, position| {
-        const index: usize = switch (item) {
-            .object => |object| if (object.get("index")) |value| switch (value) {
-                .integer => |integer| std.math.cast(usize, integer) orelse return error.InvalidEmbeddingResponse,
-                else => return error.InvalidEmbeddingResponse,
-            } else position,
+    if (root.get("data")) |data_value| {
+        const data = switch (data_value) {
+            .array => |array| array,
             else => return error.InvalidEmbeddingResponse,
         };
-        if (index >= count or slots[index] != null) return error.InvalidEmbeddingResponse;
-        slots[index] = try parseEmbeddingItem(allocator, item, expected_dimensions);
+        if (data.items.len != count) return error.InvalidEmbeddingResponse;
+
+        const slots = try allocator.alloc(?[]f32, count);
+        defer allocator.free(slots);
+        @memset(slots, null);
+        errdefer for (slots) |slot| if (slot) |vector| allocator.free(vector);
+        for (data.items, 0..) |item, position| {
+            const index: usize = switch (item) {
+                .object => |object| if (object.get("index")) |value| switch (value) {
+                    .integer => |integer| std.math.cast(usize, integer) orelse return error.InvalidEmbeddingResponse,
+                    else => return error.InvalidEmbeddingResponse,
+                } else position,
+                else => return error.InvalidEmbeddingResponse,
+            };
+            if (index >= count or slots[index] != null) return error.InvalidEmbeddingResponse;
+            slots[index] = try parseEmbeddingItem(allocator, item, expected_dimensions);
+        }
+
+        const vectors = try allocator.alloc([]f32, count);
+        for (vectors, slots) |*vector, slot| vector.* = slot.?;
+        return vectors;
     }
 
-    const vectors = try allocator.alloc([]f32, count);
-    for (vectors, slots) |*vector, slot| vector.* = slot.?;
-    return vectors;
+    if (root.get("embeddings")) |embeddings_value| {
+        const embeddings = switch (embeddings_value) {
+            .array => |array| array,
+            else => return error.InvalidEmbeddingResponse,
+        };
+        if (embeddings.items.len != count) return error.InvalidEmbeddingResponse;
+        const vectors = try allocator.alloc([]f32, count);
+        var filled: usize = 0;
+        errdefer {
+            for (vectors[0..filled]) |vec| allocator.free(vec);
+            allocator.free(vectors);
+        }
+        for (embeddings.items) |item| {
+            vectors[filled] = try parseVectorArray(allocator, item, expected_dimensions);
+            filled += 1;
+        }
+        return vectors;
+    }
+
+    if (count == 1) {
+        if (root.get("embedding")) |embedding_value| {
+            const vector = try parseVectorArray(allocator, embedding_value, expected_dimensions);
+            errdefer allocator.free(vector);
+            const vectors = try allocator.alloc([]f32, 1);
+            vectors[0] = vector;
+            return vectors;
+        }
+    }
+
+    return error.InvalidEmbeddingResponse;
 }
 
 fn parseEmbeddingItem(allocator: std.mem.Allocator, item: std.json.Value, expected_dimensions: u16) ![]f32 {
@@ -2355,6 +2628,10 @@ fn parseEmbeddingItem(allocator: std.mem.Allocator, item: std.json.Value, expect
         else => return error.InvalidEmbeddingResponse,
     };
     const embedding_value = object.get("embedding") orelse return error.InvalidEmbeddingResponse;
+    return parseVectorArray(allocator, embedding_value, expected_dimensions);
+}
+
+fn parseVectorArray(allocator: std.mem.Allocator, embedding_value: std.json.Value, expected_dimensions: u16) ![]f32 {
     const embedding = switch (embedding_value) {
         .array => |array| array,
         else => return error.InvalidEmbeddingResponse,
@@ -3977,4 +4254,259 @@ test "lattice adapter reindexStore migrates vector dimensions, nodes, edges, sum
     }
     try std.testing.expectEqual(@as(usize, 1), stream_entries.len);
     try std.testing.expectEqual(@as(u64, 1), stream_entries[0].sequence);
+}
+
+/// Local mock Ollama server supporting `/api/embed` (`{"embeddings": [...]}`),
+/// legacy `/api/embeddings` (`{"prompt": "..."}` -> `{"embedding": [...]}`),
+/// and `/v1/embeddings` (`{"data": [{"embedding": [...]}]}`).
+const FakeOllamaEmbeddingServer = struct {
+    server: std.Io.net.Server,
+    base_url: []u8,
+    embed_url: []u8,
+    legacy_url: []u8,
+    thread: std.Thread,
+    stopping: std.atomic.Value(bool) = .init(false),
+    single_requests: std.atomic.Value(usize) = .init(0),
+    batch_requests: std.atomic.Value(usize) = .init(0),
+    batch_inputs: std.atomic.Value(usize) = .init(0),
+    legacy_requests: std.atomic.Value(usize) = .init(0),
+    saw_nomic_model: std.atomic.Value(bool) = .init(false),
+
+    const dimensions: u16 = 8;
+
+    fn start(self: *FakeOllamaEmbeddingServer) !void {
+        const io = std.testing.io;
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try address.listen(io, .{ .reuse_address = true });
+        errdefer server.deinit(io);
+        const port = server.socket.address.getPort();
+        const base_url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}", .{port});
+        errdefer std.testing.allocator.free(base_url);
+        const embed_url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/api/embed", .{port});
+        errdefer std.testing.allocator.free(embed_url);
+        const legacy_url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/api/embeddings", .{port});
+        errdefer std.testing.allocator.free(legacy_url);
+        self.* = .{
+            .server = server,
+            .base_url = base_url,
+            .embed_url = embed_url,
+            .legacy_url = legacy_url,
+            .thread = undefined,
+        };
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn stop(self: *FakeOllamaEmbeddingServer) void {
+        const io = std.testing.io;
+        self.stopping.store(true, .release);
+        if (self.server.socket.address.connect(io, .{ .mode = .stream })) |stream| {
+            stream.close(io);
+        } else |_| {}
+        self.thread.join();
+        self.server.deinit(io);
+        std.testing.allocator.free(self.base_url);
+        std.testing.allocator.free(self.embed_url);
+        std.testing.allocator.free(self.legacy_url);
+    }
+
+    fn serve(self: *FakeOllamaEmbeddingServer) void {
+        const io = std.testing.io;
+        while (true) {
+            const stream = self.server.accept(io) catch return;
+            defer stream.close(io);
+            if (self.stopping.load(.acquire)) return;
+            self.handle(stream) catch {};
+        }
+    }
+
+    fn handle(self: *FakeOllamaEmbeddingServer, stream: std.Io.net.Stream) !void {
+        const io = std.testing.io;
+        const allocator = std.testing.allocator;
+        var recv_buffer: [16 * 1024]u8 = undefined;
+        var send_buffer: [4 * 1024]u8 = undefined;
+        var connection_reader = stream.reader(io, &recv_buffer);
+        var connection_writer = stream.writer(io, &send_buffer);
+        var server = std.http.Server.init(&connection_reader.interface, &connection_writer.interface);
+        var request = try server.receiveHead();
+        const target = request.head.target;
+
+        var body_buffer: [4 * 1024]u8 = undefined;
+        const body_reader = try request.readerExpectContinue(&body_buffer);
+        const body = try body_reader.allocRemaining(allocator, .unlimited);
+        defer allocator.free(body);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (obj.get("model")) |m| {
+            if (m == .string and std.mem.eql(u8, m.string, "nomic-embed-text")) {
+                self.saw_nomic_model.store(true, .release);
+            }
+        }
+
+        const json_headers = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
+
+        if (std.mem.eql(u8, target, "/api/embeddings")) {
+            _ = self.legacy_requests.fetchAdd(1, .acq_rel);
+            const prompt = obj.get("prompt").?.string;
+            const vec = FakeEmbeddingServer.embedding(prompt);
+            const response = try stringifyAlloc(allocator, .{ .embedding = &vec });
+            defer allocator.free(response);
+            try request.respond(response, .{ .keep_alive = false, .extra_headers = &json_headers });
+            return;
+        }
+
+        if (!std.mem.eql(u8, target, "/api/embed")) {
+            try request.respond("{\"error\":\"unexpected endpoint\"}", .{
+                .status = .not_found,
+                .keep_alive = false,
+                .extra_headers = &json_headers,
+            });
+            return;
+        }
+
+        const input = obj.get("input").?;
+        const inputs: []const std.json.Value = switch (input) {
+            .string => (&input)[0..1],
+            .array => |array| array.items,
+            else => return error.TestUnexpectedResult,
+        };
+        if (input == .string) {
+            _ = self.single_requests.fetchAdd(1, .acq_rel);
+        } else {
+            _ = self.batch_requests.fetchAdd(1, .acq_rel);
+            _ = self.batch_inputs.fetchAdd(inputs.len, .acq_rel);
+        }
+
+        const vectors = try allocator.alloc([dimensions]f32, inputs.len);
+        defer allocator.free(vectors);
+        const slices = try allocator.alloc([]const f32, inputs.len);
+        defer allocator.free(slices);
+        for (inputs, 0..) |text, idx| {
+            vectors[idx] = FakeEmbeddingServer.embedding(text.string);
+            slices[idx] = &vectors[idx];
+        }
+        const response = try stringifyAlloc(allocator, .{
+            .model = "nomic-embed-text",
+            .embeddings = slices,
+        });
+        defer allocator.free(response);
+        try request.respond(response, .{ .keep_alive = false, .extra_headers = &json_headers });
+    }
+};
+
+test "lattice adapter embeds single and batched texts via Ollama /api/embed and legacy /api/embeddings" {
+    const allocator = std.testing.allocator;
+    var ollama: FakeOllamaEmbeddingServer = undefined;
+    try ollama.start();
+    defer ollama.stop();
+
+    var store = try TestStore.init("ollama-embed.lattice");
+    defer store.deinit();
+
+    // Passing bare root base URL with `.ollama` normalizes to `/api/embed` and defaults model to `nomic-embed-text`.
+    {
+        var state = try LatticeAdapter.open(allocator, store.path, .{
+            .io = std.testing.io,
+            .vector_dimensions = FakeOllamaEmbeddingServer.dimensions,
+            .embedding_provider = .ollama,
+            .embedding_url = ollama.base_url,
+        });
+        defer state.deinit();
+        const adapter = state.adapter();
+
+        try std.testing.expectEqualStrings(ollama.embed_url, state.embedding_url);
+        try std.testing.expectEqualStrings("nomic-embed-text", state.embedding_model);
+
+        try adapter.prefetchEmbeddings(&.{
+            "local ollama batch alpha",
+            "local ollama batch beta",
+            "local ollama batch alpha",
+        });
+        try std.testing.expectEqual(@as(usize, 1), ollama.batch_requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), ollama.batch_inputs.load(.acquire));
+        try std.testing.expect(ollama.saw_nomic_model.load(.acquire));
+
+        try testPut(adapter, "q_msg_1", "Message", "{\"content\":\"local ollama batch alpha\"}");
+        try testPut(adapter, "q_msg_2", "Message", "{\"content\":\"local ollama batch beta\"}");
+        try std.testing.expectEqual(@as(usize, 0), ollama.single_requests.load(.acquire));
+
+        // Unprefetched node triggers single `/api/embed` request (`{"embeddings": [[...]]}`).
+        try testPut(adapter, "q_msg_3", "Message", "{\"content\":\"local ollama single gamma\"}");
+        try std.testing.expectEqual(@as(usize, 1), ollama.single_requests.load(.acquire));
+
+        try expectFakeVectorHits(adapter, "local ollama batch alpha", &.{"q_msg_1"});
+        try expectFakeVectorHits(adapter, "local ollama batch beta", &.{"q_msg_2"});
+        try expectFakeVectorHits(adapter, "local ollama single gamma", &.{"q_msg_3"});
+    }
+
+    // Reopening the existing 8-dim store with `adopt_existing_dimensions = true` and
+    // default 768 dims preserves the existing 8-dim vector config without VectorConfigMismatch,
+    // and legacy `/api/embeddings` works seamlessly for both prefetch and single embed.
+    {
+        try std.testing.expectEqual(@as(?u16, FakeOllamaEmbeddingServer.dimensions), LatticeAdapter.storedVectorDimensions(std.testing.io, store.path));
+        var reopened = try LatticeAdapter.open(allocator, store.path, .{
+            .io = std.testing.io,
+            .vector_dimensions = default_ollama_vector_dimensions,
+            .adopt_existing_dimensions = true,
+            .embedding_provider = .ollama,
+            .embedding_url = ollama.legacy_url,
+        });
+        defer reopened.deinit();
+        try std.testing.expectEqual(FakeOllamaEmbeddingServer.dimensions, reopened.vector_dimensions);
+
+        const adapter = reopened.adapter();
+        try adapter.prefetchEmbeddings(&.{"legacy ollama delta"});
+        try testPut(adapter, "q_msg_4", "Message", "{\"content\":\"legacy ollama delta\"}");
+        try std.testing.expectEqual(@as(usize, 1), ollama.legacy_requests.load(.acquire));
+        try expectFakeVectorHits(adapter, "legacy ollama delta", &.{"q_msg_4"});
+    }
+}
+
+test "lattice adapter waitForStream wakes immediately on stream commit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = try TestStore.init("stream-wakeup.lattice");
+    defer store.deinit();
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    const Waiter = struct {
+        store: storage.Adapter,
+        allocator: std.mem.Allocator,
+        ready: std.atomic.Value(bool) = .init(false),
+        got_count: usize = 0,
+        got_seq: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.ready.store(true, .release);
+            const entries = self.store.waitForStream(self.allocator, streams.extract_requested, 0, 10, 5000) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer freeStreamEntries(self.allocator, entries);
+            self.got_count = entries.len;
+            if (entries.len > 0) self.got_seq = entries[0].sequence;
+        }
+    };
+
+    var waiter = Waiter{ .store = adapter, .allocator = allocator };
+    const started = std.Io.Timestamp.now(io, .awake);
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    while (!waiter.ready.load(.acquire)) std.atomic.spinLoopHint();
+    _ = io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+
+    const tx = try adapter.beginTransaction();
+    _ = try adapter.appendStream(streams.extract_requested, "{\"messageQids\":[\"q_msg_1\"]}");
+    try adapter.commitTransaction(tx);
+
+    thread.join();
+    const elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
+    try std.testing.expectEqual(@as(?anyerror, null), waiter.err);
+    try std.testing.expectEqual(@as(usize, 1), waiter.got_count);
+    try std.testing.expectEqual(@as(u64, 1), waiter.got_seq);
+    try std.testing.expect(elapsed_ms < 1000);
 }
