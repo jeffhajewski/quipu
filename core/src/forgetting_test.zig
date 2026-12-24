@@ -724,7 +724,7 @@ test "inspect reads audit events past the first thousand" {
     defer scenario.deinit();
 
     for (0..1005) |index| {
-        const feedback = try scenario.call("{{\"jsonrpc\":\"2.0\",\"id\":\"fb\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_{d}\",\"rating\":\"useful\"}}}}", .{index});
+        const feedback = try scenario.call("{{\"jsonrpc\":\"2.0\",\"id\":\"fb\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_{d}\",\"rating\":\"helpful\"}}}}", .{index});
         allocator.free(feedback);
     }
     const remembered = try scenario.call("{{\"jsonrpc\":\"2.0\",\"id\":\"r\",\"method\":\"memory.remember\",\"params\":{{\"messages\":[{{\"role\":\"user\",\"content\":\"Late audit entry.\"}}],\"extract\":false}}}}", .{});

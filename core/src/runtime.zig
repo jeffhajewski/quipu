@@ -187,6 +187,10 @@ const MessageResult = struct {
     /// Set on the items of the threads section: how the item is rendered.
     /// Not serialized.
     thread: ?ThreadBlock = null,
+    /// Persisted feedback utility score in [-1.0, 0.5]. Not serialized.
+    utility_score: f64 = 0.0,
+    /// True when harmfulCount > 0 and harmfulCount > helpfulCount. Not serialized.
+    harmful_feedback: bool = false,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -1682,6 +1686,7 @@ pub const Runtime = struct {
         if (expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
         try appendRetrievalWarnings(allocator, &warnings, results.items.items, include_evidence);
 
+        try warnings.ensureUnusedCapacity(allocator, 4);
         var context = try OwnedContextPacket.fromItems(allocator, results.items.items, warnings.items);
         defer context.deinit();
 
@@ -1749,6 +1754,12 @@ pub const Runtime = struct {
         });
         defer allocator.free(event_payload);
         if (log_retrieval) {
+            if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                if (err == error.OutOfMemory) return err;
+                if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                    try warnings.append(allocator, "retrieval_stream_write_failed");
+                }
+            }
             if (self.publishEvent(streams.retrieval_logged, event_payload)) |_| {} else |_| {
                 if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
                     try warnings.append(allocator, "retrieval_stream_write_failed");
@@ -2000,6 +2011,12 @@ pub const Runtime = struct {
             item_qids[index] = item.qid;
         }
         if (log_retrieval) {
+            if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                if (err == error.OutOfMemory) return err;
+                if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                    try warnings.append(allocator, "retrieval_stream_write_failed");
+                }
+            }
             const event_payload = try stringifyAlloc(allocator, .{
                 .method = "memory.answer",
                 .retrievalId = retrieval_id,
@@ -2585,23 +2602,217 @@ pub const Runtime = struct {
         }
     }
 
+    const FeedbackCorrection = struct {
+        type: []const u8,
+        text: []const u8,
+    };
+
+    fn persistRetrievalNode(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        retrieval_id: []const u8,
+        method: []const u8,
+        scope: Scope,
+        item_qids: []const []const u8,
+        token_estimate: usize,
+        warnings: []const []const u8,
+    ) !void {
+        const tx = try self.store.beginTransaction();
+        errdefer self.store.rollbackTransaction(tx) catch {};
+
+        const props = try stringifyAlloc(allocator, .{
+            .kind = "retrieval",
+            .qtype = "retrieval",
+            .method = method,
+            .itemCount = item_qids.len,
+            .itemQids = item_qids,
+            .tokenEstimate = token_estimate,
+            .warnings = warnings,
+            .tenantId = scope.tenant_id,
+            .userId = scope.user_id,
+            .agentId = scope.agent_id,
+            .projectId = scope.project_id,
+            .searchable = false,
+            .deleted = false,
+        });
+        defer allocator.free(props);
+        try self.store.putNode(.{
+            .qid = retrieval_id,
+            .label = "Retrieval",
+            .properties_json = props,
+        });
+
+        for (item_qids) |item_qid| {
+            if (try self.store.getNode(allocator, item_qid)) |target| {
+                self.store.freeNode(allocator, target);
+                try self.putDeterministicEdge(allocator, retrieval_id, item_qid, "USED_IN");
+            }
+        }
+        try self.store.commitTransaction(tx);
+    }
+
     fn memoryFeedback(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
         const retrieval_id = stringField(params, "retrievalId") orelse {
             return errorResponse(allocator, id, "invalid_request", "retrievalId is required");
         };
+        if (std.mem.trim(u8, retrieval_id, " \t\r\n").len == 0) {
+            return errorResponse(allocator, id, "invalid_request", "retrievalId must be non-empty");
+        }
         const rating = stringField(params, "rating") orelse {
             return errorResponse(allocator, id, "invalid_request", "rating is required");
         };
+        if (!std.mem.eql(u8, rating, "helpful") and
+            !std.mem.eql(u8, rating, "not_helpful") and
+            !std.mem.eql(u8, rating, "harmful"))
+        {
+            return errorResponse(allocator, id, "invalid_request", "rating must be helpful, not_helpful, or harmful");
+        }
+
+        var used_qids = OwnedQids{ .allocator = allocator };
+        defer used_qids.deinit();
+        if (params.get("usedItemQids")) |used_val| switch (used_val) {
+            .null => {},
+            .array => |arr| for (arr.items) |entry| {
+                const qid = stringValue(entry) orelse {
+                    return errorResponse(allocator, id, "invalid_request", "usedItemQids must contain non-empty strings");
+                };
+                if (std.mem.trim(u8, qid, " \t\r\n").len == 0) {
+                    return errorResponse(allocator, id, "invalid_request", "usedItemQids must contain non-empty strings");
+                }
+                try used_qids.appendUnique(allocator, qid);
+            },
+            else => return errorResponse(allocator, id, "invalid_request", "usedItemQids must be an array"),
+        };
+
+        var ignored_qids = OwnedQids{ .allocator = allocator };
+        defer ignored_qids.deinit();
+        if (params.get("ignoredItemQids")) |ignored_val| switch (ignored_val) {
+            .null => {},
+            .array => |arr| for (arr.items) |entry| {
+                const qid = stringValue(entry) orelse {
+                    return errorResponse(allocator, id, "invalid_request", "ignoredItemQids must contain non-empty strings");
+                };
+                if (std.mem.trim(u8, qid, " \t\r\n").len == 0) {
+                    return errorResponse(allocator, id, "invalid_request", "ignoredItemQids must contain non-empty strings");
+                }
+                try ignored_qids.appendUnique(allocator, qid);
+            },
+            else => return errorResponse(allocator, id, "invalid_request", "ignoredItemQids must be an array"),
+        };
+
+        var corrections = std.ArrayList(FeedbackCorrection).empty;
+        defer corrections.deinit(allocator);
+        if (params.get("corrections")) |corr_val| switch (corr_val) {
+            .null => {},
+            .array => |arr| for (arr.items) |entry| {
+                const obj = objectValue(entry) orelse {
+                    return errorResponse(allocator, id, "invalid_request", "each correction must be an object");
+                };
+                var key_it = obj.iterator();
+                while (key_it.next()) |kv| {
+                    const k = kv.key_ptr.*;
+                    if (!std.mem.eql(u8, k, "type") and !std.mem.eql(u8, k, "text")) {
+                        return errorResponse(allocator, id, "invalid_request", "correction object allows only type and text");
+                    }
+                }
+                const corr_type = stringField(&obj, "type") orelse {
+                    return errorResponse(allocator, id, "invalid_request", "correction.type must be a non-empty string");
+                };
+                if (std.mem.trim(u8, corr_type, " \t\r\n").len == 0) {
+                    return errorResponse(allocator, id, "invalid_request", "correction.type must be a non-empty string");
+                }
+                const corr_text = stringField(&obj, "text") orelse {
+                    return errorResponse(allocator, id, "invalid_request", "correction.text must be a non-empty string");
+                };
+                if (std.mem.trim(u8, corr_text, " \t\r\n").len == 0) {
+                    return errorResponse(allocator, id, "invalid_request", "correction.text must be a non-empty string");
+                }
+                try corrections.append(allocator, .{ .type = corr_type, .text = corr_text });
+            },
+            else => return errorResponse(allocator, id, "invalid_request", "corrections must be an array"),
+        };
+
+        const metadata_val: Value = if (params.get("metadata")) |meta| switch (meta) {
+            .null => Value{ .object = ObjectMap.empty },
+            .object => meta,
+            else => return errorResponse(allocator, id, "invalid_request", "metadata must be an object"),
+        } else Value{ .object = ObjectMap.empty };
+
+        // Prefetch any existing node embeddings outside the write transaction so
+        // hosted embedding providers never perform network I/O inside a write lock.
+        try self.prefetchFeedbackNodeEmbeddings(allocator, retrieval_id, used_qids.items.items, ignored_qids.items.items);
+        defer self.store.clearPrefetchedEmbeddings();
+
+        const saved_next_id = self.next_id;
+        const tx = try self.store.beginTransaction();
+        errdefer {
+            self.next_id = saved_next_id;
+            self.store.rollbackTransaction(tx) catch {};
+        }
+
+        var retrieval_exists = false;
+        if (try self.store.getNode(allocator, retrieval_id)) |retr_node| {
+            defer self.store.freeNode(allocator, retr_node);
+            retrieval_exists = true;
+        }
+
+        var target_qids = OwnedQids{ .allocator = allocator };
+        defer target_qids.deinit();
+        if (used_qids.items.items.len > 0) {
+            for (used_qids.items.items) |qid| {
+                try target_qids.appendUnique(allocator, qid);
+            }
+        } else if (retrieval_exists) {
+            const used_edges = try self.store.findEdges(allocator, .{
+                .from_qid = retrieval_id,
+                .edge_type = "USED_IN",
+                .limit = storage.unlimited,
+            });
+            defer self.store.freeEdges(allocator, used_edges);
+            for (used_edges) |edge| {
+                if (!ignored_qids.contains(edge.to_qid)) {
+                    try target_qids.appendUnique(allocator, edge.to_qid);
+                }
+            }
+        }
+
         const feedback_qid = try self.nextQid(allocator, "fb");
         defer allocator.free(feedback_qid);
         const props = try stringifyAlloc(allocator, .{
             .kind = "feedback",
+            .qtype = "feedback",
             .retrievalId = retrieval_id,
             .rating = rating,
+            .usedItemQids = used_qids.items.items,
+            .ignoredItemQids = ignored_qids.items.items,
+            .corrections = corrections.items,
+            .metadata = metadata_val,
+            .searchable = false,
             .deleted = false,
         });
         defer allocator.free(props);
         try self.store.putNode(.{ .qid = feedback_qid, .label = "Feedback", .properties_json = props });
+
+        if (retrieval_exists) {
+            try self.putDeterministicEdge(allocator, feedback_qid, retrieval_id, "FEEDBACK_ON");
+        }
+
+        for (target_qids.items.items) |item_qid| {
+            try self.applyFeedbackToMemoryNode(
+                allocator,
+                feedback_qid,
+                item_qid,
+                rating,
+                corrections.items,
+                true,
+                &target_qids,
+            );
+        }
+
+        for (ignored_qids.items.items) |ignored_qid| {
+            if (target_qids.contains(ignored_qid)) continue;
+            try self.applyIgnoredFeedbackToMemoryNode(allocator, feedback_qid, ignored_qid);
+        }
 
         const event_payload = try stringifyAlloc(allocator, .{
             .method = "memory.feedback",
@@ -2609,10 +2820,14 @@ pub const Runtime = struct {
             .feedbackQid = feedback_qid,
             .retrievalId = retrieval_id,
             .rating = rating,
+            .ratedItemQids = target_qids.items.items,
+            .ignoredItemQids = ignored_qids.items.items,
+            .correctionCount = corrections.items.len,
         });
         defer allocator.free(event_payload);
         _ = try self.publishEvent(streams.feedback_received, event_payload);
         _ = try self.publishEvent(streams.audit, event_payload);
+        try self.store.commitTransaction(tx);
 
         const response = .{
             .jsonrpc = "2.0",
@@ -2624,6 +2839,198 @@ pub const Runtime = struct {
             },
         };
         return stringifyAlloc(allocator, response);
+    }
+
+    fn prefetchFeedbackNodeEmbeddings(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        retrieval_id: []const u8,
+        used_qids: []const []const u8,
+        ignored_qids: []const []const u8,
+    ) !void {
+        if (!self.store.capabilities().vector) return;
+        var candidate_qids = OwnedQids{ .allocator = allocator };
+        defer candidate_qids.deinit();
+        for (used_qids) |qid| try candidate_qids.appendUnique(allocator, qid);
+        for (ignored_qids) |qid| try candidate_qids.appendUnique(allocator, qid);
+        if (used_qids.len == 0) {
+            const edges = self.store.findEdges(allocator, .{
+                .from_qid = retrieval_id,
+                .edge_type = "USED_IN",
+                .limit = storage.unlimited,
+            }) catch &.{};
+            defer if (edges.len > 0) self.store.freeEdges(allocator, edges);
+            for (edges) |edge| try candidate_qids.appendUnique(allocator, edge.to_qid);
+        }
+        if (candidate_qids.items.items.len == 0) return;
+
+        var owned_texts = std.ArrayList([]u8).empty;
+        defer {
+            for (owned_texts.items) |t| allocator.free(t);
+            owned_texts.deinit(allocator);
+        }
+        var slices = std.ArrayList([]const u8).empty;
+        defer slices.deinit(allocator);
+
+        for (candidate_qids.items.items) |qid| {
+            const node = (try self.store.getNode(allocator, qid)) orelse continue;
+            defer self.store.freeNode(allocator, node);
+            if (try readOptionalPropertyString(allocator, node.properties_json, "searchText")) |st| {
+                try owned_texts.append(allocator, st);
+                try slices.append(allocator, st);
+            } else if (textForNode(allocator, node)) |txt| {
+                try owned_texts.append(allocator, txt);
+                try slices.append(allocator, txt);
+            } else |_| {}
+        }
+        if (slices.items.len > 0) {
+            self.store.prefetchEmbeddings(slices.items) catch {};
+        }
+    }
+
+    fn applyFeedbackToMemoryNode(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        feedback_qid: []const u8,
+        item_qid: []const u8,
+        rating: []const u8,
+        corrections: []const FeedbackCorrection,
+        link_edge: bool,
+        explicit_targets: *const OwnedQids,
+    ) !void {
+        const node = (try self.store.getNode(allocator, item_qid)) orelse return;
+        defer self.store.freeNode(allocator, node);
+        if (isInternalLabel(node.label) or isStructuralLabel(node.label)) return;
+
+        var parsed = std.json.parseFromSlice(Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer parsed.deinit();
+        const arena = parsed.arena.allocator();
+
+        var twin_card_qid: ?[]u8 = null;
+        defer if (twin_card_qid) |card_qid| allocator.free(card_qid);
+
+        switch (parsed.value) {
+            .object => |*object| {
+                if (boolField(object, "deleted") orelse false) return;
+                if (link_edge) {
+                    try self.putDeterministicEdge(allocator, feedback_qid, node.qid, "RATES_ITEM");
+                }
+
+                var helpful_count: i64 = @max(integerField(object, "helpfulCount") orelse 0, 0);
+                var not_helpful_count: i64 = @max(integerField(object, "notHelpfulCount") orelse 0, 0);
+                var harmful_count: i64 = @max(integerField(object, "harmfulCount") orelse 0, 0);
+                const ignored_count: i64 = @max(integerField(object, "ignoredCount") orelse 0, 0);
+
+                if (std.mem.eql(u8, rating, "helpful")) {
+                    helpful_count += 1;
+                } else if (std.mem.eql(u8, rating, "not_helpful")) {
+                    not_helpful_count += 1;
+                } else if (std.mem.eql(u8, rating, "harmful")) {
+                    harmful_count += 1;
+                }
+
+                const utility_score = computeFeedbackUtilityScore(
+                    helpful_count,
+                    not_helpful_count,
+                    harmful_count,
+                    ignored_count,
+                );
+                try object.put(arena, "helpfulCount", .{ .integer = helpful_count });
+                try object.put(arena, "notHelpfulCount", .{ .integer = not_helpful_count });
+                try object.put(arena, "harmfulCount", .{ .integer = harmful_count });
+                try object.put(arena, "utilityScore", .{ .float = utility_score });
+
+                if (corrections.len > 0 and (std.mem.eql(u8, rating, "harmful") or std.mem.eql(u8, rating, "not_helpful"))) {
+                    const latest = corrections[corrections.len - 1];
+                    const clamped_text = try clampPropertyText(arena, latest.text);
+                    try object.put(arena, "hasFeedbackCorrection", .{ .bool = true });
+                    try object.put(arena, "lastCorrectionText", .{ .string = clamped_text });
+                    try object.put(arena, "lastCorrectionType", .{ .string = latest.type });
+                }
+
+                // Mirror slot-memory feedback onto its deterministic twin MemoryCard
+                // so card-level searches and core consolidation observe the same utility.
+                if (link_edge and isDerivedLabel(node.label)) {
+                    if (stringField(object, "evidenceQid")) |ev_qid| {
+                        if (stringField(object, "slotKey")) |slot_key| {
+                            if (stringField(object, "value")) |slot_val| {
+                                const card_key = try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ ev_qid, slot_key, slot_val });
+                                defer allocator.free(card_key);
+                                const candidate_card = try hashQid(allocator, "card", card_key);
+                                if (!explicit_targets.contains(candidate_card)) {
+                                    twin_card_qid = candidate_card;
+                                } else {
+                                    allocator.free(candidate_card);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            else => return,
+        }
+
+        const updated_props = try stringifyAlloc(allocator, parsed.value);
+        defer allocator.free(updated_props);
+        try self.store.putNode(.{ .qid = node.qid, .label = node.label, .properties_json = updated_props });
+
+        if (twin_card_qid) |card_qid| {
+            try self.applyFeedbackToMemoryNode(
+                allocator,
+                feedback_qid,
+                card_qid,
+                rating,
+                corrections,
+                false,
+                explicit_targets,
+            );
+        }
+    }
+
+    fn applyIgnoredFeedbackToMemoryNode(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        feedback_qid: []const u8,
+        ignored_qid: []const u8,
+    ) !void {
+        const node = (try self.store.getNode(allocator, ignored_qid)) orelse return;
+        defer self.store.freeNode(allocator, node);
+        if (isInternalLabel(node.label) or isStructuralLabel(node.label)) return;
+
+        var parsed = std.json.parseFromSlice(Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer parsed.deinit();
+        const arena = parsed.arena.allocator();
+
+        switch (parsed.value) {
+            .object => |*object| {
+                if (boolField(object, "deleted") orelse false) return;
+                try self.putDeterministicEdge(allocator, feedback_qid, node.qid, "IGNORES_ITEM");
+
+                const helpful_count: i64 = @max(integerField(object, "helpfulCount") orelse 0, 0);
+                const not_helpful_count: i64 = @max(integerField(object, "notHelpfulCount") orelse 0, 0);
+                const harmful_count: i64 = @max(integerField(object, "harmfulCount") orelse 0, 0);
+                const ignored_count: i64 = @max(integerField(object, "ignoredCount") orelse 0, 0) + 1;
+                const utility_score = computeFeedbackUtilityScore(
+                    helpful_count,
+                    not_helpful_count,
+                    harmful_count,
+                    ignored_count,
+                );
+                try object.put(arena, "ignoredCount", .{ .integer = ignored_count });
+                try object.put(arena, "utilityScore", .{ .float = utility_score });
+            },
+            else => return,
+        }
+
+        const updated_props = try stringifyAlloc(allocator, parsed.value);
+        defer allocator.free(updated_props);
+        try self.store.putNode(.{ .qid = node.qid, .label = node.label, .properties_json = updated_props });
     }
 
     fn memoryCoreUpdate(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
@@ -2796,40 +3203,227 @@ pub const Runtime = struct {
         return stringifyAlloc(allocator, response);
     }
 
+    const ConsolidateCandidate = struct {
+        qid: []u8,
+        label: []u8,
+        text: []u8,
+        is_current: bool,
+        utility_score: f64,
+        timestamp: ?[]u8,
+        store_order: usize,
+
+        fn deinit(self: ConsolidateCandidate, allocator: std.mem.Allocator) void {
+            allocator.free(self.qid);
+            allocator.free(self.label);
+            allocator.free(self.text);
+            if (self.timestamp) |ts| allocator.free(ts);
+        }
+
+        fn ranksBefore(_: void, left: ConsolidateCandidate, right: ConsolidateCandidate) bool {
+            if (left.is_current != right.is_current) return left.is_current;
+            if (left.utility_score != right.utility_score) return left.utility_score > right.utility_score;
+            const left_ts = left.timestamp orelse "";
+            const right_ts = right.timestamp orelse "";
+            const ts_order = std.mem.order(u8, left_ts, right_ts);
+            if (ts_order != .eq) return ts_order == .gt;
+            return left.store_order < right.store_order;
+        }
+    };
+
+    fn coreCompileProvider(self: *const Runtime) ?providers.ProviderEndpoint {
+        if (self.options.extract_provider.kind == .http) return self.options.extract_provider;
+        if (self.options.answer_provider.kind == .http) return self.options.answer_provider;
+        return null;
+    }
+
+    fn isReplacedAssertion(self: *Runtime, allocator: std.mem.Allocator, assertion_qid: []const u8) !bool {
+        var links = try self.updateLinks(allocator, assertion_qid, null);
+        defer links.deinit(allocator);
+        return links.replaced_by.items.items.len > 0;
+    }
+
     fn memoryCoreConsolidate(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
         const scope = parseScope(params);
         const block_key = stringField(params, "blockKey") orelse "project_summary";
+        if (std.mem.trim(u8, block_key, " \t\r\n").len == 0) {
+            return errorResponse(allocator, id, "invalid_request", "blockKey must be non-empty");
+        }
         const requested_limit = integerField(params, "limit") orelse 50;
         if (requested_limit <= 0) {
             return errorResponse(allocator, id, "invalid_request", "limit must be greater than zero");
         }
         const limit = @as(usize, @intCast(requested_limit));
 
-        var summary_writer: std.Io.Writer.Allocating = .init(allocator);
-        defer summary_writer.deinit();
-        try summary_writer.writer.writeAll("Consolidated memory:");
+        var scope_arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer scope_arena_state.deinit();
+        const scope_arena = scope_arena_state.allocator();
+        const where = try scopeWhere(scope_arena, scope, &.{});
 
-        var evidence_qids = std.ArrayList([]const u8).empty;
-        defer {
-            for (evidence_qids.items) |qid| allocator.free(qid);
-            evidence_qids.deinit(allocator);
+        // Track raw messages (and evidence sources of harmful items) in scope so
+        // copy-only Episode summaries never re-inject harmful statements.
+        var harmful_messages = OwnedQids{ .allocator = allocator };
+        defer harmful_messages.deinit();
+        var tainted_episode_messages = OwnedQids{ .allocator = allocator };
+        defer tainted_episode_messages.deinit();
+        {
+            var scan = self.store.iterateNodes(allocator, .{ .where = where });
+            defer scan.deinit();
+            while (try scan.next()) |scan_qid| {
+                const node = (try self.store.getNode(allocator, scan_qid)) orelse continue;
+                defer self.store.freeNode(allocator, node);
+                var parsed = std.json.parseFromSlice(Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => continue,
+                };
+                defer parsed.deinit();
+                const props = objectValue(parsed.value) orelse continue;
+                if (boolField(&props, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&props)) continue;
+                const harmful_count = integerField(&props, "harmfulCount") orelse 0;
+                const helpful_count = integerField(&props, "helpfulCount") orelse 0;
+                if (harmful_count <= 0 or harmful_count <= helpful_count) continue;
+
+                if (std.mem.eql(u8, node.label, "Message")) {
+                    try harmful_messages.appendUnique(allocator, node.qid);
+                    try tainted_episode_messages.appendUnique(allocator, node.qid);
+                } else if (std.mem.eql(u8, node.label, "Chunk")) {
+                    if (stringField(&props, "messageQid")) |msg_qid| {
+                        try harmful_messages.appendUnique(allocator, msg_qid);
+                        try tainted_episode_messages.appendUnique(allocator, msg_qid);
+                    }
+                } else if (stringField(&props, "evidenceQid") orelse stringField(&props, "sourceMessageQid")) |ev_qid| {
+                    try tainted_episode_messages.appendUnique(allocator, ev_qid);
+                }
+            }
         }
 
-        // Oldest first across the whole store, paged, until `limit` sources.
-        var candidates = self.store.iterateNodes(allocator, .{});
+        var gathered = std.ArrayList(ConsolidateCandidate).empty;
+        defer {
+            for (gathered.items) |candidate| candidate.deinit(allocator);
+            gathered.deinit(allocator);
+        }
+
+        var store_order: usize = 0;
+        var candidates = self.store.iterateNodes(allocator, .{ .where = where });
         defer candidates.deinit();
         while (try candidates.next()) |candidate_qid| {
-            if (evidence_qids.items.len >= limit) break;
             const node = (try self.store.getNode(allocator, candidate_qid)) orelse continue;
             defer self.store.freeNode(allocator, node);
             if (!isConsolidatableLabel(node.label)) continue;
-            if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
-            if (!try scope.matchesNode(allocator, node)) continue;
-            if (isDerivedLabel(node.label) and !try propertyEquals(allocator, node.properties_json, "state", "current")) continue;
-            const text = textForNode(allocator, node) catch continue;
-            defer allocator.free(text);
-            try summary_writer.writer.print("\n- ({s}) {s}", .{ node.qid, text });
-            try evidence_qids.append(allocator, try allocator.dupe(u8, node.qid));
+
+            var parsed = std.json.parseFromSlice(Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer parsed.deinit();
+            const props = objectValue(parsed.value) orelse continue;
+
+            if (boolField(&props, "deleted") orelse false) continue;
+            if (!scope.matchesObject(&props)) continue;
+
+            const state = optionalStringField(&props, "state");
+            if (!isActiveConsolidatableState(node.label, state)) continue;
+
+            if (std.mem.eql(u8, node.label, "Summary") and (boolField(&props, "declined") orelse false)) continue;
+            if (std.mem.eql(u8, node.label, "Pattern")) {
+                if (props.get("informative")) |inf_val| {
+                    if (inf_val == .bool and !inf_val.bool) continue;
+                }
+            }
+            if (std.mem.eql(u8, node.label, "Assertion")) {
+                if (!isSpeakerRole(stringField(&props, "role") orelse "user")) continue;
+                if (try self.isReplacedAssertion(allocator, node.qid)) continue;
+            }
+
+            const harmful_count = integerField(&props, "harmfulCount") orelse 0;
+            const helpful_count = integerField(&props, "helpfulCount") orelse 0;
+            if (harmful_count > 0 and harmful_count > helpful_count) continue;
+
+            if (stringField(&props, "evidenceQid") orelse stringField(&props, "sourceMessageQid")) |ev_qid| {
+                if (harmful_messages.contains(ev_qid)) continue;
+                if (std.mem.eql(u8, node.label, "Episode") and tainted_episode_messages.contains(ev_qid)) continue;
+            }
+
+            const raw_text = consolidateTextFromObject(node.label, &props) orelse continue;
+            if (std.mem.trim(u8, raw_text, " \t\r\n").len == 0) continue;
+
+            const owned_qid = try allocator.dupe(u8, node.qid);
+            errdefer allocator.free(owned_qid);
+            const owned_label = try allocator.dupe(u8, node.label);
+            errdefer allocator.free(owned_label);
+            const owned_text = try allocator.dupe(u8, raw_text);
+            errdefer allocator.free(owned_text);
+            const owned_ts = try dupeOptional(allocator, consolidateTimestampFromObject(node.label, &props));
+            errdefer if (owned_ts) |ts| allocator.free(ts);
+
+            try gathered.append(allocator, .{
+                .qid = owned_qid,
+                .label = owned_label,
+                .text = owned_text,
+                .is_current = std.mem.eql(u8, state orelse "current", "current"),
+                .utility_score = floatField(&props, "utilityScore") orelse 0.0,
+                .timestamp = owned_ts,
+                .store_order = store_order,
+            });
+            store_order += 1;
+        }
+
+        std.mem.sort(ConsolidateCandidate, gathered.items, {}, ConsolidateCandidate.ranksBefore);
+        const selected = gathered.items[0..@min(gathered.items.len, limit)];
+
+        var compiled_llm: ?providers.CompiledCoreBlock = null;
+        defer if (compiled_llm) |block| block.deinit(allocator);
+
+        if (selected.len > 0) {
+            if (self.coreCompileProvider()) |endpoint| {
+                const wire_items = try allocator.alloc(providers.CoreConsolidateItem, selected.len);
+                defer allocator.free(wire_items);
+                for (selected, 0..) |candidate, index| {
+                    wire_items[index] = .{
+                        .qid = candidate.qid,
+                        .label = candidate.label,
+                        .text = candidate.text,
+                    };
+                }
+                compiled_llm = providers.compileCoreBlock(allocator, self.options.io, endpoint, .{
+                    .block_key = block_key,
+                    .items = wire_items,
+                }) catch |err| blk: {
+                    if (err == error.OutOfMemory) return err;
+                    break :blk null;
+                };
+            }
+        }
+
+        var fallback_text_owned: ?[]u8 = null;
+        defer if (fallback_text_owned) |t| allocator.free(t);
+        var fallback_qids = std.ArrayList([]const u8).empty;
+        defer fallback_qids.deinit(allocator);
+
+        if (compiled_llm == null) {
+            var summary_writer: std.Io.Writer.Allocating = .init(allocator);
+            errdefer summary_writer.deinit();
+            try summary_writer.writer.writeAll("Consolidated memory:");
+            for (selected) |candidate| {
+                try summary_writer.writer.print("\n- ({s}) {s}", .{ candidate.qid, candidate.text });
+                try fallback_qids.append(allocator, candidate.qid);
+            }
+            fallback_text_owned = try summary_writer.toOwnedSlice();
+        }
+
+        const final_text: []const u8 = if (compiled_llm) |block| block.text else fallback_text_owned.?;
+        const final_evidence_qids: []const []const u8 = if (compiled_llm) |block| block.cited_qids else fallback_qids.items;
+
+        if (self.store.capabilities().vector) {
+            self.store.prefetchEmbeddings(&.{final_text}) catch {};
+        }
+        defer self.store.clearPrefetchedEmbeddings();
+
+        const saved_next_id = self.next_id;
+        const tx = try self.store.beginTransaction();
+        errdefer {
+            self.next_id = saved_next_id;
+            self.store.rollbackTransaction(tx) catch {};
         }
 
         const existing_qid = try self.findCoreBlockQid(allocator, scope, block_key);
@@ -2838,15 +3432,13 @@ pub const Runtime = struct {
         defer allocator.free(block_qid);
         const status: []const u8 = if (existing_qid == null) "stored" else "updated";
 
-        const summary_text = try summary_writer.toOwnedSlice();
-        defer allocator.free(summary_text);
         const props = try stringifyAlloc(allocator, .{
             .kind = "core",
             .qtype = "core",
             .blockKey = block_key,
-            .text = summary_text,
+            .text = final_text,
             .managedBy = "system",
-            .evidenceQids = evidence_qids.items,
+            .evidenceQids = final_evidence_qids,
             .tenantId = scope.tenant_id,
             .userId = scope.user_id,
             .agentId = scope.agent_id,
@@ -2855,18 +3447,19 @@ pub const Runtime = struct {
         });
         defer allocator.free(props);
         try self.store.putNode(.{ .qid = block_qid, .label = "Core", .properties_json = props });
-        try self.syncOutgoingEdges(allocator, block_qid, "COMPILED_FROM", evidence_qids.items);
+        try self.syncOutgoingEdges(allocator, block_qid, "COMPILED_FROM", final_evidence_qids);
 
         const event_payload = try stringifyAlloc(allocator, .{
             .method = "memory.core.consolidate",
             .status = status,
             .blockQid = block_qid,
             .blockKey = block_key,
-            .sourceCount = evidence_qids.items.len,
+            .sourceCount = final_evidence_qids.len,
         });
         defer allocator.free(event_payload);
         _ = try self.publishEvent(streams.consolidate_completed, event_payload);
         _ = try self.publishEvent(streams.audit, event_payload);
+        try self.store.commitTransaction(tx);
 
         const response = .{
             .jsonrpc = "2.0",
@@ -2875,7 +3468,7 @@ pub const Runtime = struct {
                 .blockQid = block_qid,
                 .blockKey = block_key,
                 .status = status,
-                .sourceCount = evidence_qids.items.len,
+                .sourceCount = final_evidence_qids.len,
             },
         };
         return stringifyAlloc(allocator, response);
@@ -3701,7 +4294,8 @@ pub const Runtime = struct {
         fact_keys: bool,
     ) !OwnedItems {
         const exclude_assertions = !fact_keys and !labelRequestedExplicitly("Assertion", filter.labels_value);
-        const hits = try self.collectSearchHits(allocator, query, mode, @max(limit * 4, limit), exclude_assertions);
+        const candidate_cap = limit +| @min(@max(limit * 3, 16), 120);
+        const hits = try self.collectSearchHits(allocator, query, mode, @max(limit * 4, candidate_cap), exclude_assertions);
         defer freeHits(allocator, hits);
 
         var owned = OwnedItems{ .allocator = allocator };
@@ -3711,13 +4305,22 @@ pub const Runtime = struct {
             const node = (try self.store.getNode(allocator, hit.qid)) orelse continue;
             defer self.store.freeNode(allocator, node);
             if (fact_keys and std.mem.eql(u8, node.label, "Assertion")) {
-                try self.appendAssertionEvidence(allocator, &owned, node, hit.score, filter, limit);
+                try self.appendAssertionEvidence(allocator, &owned, node, hit.score, filter, candidate_cap);
             } else if (!fact_keys or !owned.containsQid(node.qid)) {
                 _ = try appendNodeItem(allocator, &owned, node, hit.score, filter);
             }
-            if (owned.items.items.len >= limit) break;
+            if (owned.items.items.len >= candidate_cap) break;
         }
         sortItemsByScore(&owned);
+        if (owned.items.items.len > limit) {
+            for (owned.items.items[limit..]) |item| {
+                if (item.via_assertion) {
+                    if (owned.fact_keys) |*stats| stats.evidenceItems -|= 1;
+                }
+                owned.freeItem(item);
+            }
+            owned.items.shrinkRetainingCapacity(limit);
+        }
         try self.markStaleRawEvidence(allocator, &owned, filter.valid_at);
         if (fact_keys) try self.attachEventDates(allocator, &owned);
         return owned;
@@ -4431,6 +5034,12 @@ pub const Runtime = struct {
         if (!filter.scope.matchesObject(&props)) return;
         if (owned.fact_keys) |*stats| stats.assertionHits += 1;
 
+        const asrt_utility = floatField(&props, "utilityScore") orelse 0.0;
+        const asrt_helpful = integerField(&props, "helpfulCount") orelse 0;
+        const asrt_harmful = integerField(&props, "harmfulCount") orelse 0;
+        const asrt_is_harmful = asrt_harmful > 0 and asrt_harmful > asrt_helpful;
+        const effective_score = applyFeedbackToScore(score, asrt_utility, asrt_is_harmful);
+
         const chunk_qids = arrayValue(props.get("chunkQids"));
         const message_qid = stringField(&props, "sourceMessageQid") orelse return;
         const single = [_]Value{.{ .string = message_qid }};
@@ -4442,8 +5051,10 @@ pub const Runtime = struct {
             const evidence = (try self.store.getNode(allocator, evidence_qid)) orelse continue;
             defer self.store.freeNode(allocator, evidence);
             if (!std.mem.eql(u8, evidence.label, "Chunk") and !std.mem.eql(u8, evidence.label, "Message")) continue;
-            if (try appendNodeItem(allocator, owned, evidence, score, filter)) {
-                owned.items.items[owned.items.items.len - 1].via_assertion = true;
+            if (try appendNodeItem(allocator, owned, evidence, effective_score, filter)) {
+                const added = &owned.items.items[owned.items.items.len - 1];
+                added.via_assertion = true;
+                if (asrt_is_harmful) added.harmful_feedback = true;
                 if (owned.fact_keys) |*stats| stats.evidenceItems += 1;
             }
         }
@@ -4740,15 +5351,28 @@ pub const Runtime = struct {
             const node = (try self.store.getNode(allocator, core_qid)) orelse continue;
             defer self.store.freeNode(allocator, node);
             if (!std.mem.eql(u8, node.label, "Core")) continue;
-            if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
-            if (!try scope.matchesNode(allocator, node)) continue;
             if (owned.containsQid(node.qid)) continue;
 
-            const text = textForNode(allocator, node) catch continue;
+            var parsed = std.json.parseFromSlice(Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer parsed.deinit();
+            const props = objectValue(parsed.value) orelse continue;
+            if (boolField(&props, "deleted") orelse false) continue;
+            if (!scope.matchesObject(&props)) continue;
+
+            const utility_score = floatField(&props, "utilityScore") orelse 0.0;
+            const helpful_count = integerField(&props, "helpfulCount") orelse 0;
+            const harmful_count = integerField(&props, "harmfulCount") orelse 0;
+            const is_harmful = harmful_count > 0 and harmful_count > helpful_count;
+
+            const text_raw = stringField(&props, "text") orelse continue;
+            const text = try allocator.dupe(u8, text_raw);
             errdefer allocator.free(text);
-            const evidence = if (include_evidence) try evidenceForNode(allocator, node) else try allocator.alloc(EvidenceResult, 0);
+            const evidence = if (include_evidence) try evidenceFromObject(allocator, node.label, &props) else try allocator.alloc(EvidenceResult, 0);
             errdefer freeEvidence(allocator, evidence);
-            const state = try stateForNode(allocator, node);
+            const state = try allocator.dupe(u8, optionalStringField(&props, "state") orelse "current");
             errdefer allocator.free(state);
             const result_qid = try allocator.dupe(u8, node.qid);
             errdefer allocator.free(result_qid);
@@ -4756,10 +5380,12 @@ pub const Runtime = struct {
                 .qid = result_qid,
                 .type = "core",
                 .text = text,
-                .score = 1.0,
+                .score = applyFeedbackToScore(1.0, utility_score, is_harmful),
                 .state = state,
                 .evidence = evidence,
                 .includeDebug = include_debug,
+                .utility_score = utility_score,
+                .harmful_feedback = is_harmful,
             });
         }
     }
@@ -8467,8 +9093,11 @@ fn fuseQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, limit: usiz
         try index_by_qid.ensureUnusedCapacity(allocator, @intCast(incoming.len));
         for (incoming, 0..) |item, rank| {
             const score = reciprocalRank(rank);
+            const is_harmful = item.harmful_feedback;
             const qid = if (index_by_qid.get(item.qid)) |at| blk: {
                 fused.items.items[at].score += score;
+                if (item.harmful_feedback) fused.items.items[at].harmful_feedback = true;
+                if (item.utility_score != 0) fused.items.items[at].utility_score = item.utility_score;
                 list.freeItem(item);
                 break :blk fused.items.items[at].qid;
             } else blk: {
@@ -8478,11 +9107,14 @@ fn fuseQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, limit: usiz
                 index_by_qid.putAssumeCapacity(moved.qid, fused.items.items.len - 1);
                 break :blk moved.qid;
             };
-            if (rank < expansion_leaders_per_query) leader_slots[rank * lists.len + list_index] = qid;
+            if (rank < expansion_leaders_per_query and !is_harmful) leader_slots[rank * lists.len + list_index] = qid;
         }
         list.items.items.len = 0;
     }
 
+    for (fused.items.items) |*item| {
+        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback);
+    }
     sortItemsByScore(&fused);
     for (leader_slots) |slot| {
         const qid = slot orelse continue;
@@ -9362,13 +9994,18 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
     errdefer if (valid_to) |value_to_free| allocator.free(value_to_free);
     const slot_metadata = try slotMetadataFromObject(allocator, &props);
     errdefer slot_metadata.deinit(allocator);
+    const utility_score = floatField(&props, "utilityScore") orelse 0.0;
+    const helpful_count = integerField(&props, "helpfulCount") orelse 0;
+    const harmful_count = integerField(&props, "harmfulCount") orelse 0;
+    const is_harmful = harmful_count > 0 and harmful_count > helpful_count;
+    const adjusted_score = applyFeedbackToScore(score, utility_score, is_harmful);
     const result_qid = try allocator.dupe(u8, node.qid);
     errdefer allocator.free(result_qid);
     try owned.items.append(allocator, .{
         .qid = result_qid,
         .type = labelType(node.label),
         .text = text,
-        .score = score,
+        .score = adjusted_score,
         .state = state,
         .validFrom = valid_from,
         .validTo = valid_to,
@@ -9382,6 +10019,8 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
         .unit = slot_metadata.unit,
         .aggregationMode = slot_metadata.aggregation_mode,
         .raw_source = raw_source,
+        .utility_score = utility_score,
+        .harmful_feedback = is_harmful,
     });
     return true;
 }
@@ -9444,7 +10083,9 @@ fn itemTextFromObject(allocator: std.mem.Allocator, label: []const u8, props: *c
         return allocator.dupe(u8, s);
     }
     if (std.mem.eql(u8, label, "Core") or std.mem.eql(u8, label, "MemoryCard") or
-        std.mem.eql(u8, label, "Assertion") or isDerivedLabel(label))
+        std.mem.eql(u8, label, "Assertion") or std.mem.eql(u8, label, "Goal") or
+        std.mem.eql(u8, label, "Summary") or std.mem.eql(u8, label, "Pattern") or
+        isDerivedLabel(label))
     {
         const s = stringField(props, "text") orelse return error.MissingProperty;
         return allocator.dupe(u8, s);
@@ -9939,6 +10580,40 @@ fn integerField(object: *const ObjectMap, key: []const u8) ?i64 {
     };
 }
 
+fn floatField(object: *const ObjectMap, key: []const u8) ?f64 {
+    const value = object.get(key) orelse return null;
+    return switch (value) {
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+fn computeFeedbackUtilityScore(
+    helpful_count: i64,
+    not_helpful_count: i64,
+    harmful_count: i64,
+    ignored_count: i64,
+) f64 {
+    const raw = @as(f64, @floatFromInt(helpful_count)) * 0.15 -
+        @as(f64, @floatFromInt(not_helpful_count)) * 0.15 -
+        @as(f64, @floatFromInt(harmful_count)) * 0.60 -
+        @as(f64, @floatFromInt(ignored_count)) * 0.03;
+    return std.math.clamp(raw, -1.0, 0.5);
+}
+
+fn applyFeedbackToScore(base_score: f32, utility_score: f64, is_harmful: bool) f32 {
+    if (!is_harmful and utility_score == 0.0) return base_score;
+    const base: f64 = @max(@as(f64, base_score), 0.0);
+    if (is_harmful) {
+        const penalty_factor = 0.25 * @max(0.25, 1.0 + utility_score * 0.5);
+        return @floatCast(@max(0.0, base * penalty_factor));
+    }
+    const clamped = std.math.clamp(utility_score, -1.0, 0.5);
+    const adjusted = base * (1.0 + clamped) + clamped * 0.01;
+    return @floatCast(@max(0.0, adjusted));
+}
+
 fn stringValue(value: ?Value) ?[]const u8 {
     const present = value orelse return null;
     return switch (present) {
@@ -10078,7 +10753,10 @@ fn textForNode(allocator: std.mem.Allocator, node: storage.Node) ![]u8 {
     if (std.mem.eql(u8, node.label, "Episode")) {
         return readPropertyString(allocator, node.properties_json, "summary");
     }
-    if (std.mem.eql(u8, node.label, "MemoryCard") or std.mem.eql(u8, node.label, "Assertion")) {
+    if (std.mem.eql(u8, node.label, "MemoryCard") or std.mem.eql(u8, node.label, "Assertion") or
+        std.mem.eql(u8, node.label, "Goal") or std.mem.eql(u8, node.label, "Summary") or
+        std.mem.eql(u8, node.label, "Pattern"))
+    {
         return readPropertyString(allocator, node.properties_json, "text");
     }
     if (isDerivedLabel(node.label)) {
@@ -10170,7 +10848,50 @@ fn isEvidenceLinkedLabel(label: []const u8) bool {
 }
 
 fn isConsolidatableLabel(label: []const u8) bool {
-    return isDerivedLabel(label) or std.mem.eql(u8, label, "MemoryCard") or std.mem.eql(u8, label, "Episode");
+    return isDerivedLabel(label) or
+        std.mem.eql(u8, label, "Goal") or
+        std.mem.eql(u8, label, "Assertion") or
+        std.mem.eql(u8, label, "Episode") or
+        std.mem.eql(u8, label, "Summary") or
+        std.mem.eql(u8, label, "Pattern") or
+        std.mem.eql(u8, label, "MemoryCard");
+}
+
+fn isActiveConsolidatableState(label: []const u8, state: ?[]const u8) bool {
+    if (isDerivedLabel(label)) {
+        return std.mem.eql(u8, state orelse "", "current");
+    }
+    const present = state orelse return true;
+    return !std.mem.eql(u8, present, "superseded") and
+        !std.mem.eql(u8, present, "deleted") and
+        !std.mem.eql(u8, present, "redacted") and
+        !std.mem.eql(u8, present, "retired") and
+        !std.mem.eql(u8, present, "invalidated") and
+        !std.mem.eql(u8, present, "historical");
+}
+
+fn consolidateTextFromObject(label: []const u8, props: *const ObjectMap) ?[]const u8 {
+    if (std.mem.eql(u8, label, "Episode")) {
+        return stringField(props, "summary") orelse stringField(props, "text");
+    }
+    return stringField(props, "text");
+}
+
+fn consolidateTimestampFromObject(label: []const u8, props: *const ObjectMap) ?[]const u8 {
+    if (std.mem.eql(u8, label, "Episode")) {
+        return optionalStringField(props, "eventTime") orelse optionalStringField(props, "createdAt");
+    }
+    if (std.mem.eql(u8, label, "Assertion")) {
+        return optionalStringField(props, "createdAt") orelse optionalStringField(props, "eventDate");
+    }
+    if (std.mem.eql(u8, label, "Summary") or std.mem.eql(u8, label, "Pattern")) {
+        return optionalStringField(props, "lastSaid") orelse
+            optionalStringField(props, "createdAt") orelse
+            optionalStringField(props, "firstSaid");
+    }
+    return optionalStringField(props, "validFrom") orelse
+        optionalStringField(props, "createdAt") orelse
+        optionalStringField(props, "updatedAt");
 }
 
 fn isFactLikeType(node_type: []const u8) bool {
@@ -10178,7 +10899,11 @@ fn isFactLikeType(node_type: []const u8) bool {
 }
 
 fn isInternalLabel(label: []const u8) bool {
-    return std.mem.eql(u8, label, "Job") or std.mem.eql(u8, label, "Idempotency") or std.mem.eql(u8, label, "Schema") or std.mem.eql(u8, label, "Migration");
+    return std.mem.eql(u8, label, "Job") or
+        std.mem.eql(u8, label, "Idempotency") or
+        std.mem.eql(u8, label, "Schema") or
+        std.mem.eql(u8, label, "Migration") or
+        std.mem.eql(u8, label, "Retrieval");
 }
 
 /// Session and Turn are containers with no text; they are never retrieval
@@ -10483,6 +11208,7 @@ fn appendRetrievalWarnings(
 ) !void {
     var weak_evidence = false;
     var historical = false;
+    var harmful = false;
     for (items) |item| {
         if (include_evidence and evidenceExpected(item.type) and item.evidence.len == 0) {
             weak_evidence = true;
@@ -10490,12 +11216,18 @@ fn appendRetrievalWarnings(
         if (item.validTo != null or std.mem.eql(u8, item.state, "superseded") or std.mem.eql(u8, item.state, "historical")) {
             historical = true;
         }
+        if (item.harmful_feedback) {
+            harmful = true;
+        }
     }
     if (weak_evidence and !containsWarning(warnings.items, "weak_evidence")) {
         try warnings.append(allocator, "weak_evidence");
     }
     if (historical and !containsWarning(warnings.items, "historical_memory")) {
         try warnings.append(allocator, "historical_memory");
+    }
+    if (harmful and !containsWarning(warnings.items, "harmful_feedback")) {
+        try warnings.append(allocator, "harmful_feedback");
     }
 }
 
@@ -11661,7 +12393,7 @@ test "runtime publishes audit stream entries for mutations" {
 
     const feedback = try runtime.dispatch(
         std.testing.allocator,
-        "{\"jsonrpc\":\"2.0\",\"id\":\"f1\",\"method\":\"memory.feedback\",\"params\":{\"retrievalId\":\"q_retr_1\",\"rating\":\"useful\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"f1\",\"method\":\"memory.feedback\",\"params\":{\"retrievalId\":\"q_retr_1\",\"rating\":\"helpful\"}}",
     );
     defer std.testing.allocator.free(feedback);
 
@@ -16791,4 +17523,645 @@ test "topic summary item ledgers render grounded multi-session counts and budget
     try std.testing.expect(std.mem.indexOf(u8, prompt, "999") == null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "user: I bought backpacking camping gear: an REI tent for $280.") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "user: I bought backpacking camping gear: a Jetboil stove for $115.") != null);
+}
+
+test "memory.feedback validates rating, usedItemQids, ignoredItemQids, corrections, and metadata" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    const store = harness.adapter();
+    var runtime = Runtime.init(store, harness.health());
+    defer runtime.deinit();
+
+    const invalid_requests = [_][]const u8{
+        \\{"jsonrpc":"2.0","id":1,"method":"memory.feedback","params":{"rating":"helpful"}}
+        ,
+        \\{"jsonrpc":"2.0","id":2,"method":"memory.feedback","params":{"retrievalId":"   ","rating":"helpful"}}
+        ,
+        \\{"jsonrpc":"2.0","id":3,"method":"memory.feedback","params":{"retrievalId":"q_retr_1"}}
+        ,
+        \\{"jsonrpc":"2.0","id":4,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"useful"}}
+        ,
+        \\{"jsonrpc":"2.0","id":5,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":""}}
+        ,
+        \\{"jsonrpc":"2.0","id":6,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","usedItemQids":"q_msg_1"}}
+        ,
+        \\{"jsonrpc":"2.0","id":7,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","usedItemQids":[""]}}
+        ,
+        \\{"jsonrpc":"2.0","id":8,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","usedItemQids":[123]}}
+        ,
+        \\{"jsonrpc":"2.0","id":9,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","ignoredItemQids":"q_msg_1"}}
+        ,
+        \\{"jsonrpc":"2.0","id":10,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","ignoredItemQids":["  "]}}
+        ,
+        \\{"jsonrpc":"2.0","id":11,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"harmful","corrections":"fix"}}
+        ,
+        \\{"jsonrpc":"2.0","id":12,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"harmful","corrections":["fix"]}}
+        ,
+        \\{"jsonrpc":"2.0","id":13,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"harmful","corrections":[{"type":"","text":"Use pnpm."}]}}
+        ,
+        \\{"jsonrpc":"2.0","id":14,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"harmful","corrections":[{"type":"fact","text":"   "}]}}
+        ,
+        \\{"jsonrpc":"2.0","id":15,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"harmful","corrections":[{"type":"fact","text":"ok","extra":1}]}}
+        ,
+        \\{"jsonrpc":"2.0","id":16,"method":"memory.feedback","params":{"retrievalId":"q_retr_1","rating":"helpful","metadata":["bad"]}}
+        ,
+    };
+
+    for (invalid_requests) |req| {
+        const resp = try runtime.dispatch(allocator, req);
+        defer allocator.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"code\":\"invalid_request\"") != null);
+    }
+
+    const fb_page = try store.findNodes(allocator, .{ .label = "Feedback" });
+    defer store.freeNodePage(allocator, fb_page);
+    try std.testing.expectEqual(@as(usize, 0), fb_page.qids.len);
+}
+
+test "memory.feedback resolves USED_IN items from retrievalId and links explicit usedItemQids and corrections" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    const store = harness.adapter();
+    var runtime = Runtime.init(store, harness.health());
+    defer runtime.deinit();
+
+    const r1 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"r1","method":"memory.remember","params":{"scope":{"projectId":"repo:fb"},"messages":[{"role":"user","content":"This repo uses pnpm.","createdAt":"2026-03-01T10:00:00Z"}]}}
+    );
+    defer allocator.free(r1);
+    const msg1_qid = try resultArrayFirst(allocator, r1, "messageQids");
+    defer allocator.free(msg1_qid);
+
+    const r2 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"r2","method":"memory.remember","params":{"scope":{"projectId":"repo:fb"},"messages":[{"role":"user","content":"Deploy scripts use pnpm workspace filters.","createdAt":"2026-03-01T10:01:00Z"}],"extract":false}}
+    );
+    defer allocator.free(r2);
+    const msg2_qid = try resultArrayFirst(allocator, r2, "messageQids");
+    defer allocator.free(msg2_qid);
+
+    // Retrieve logs a Retrieval node with USED_IN edges to the retrieved items.
+    const ret = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ret1","method":"memory.retrieve","params":{"query":"pnpm","scope":{"projectId":"repo:fb"}}}
+    );
+    defer allocator.free(ret);
+    const retrieval_id = try resultStringField(allocator, ret, "retrievalId");
+    defer allocator.free(retrieval_id);
+    var ret_items = try responseItemQids(ret);
+    defer ret_items.deinit();
+    try std.testing.expect(ret_items.qids.len >= 2);
+
+    const retr_node = (try store.getNode(allocator, retrieval_id)) orelse return error.TestUnexpectedResult;
+    defer store.freeNode(allocator, retr_node);
+    try std.testing.expectEqualStrings("Retrieval", retr_node.label);
+    for (ret_items.qids) |item_qid| {
+        try std.testing.expect(try edgeExists(store, retrieval_id, item_qid, "USED_IN"));
+    }
+
+    // 1) Feedback without usedItemQids resolves USED_IN items automatically, skipping ignoredItemQids.
+    const fb1_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fb1\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"{s}\",\"rating\":\"helpful\",\"ignoredItemQids\":[\"{s}\"],\"metadata\":{{\"source\":\"agent_loop\"}}}}}}",
+        .{ retrieval_id, msg2_qid },
+    );
+    defer allocator.free(fb1_req);
+    const fb1 = try runtime.dispatch(allocator, fb1_req);
+    defer allocator.free(fb1);
+    const fb1_qid = try resultStringField(allocator, fb1, "feedbackQid");
+    defer allocator.free(fb1_qid);
+
+    try std.testing.expect(try edgeExists(store, fb1_qid, retrieval_id, "FEEDBACK_ON"));
+    try std.testing.expect(try edgeExists(store, fb1_qid, msg1_qid, "RATES_ITEM"));
+    try std.testing.expect(!try edgeExists(store, fb1_qid, msg2_qid, "RATES_ITEM"));
+    try std.testing.expect(try edgeExists(store, fb1_qid, msg2_qid, "IGNORES_ITEM"));
+
+    const fb1_node = (try store.getNode(allocator, fb1_qid)) orelse return error.TestUnexpectedResult;
+    defer store.freeNode(allocator, fb1_node);
+    try std.testing.expect(std.mem.indexOf(u8, fb1_node.properties_json, "\"source\":\"agent_loop\"") != null);
+
+    const msg1_after = (try store.getNode(allocator, msg1_qid)) orelse return error.TestUnexpectedResult;
+    defer store.freeNode(allocator, msg1_after);
+    try std.testing.expectEqual(@as(?i64, 1), try readOptionalPropertyInt(allocator, msg1_after.properties_json, "helpfulCount"));
+    // Original properties survive intact.
+    try std.testing.expect(try propertyEquals(allocator, msg1_after.properties_json, "content", "This repo uses pnpm."));
+
+    const msg2_after = (try store.getNode(allocator, msg2_qid)) orelse return error.TestUnexpectedResult;
+    defer store.freeNode(allocator, msg2_after);
+    try std.testing.expectEqual(@as(?i64, 1), try readOptionalPropertyInt(allocator, msg2_after.properties_json, "ignoredCount"));
+    try std.testing.expectEqual(@as(?i64, null), try readOptionalPropertyInt(allocator, msg2_after.properties_json, "helpfulCount"));
+
+    // 2) Explicit usedItemQids overrides automatic USED_IN resolution and persists corrections.
+    var fact_qid_owned: ?[]u8 = null;
+    defer if (fact_qid_owned) |q| allocator.free(q);
+    for (ret_items.qids) |item_qid| {
+        if (std.mem.startsWith(u8, item_qid, "q_fact_")) {
+            fact_qid_owned = try allocator.dupe(u8, item_qid);
+            break;
+        }
+    }
+    const fact_qid = fact_qid_owned orelse return error.TestUnexpectedResult;
+
+    const fb2_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fb2\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"{s}\",\"rating\":\"not_helpful\",\"usedItemQids\":[\"{s}\"],\"corrections\":[{{\"type\":\"fact_correction\",\"text\":\"Use bun for workspace scripts now.\"}}]}}}}",
+        .{ retrieval_id, fact_qid },
+    );
+    defer allocator.free(fb2_req);
+    const fb2 = try runtime.dispatch(allocator, fb2_req);
+    defer allocator.free(fb2);
+    const fb2_qid = try resultStringField(allocator, fb2, "feedbackQid");
+    defer allocator.free(fb2_qid);
+
+    try std.testing.expect(try edgeExists(store, fb2_qid, fact_qid, "RATES_ITEM"));
+    try std.testing.expect(!try edgeExists(store, fb2_qid, msg1_qid, "RATES_ITEM"));
+
+    const fact_node = (try store.getNode(allocator, fact_qid)) orelse return error.TestUnexpectedResult;
+    defer store.freeNode(allocator, fact_node);
+    // 1 helpful from fb1 + 1 not_helpful from fb2 => net utilityScore 0.0, correction recorded.
+    try std.testing.expectEqual(@as(?i64, 1), try readOptionalPropertyInt(allocator, fact_node.properties_json, "helpfulCount"));
+    try std.testing.expectEqual(@as(?i64, 1), try readOptionalPropertyInt(allocator, fact_node.properties_json, "notHelpfulCount"));
+    try std.testing.expect(try propertyBool(allocator, fact_node.properties_json, "hasFeedbackCorrection"));
+    try std.testing.expect(try propertyEquals(allocator, fact_node.properties_json, "lastCorrectionText", "Use bun for workspace scripts now."));
+    try std.testing.expect(try propertyEquals(allocator, fact_node.properties_json, "slotKey", "project.package_manager"));
+
+    const store_issues = try store.verify(allocator);
+    defer freeVerificationIssues(allocator, store_issues);
+    try std.testing.expectEqual(@as(usize, 0), store_issues.len);
+}
+
+test "feedback utility reorders tied peers, warns on harmful items, and excludes harmful nodes from core consolidate" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    const store = harness.adapter();
+    var runtime = Runtime.init(store, harness.health());
+    defer runtime.deinit();
+
+    // Three tied peer messages (identical token count, query term match, and timestamp).
+    var peer_qids: [3][]u8 = undefined;
+    const peer_texts = [_][]const u8{
+        "Cache strategy option alpha uses redis cluster.",
+        "Cache strategy option beta uses dragonfly cluster.",
+        "Cache strategy option gamma uses valkey cluster.",
+    };
+    for (peer_texts, 0..) |text, idx| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"r{d}\",\"method\":\"memory.remember\",\"params\":{{\"scope\":{{\"projectId\":\"repo:rank-fb\"}},\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\",\"createdAt\":\"2026-04-01T12:00:00Z\"}}],\"extract\":false}}}}",
+            .{ idx, text },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        defer allocator.free(resp);
+        peer_qids[idx] = try resultArrayFirst(allocator, resp, "messageQids");
+    }
+    defer for (peer_qids) |q| allocator.free(q);
+
+    // Rate gamma helpful and alpha not_helpful => expected order: gamma > beta > alpha.
+    const fb_gamma = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fbg\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_manual\",\"rating\":\"helpful\",\"usedItemQids\":[\"{s}\"]}}}}",
+        .{peer_qids[2]},
+    );
+    defer allocator.free(fb_gamma);
+    allocator.free(try runtime.dispatch(allocator, fb_gamma));
+
+    const fb_alpha = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fba\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_manual\",\"rating\":\"not_helpful\",\"usedItemQids\":[\"{s}\"]}}}}",
+        .{peer_qids[0]},
+    );
+    defer allocator.free(fb_alpha);
+    allocator.free(try runtime.dispatch(allocator, fb_alpha));
+
+    // Even with limit=1 on memory.search, helpful gamma wins over earlier peers.
+    const top1_search = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"s1","method":"memory.search","params":{"query":"Cache strategy cluster","scope":{"projectId":"repo:rank-fb"},"limit":1}}
+    );
+    defer allocator.free(top1_search);
+    const top1_qid = (try firstResultQid(allocator, top1_search)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(top1_qid);
+    try std.testing.expectEqualStrings(peer_qids[2], top1_qid);
+
+    // Full retrieve ranks gamma (0), beta (1), alpha (2) with no harmful warning yet.
+    const ret_ranked = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ret1","method":"memory.retrieve","params":{"query":"Cache strategy cluster","scope":{"projectId":"repo:rank-fb"}}}
+    );
+    defer allocator.free(ret_ranked);
+    var ranked_qids = try responseItemQids(ret_ranked);
+    defer ranked_qids.deinit();
+    try std.testing.expectEqual(@as(usize, 3), ranked_qids.qids.len);
+    try std.testing.expectEqualStrings(peer_qids[2], ranked_qids.qids[0]);
+    try std.testing.expectEqualStrings(peer_qids[1], ranked_qids.qids[1]);
+    try std.testing.expectEqualStrings(peer_qids[0], ranked_qids.qids[2]);
+    try std.testing.expect(std.mem.indexOf(u8, ret_ranked, "\"harmful_feedback\"") == null);
+
+    // Mark beta as harmful: beta drops to last place AND triggers "harmful_feedback" warning when packed!
+    const fb_harm = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fbh\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_manual\",\"rating\":\"harmful\",\"usedItemQids\":[\"{s}\"],\"corrections\":[{{\"type\":\"safety\",\"text\":\"Dragonfly config caused data loss.\"}}]}}}}",
+        .{peer_qids[1]},
+    );
+    defer allocator.free(fb_harm);
+    allocator.free(try runtime.dispatch(allocator, fb_harm));
+
+    const ret_harm = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ret2","method":"memory.retrieve","params":{"query":"Cache strategy cluster","scope":{"projectId":"repo:rank-fb"}}}
+    );
+    defer allocator.free(ret_harm);
+    var harm_qids = try responseItemQids(ret_harm);
+    defer harm_qids.deinit();
+    try std.testing.expectEqual(@as(usize, 3), harm_qids.qids.len);
+    try std.testing.expectEqualStrings(peer_qids[2], harm_qids.qids[0]);
+    try std.testing.expectEqualStrings(peer_qids[0], harm_qids.qids[1]);
+    try std.testing.expectEqualStrings(peer_qids[1], harm_qids.qids[2]);
+    try std.testing.expect(std.mem.indexOf(u8, ret_harm, "\"harmful_feedback\"") != null);
+
+    const ans_harm = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ans1","method":"memory.answer","params":{"query":"Cache strategy cluster","scope":{"projectId":"repo:rank-fb"}}}
+    );
+    defer allocator.free(ans_harm);
+    try std.testing.expect(std.mem.indexOf(u8, ans_harm, "\"harmful_feedback\"") != null);
+
+    // Derived consolidatable memories: harmful ones are excluded from memory.core.consolidate,
+    // and helpful ones are prioritized ahead of unrated peers under a tight limit.
+    const d1 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"d1","method":"memory.remember","params":{"scope":{"projectId":"repo:cons-fb"},"messages":[{"role":"user","content":"This repo uses pnpm.","createdAt":"2026-04-02T10:00:00Z"}]}}
+    );
+    defer allocator.free(d1);
+    const d2 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"d2","method":"memory.remember","params":{"scope":{"projectId":"repo:cons-fb"},"messages":[{"role":"user","content":"Run just test before committing.","createdAt":"2026-04-02T10:00:00Z"}]}}
+    );
+    defer allocator.free(d2);
+
+    const ret_cons = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"retc","method":"memory.retrieve","params":{"query":"pnpm just test","scope":{"projectId":"repo:cons-fb"}}}
+    );
+    defer allocator.free(ret_cons);
+    var cons_items = try responseItemQids(ret_cons);
+    defer cons_items.deinit();
+
+    var pnpm_fact_qid: ?[]const u8 = null;
+    var test_proc_qid: ?[]const u8 = null;
+    for (cons_items.qids) |q| {
+        if (std.mem.startsWith(u8, q, "q_fact_")) pnpm_fact_qid = q;
+        if (std.mem.startsWith(u8, q, "q_proc_")) test_proc_qid = q;
+    }
+    try std.testing.expect(pnpm_fact_qid != null and test_proc_qid != null);
+
+    // Mark pnpm_fact harmful and test_proc helpful.
+    const harm_fact_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"hf\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_c\",\"rating\":\"harmful\",\"usedItemQids\":[\"{s}\"]}}}}",
+        .{pnpm_fact_qid.?},
+    );
+    defer allocator.free(harm_fact_req);
+    allocator.free(try runtime.dispatch(allocator, harm_fact_req));
+
+    const help_proc_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"hp\",\"method\":\"memory.feedback\",\"params\":{{\"retrievalId\":\"q_retr_c\",\"rating\":\"helpful\",\"usedItemQids\":[\"{s}\"]}}}}",
+        .{test_proc_qid.?},
+    );
+    defer allocator.free(help_proc_req);
+    allocator.free(try runtime.dispatch(allocator, help_proc_req));
+
+    const consolidated = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"cons1","method":"memory.core.consolidate","params":{"scope":{"projectId":"repo:cons-fb"},"blockKey":"repo_conventions","limit":50}}
+    );
+    defer allocator.free(consolidated);
+
+    const core_get = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"cg1","method":"memory.core.get","params":{"scope":{"projectId":"repo:cons-fb"},"blockKey":"repo_conventions"}}
+    );
+    defer allocator.free(core_get);
+    try std.testing.expect(std.mem.indexOf(u8, core_get, "Run just test before committing.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core_get, "pnpm") == null);
+}
+
+const MockCoreCompilerHttpServer = struct {
+    const Mode = enum {
+        grounded_first_qid,
+        hallucinated_qid,
+        empty_qids,
+        http_500,
+    };
+
+    io: std.Io,
+    server: std.Io.net.Server,
+    stopping: std.atomic.Value(bool) = .init(false),
+    mode: std.atomic.Value(u8) = .init(@intFromEnum(Mode.grounded_first_qid)),
+    calls: std.atomic.Value(usize) = .init(0),
+    saw_block_key: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(io: std.Io) !*MockCoreCompilerHttpServer {
+        const self = try std.testing.allocator.create(MockCoreCompilerHttpServer);
+        errdefer std.testing.allocator.destroy(self);
+        const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        self.* = .{
+            .io = io,
+            .server = try address.listen(io, .{ .reuse_address = true }),
+        };
+        errdefer self.server.deinit(io);
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    fn stopAndDestroy(self: *MockCoreCompilerHttpServer) void {
+        self.stopping.store(true, .release);
+        if (self.server.socket.address.connect(self.io, .{ .mode = .stream })) |wake| {
+            wake.close(self.io);
+        } else |_| {}
+        if (self.thread) |t| t.join();
+        self.server.deinit(self.io);
+        std.testing.allocator.destroy(self);
+    }
+
+    fn setMode(self: *MockCoreCompilerHttpServer, next_mode: Mode) void {
+        self.mode.store(@intFromEnum(next_mode), .release);
+    }
+
+    fn urlAlloc(self: *const MockCoreCompilerHttpServer, allocator: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{self.server.socket.address.getPort()});
+    }
+
+    fn serveLoop(self: *MockCoreCompilerHttpServer) void {
+        var gpa_state = std.heap.DebugAllocator(.{}).init;
+        defer _ = gpa_state.deinit();
+        const alloc = gpa_state.allocator();
+
+        while (!self.stopping.load(.acquire)) {
+            const stream = self.server.accept(self.io) catch {
+                if (self.stopping.load(.acquire)) return;
+                continue;
+            };
+            defer stream.close(self.io);
+            if (self.stopping.load(.acquire)) return;
+            self.handleOne(alloc, stream) catch {};
+        }
+    }
+
+    fn handleOne(self: *MockCoreCompilerHttpServer, alloc: std.mem.Allocator, stream: std.Io.net.Stream) !void {
+        var recv_buf: [16 * 1024]u8 = undefined;
+        var send_buf: [4 * 1024]u8 = undefined;
+        var reader = stream.reader(self.io, &recv_buf);
+        var writer = stream.writer(self.io, &send_buf);
+        var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http_server.receiveHead();
+
+        var body_buf: [4096]u8 = undefined;
+        const body_reader = try request.readerExpectContinue(&body_buf);
+        const body = try body_reader.allocRemaining(alloc, .limited(256 * 1024));
+        defer alloc.free(body);
+
+        _ = self.calls.fetchAdd(1, .monotonic);
+        if (std.mem.indexOf(u8, body, "Target blockKey: repo_conventions") != null) {
+            self.saw_block_key.store(true, .release);
+        }
+
+        const current_mode: Mode = @enumFromInt(self.mode.load(.acquire));
+        if (current_mode == .http_500) {
+            try request.respond("{\"error\":\"upstream failure\"}", .{
+                .status = .internal_server_error,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+            return;
+        }
+
+        // Extract the first `[q_...]` candidate QID from the user message inside the OpenAI request JSON.
+        var parsed_req = try std.json.parseFromSlice(Value, alloc, body, .{});
+        defer parsed_req.deinit();
+        const messages = parsed_req.value.object.get("messages").?.array.items;
+        const user_content = messages[1].object.get("content").?.string;
+        const first_qid = extractFirstBracketedQid(user_content) orelse "q_missing";
+
+        const assistant_json = switch (current_mode) {
+            .grounded_first_qid => try std.fmt.allocPrint(
+                alloc,
+                "{{\"text\":\"Compiled working memory: use pnpm for package management.\",\"citedQids\":[\"{s}\",\"{s}\"]}}",
+                .{ first_qid, first_qid },
+            ),
+            .hallucinated_qid => try std.fmt.allocPrint(
+                alloc,
+                "{{\"text\":\"Compiled with hallucinated citation.\",\"citedQids\":[\"{s}\",\"q_fact_hallucinated_999\"]}}",
+                .{first_qid},
+            ),
+            .empty_qids => try alloc.dupe(
+                u8,
+                "{\"text\":\"Compiled without citations.\",\"citedQids\":[]}",
+            ),
+            .http_500 => unreachable,
+        };
+        defer alloc.free(assistant_json);
+
+        const openai_envelope = try stringifyAlloc(alloc, .{
+            .id = "chatcmpl_mock",
+            .choices = &[_]struct {
+                index: u32 = 0,
+                message: struct { role: []const u8 = "assistant", content: []const u8 },
+            }{
+                .{ .message = .{ .content = assistant_json } },
+            },
+        });
+        defer alloc.free(openai_envelope);
+
+        try request.respond(openai_envelope, .{
+            .status = .ok,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+    }
+
+    fn extractFirstBracketedQid(text: []const u8) ?[]const u8 {
+        const open = std.mem.indexOf(u8, text, "[q_") orelse return null;
+        const close = std.mem.indexOfScalarPos(u8, text, open + 1, ']') orelse return null;
+        return text[open + 1 .. close];
+    }
+};
+
+test "memory.core.consolidate compiles grounded Core blocks over HTTP, falls back on ungrounded citations, and propagates forgetting via COMPILED_FROM" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock_http = try MockCoreCompilerHttpServer.start(io);
+    defer mock_http.stopAndDestroy();
+    const url = try mock_http.urlAlloc(allocator);
+    defer allocator.free(url);
+
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    const store = harness.adapter();
+
+    const http_endpoint = providers.ProviderEndpoint{
+        .kind = .http,
+        .name = "local",
+        .url = url,
+        .model = "mock-compiler-v1",
+        .capabilities = .{ .supports_json_mode = true },
+        .timeout_ms = 5_000,
+    };
+
+    var runtime = Runtime.initWithOptions(store, harness.health(), .{
+        .io = io,
+        .extract_provider = .{ .kind = .deterministic, .name = "deterministic" },
+        .answer_provider = http_endpoint,
+    });
+    defer runtime.deinit();
+
+    // Two remembers in the same scope: first gets helpful feedback so it leads candidate order;
+    // second is uncited by the mock LLM so we can verify selective COMPILED_FROM edges!
+    const rem1 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"r1","method":"memory.remember","params":{"scope":{"projectId":"repo:llm-core"},"messages":[{"role":"user","content":"This repo uses pnpm.","createdAt":"2026-04-05T10:00:00Z"}]}}
+    );
+    defer allocator.free(rem1);
+    const msg1_qid = try resultArrayFirst(allocator, rem1, "messageQids");
+    defer allocator.free(msg1_qid);
+
+    const rem2 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"r2","method":"memory.remember","params":{"scope":{"projectId":"repo:llm-core"},"messages":[{"role":"user","content":"Run just test before committing.","createdAt":"2026-04-04T10:00:00Z"}]}}
+    );
+    defer allocator.free(rem2);
+    const msg2_qid = try resultArrayFirst(allocator, rem2, "messageQids");
+    defer allocator.free(msg2_qid);
+
+    // Also store a custom Goal node in scope to verify extended consolidatable labels.
+    try store.putNode(.{
+        .qid = "q_goal_900",
+        .label = "Goal",
+        .properties_json = "{\"kind\":\"goal\",\"text\":\"Ship zero-leak local working memory.\",\"state\":\"current\",\"projectId\":\"repo:llm-core\",\"validFrom\":\"2026-04-03T10:00:00Z\",\"deleted\":false}",
+    });
+
+    // 1) Grounded HTTP LLM compilation succeeds, deduplicates citedQids, and links COMPILED_FROM only to citedQids.
+    mock_http.setMode(.grounded_first_qid);
+    const c_ok = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"c1","method":"memory.core.consolidate","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"repo_conventions","limit":10}}
+    );
+    defer allocator.free(c_ok);
+    try std.testing.expect(mock_http.calls.load(.monotonic) >= 1);
+    try std.testing.expect(mock_http.saw_block_key.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, c_ok, "\"sourceCount\":1") != null);
+    const block_qid = try resultStringField(allocator, c_ok, "blockQid");
+    defer allocator.free(block_qid);
+
+    const get_ok = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g1","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"repo_conventions"}}
+    );
+    defer allocator.free(get_ok);
+    try std.testing.expect(std.mem.indexOf(u8, get_ok, "Compiled working memory: use pnpm for package management.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_ok, "Consolidated memory:") == null);
+
+    const compiled_edges = try store.findEdges(allocator, .{ .from_qid = block_qid, .edge_type = "COMPILED_FROM", .limit = 20 });
+    defer store.freeEdges(allocator, compiled_edges);
+    try std.testing.expectEqual(@as(usize, 1), compiled_edges.len);
+
+    // 2) Hallucinated QID in citedQids is rejected and gracefully falls back to deterministic bullets.
+    mock_http.setMode(.hallucinated_qid);
+    const c_hallucinated = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"c2","method":"memory.core.consolidate","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"hallucinated_test","limit":10}}
+    );
+    defer allocator.free(c_hallucinated);
+    const get_hallucinated = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g2","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"hallucinated_test"}}
+    );
+    defer allocator.free(get_hallucinated);
+    try std.testing.expect(std.mem.indexOf(u8, get_hallucinated, "Consolidated memory:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_hallucinated, "Ship zero-leak local working memory.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_hallucinated, "Compiled with hallucinated citation.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, get_hallucinated, "q_fact_hallucinated_999") == null);
+
+    // 3) Empty citedQids when candidates.len > 0 and HTTP 500 errors also fall back deterministically.
+    mock_http.setMode(.empty_qids);
+    const c_empty = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"c3","method":"memory.core.consolidate","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"empty_cite_test","limit":10}}
+    );
+    defer allocator.free(c_empty);
+    const get_empty = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g3","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"empty_cite_test"}}
+    );
+    defer allocator.free(get_empty);
+    try std.testing.expect(std.mem.indexOf(u8, get_empty, "Consolidated memory:") != null);
+
+    mock_http.setMode(.http_500);
+    const c_500 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"c3b","method":"memory.core.consolidate","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"http_500_test","limit":10}}
+    );
+    defer allocator.free(c_500);
+    const get_500 = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g3b","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"http_500_test"}}
+    );
+    defer allocator.free(get_500);
+    try std.testing.expect(std.mem.indexOf(u8, get_500, "Consolidated memory:") != null);
+
+    // When both extract_provider and answer_provider are .http, extract_provider is preferred.
+    const preferred_runtime = Runtime.initWithOptions(store, harness.health(), .{
+        .io = io,
+        .extract_provider = http_endpoint,
+        .answer_provider = .{ .kind = .http, .name = "local", .url = "http://127.0.0.1:1/unused", .model = "unused" },
+    });
+    try std.testing.expectEqualStrings(url, preferred_runtime.coreCompileProvider().?.url.?);
+
+    // 4) Forgetting the uncited second message does NOT contaminate the grounded LLM-compiled Core block,
+    //    whereas forgetting the cited first message DOES contaminate and tombstone it via COMPILED_FROM!
+    const forget_uncited_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fu\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"selector\":{{\"qids\":[\"{s}\"]}},\"reason\":\"test\"}}}}",
+        .{msg2_qid},
+    );
+    defer allocator.free(forget_uncited_req);
+    const forget_uncited = try runtime.dispatch(allocator, forget_uncited_req);
+    defer allocator.free(forget_uncited);
+    // Only the two deterministic fallback blocks cited msg2; repo_conventions stays live!
+    const get_still_live = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g4","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"repo_conventions"}}
+    );
+    defer allocator.free(get_still_live);
+    try std.testing.expect(std.mem.indexOf(u8, get_still_live, "Compiled working memory: use pnpm for package management.") != null);
+
+    const forget_cited_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"fc\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"selector\":{{\"qids\":[\"{s}\"]}},\"reason\":\"test\"}}}}",
+        .{msg1_qid},
+    );
+    defer allocator.free(forget_cited_req);
+    const forget_cited = try runtime.dispatch(allocator, forget_cited_req);
+    defer allocator.free(forget_cited);
+    try std.testing.expect(std.mem.indexOf(u8, forget_cited, "\"summariesContaminated\":1") != null);
+
+    const get_after_forget = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"g5","method":"memory.core.get","params":{"scope":{"projectId":"repo:llm-core"},"blockKey":"repo_conventions"}}
+    );
+    defer allocator.free(get_after_forget);
+    try std.testing.expect(std.mem.indexOf(u8, get_after_forget, "\"blocks\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_after_forget, "Compiled working memory") == null);
+
+    const leak_issues = try forgetting.verify(allocator, store, .{ .leaks = true });
+    defer forgetting.freeIssues(allocator, leak_issues);
+    try std.testing.expectEqual(@as(usize, 0), leak_issues.len);
 }
