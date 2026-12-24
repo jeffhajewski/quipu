@@ -4,18 +4,21 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {
+    ".claude",
     ".git",
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",
     ".venv",
     ".quipu-datasets",
+    ".zig-cache",
     "__pycache__",
     "artifacts",
     "build",
@@ -50,13 +53,13 @@ TEXT_NAMES = {".editorconfig", ".gitignore", "justfile"}
 
 def candidate_files() -> list[Path]:
     files: list[Path] = []
-    for path in ROOT.rglob("*"):
-        if any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts):
-            continue
-        if not path.is_file():
-            continue
-        if path.name in TEXT_NAMES or path.suffix in TEXT_EXTENSIONS:
-            files.append(path)
+    for current_root, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        root_path = Path(current_root)
+        for filename in filenames:
+            path = root_path / filename
+            if filename in TEXT_NAMES or path.suffix in TEXT_EXTENSIONS:
+                files.append(path)
     return sorted(files)
 
 

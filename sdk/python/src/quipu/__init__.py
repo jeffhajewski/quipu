@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import json
+import math
 import os
+import re
+import select
+import socket
 import subprocess
+import threading
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 
 JsonRpcTransport = Callable[[Mapping[str, Any]], Mapping[str, Any]]
+
+MAX_SOCKET_PATH_BYTES = 100
+DEFAULT_TIMEOUT_SECONDS = 120.0
+QID_PATTERN = re.compile(r"^q_[a-z0-9]+_[A-Za-z0-9_-]+$")
 
 ERROR_CODES = {
     "invalid_request",
@@ -41,7 +53,6 @@ SUPPORTED_METHODS = {
 }
 
 SCOPE_KEYS = {"tenantId", "userId", "agentId", "projectId"}
-MESSAGE_ROLES = {"system", "developer", "user", "assistant", "tool"}
 NEEDS = {"core", "current_facts", "preferences", "procedural", "recent_episodes", "raw"}
 
 
@@ -58,46 +69,252 @@ class QuipuRpcError(RuntimeError):
         self.details = dict(details or {})
 
 
-class QuipuStdioTransport:
-    """Persistent NDJSON transport for a local `quipu serve-stdio` process."""
+def resolve_socket_path(*, db_path: Optional[str] = None, socket_path: Optional[str] = None) -> Optional[str]:
+    explicit = socket_path or os.environ.get("QUIPU_SOCKET_PATH")
+    if explicit and explicit.strip():
+        candidate = explicit.strip()
+        return candidate if len(candidate.encode("utf-8")) <= MAX_SOCKET_PATH_BYTES else None
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    raw_db = db_path or os.environ.get("QUIPU_DB_PATH")
+    if not raw_db:
+        home = os.environ.get("HOME")
+        if home:
+            raw_db = os.path.join(home, ".quipu", "default", "quipu.lattice")
+    if not raw_db:
+        return None
+    candidate = f"{os.path.abspath(raw_db)}.sock"
+    if len(candidate.encode("utf-8")) <= MAX_SOCKET_PATH_BYTES:
+        return candidate
+    return None
 
-    def __init__(self, command: Sequence[str]) -> None:
-        self.command = list(command)
-        self.process: Optional[subprocess.Popen[str]] = None
+
+class QuipuUnixSocketTransport:
+    """Thread-safe persistent NDJSON transport over a local `quipu serve` Unix domain socket."""
+
+    def __init__(self, socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
+        self.socket_path = socket_path
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self._reader: Optional[Any] = None
 
     def __call__(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        process = self._ensure_process()
-        if process.stdin is None or process.stdout is None:
-            raise RuntimeError("Quipu process stdio is unavailable")
-        process.stdin.write(json.dumps(request, separators=(",", ":")) + "\n")
-        process.stdin.flush()
-        line = process.stdout.readline()
+        payload = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                return self._exchange(payload, request)
+            except (BrokenPipeError, ConnectionResetError, EOFError):
+                self._close_locked()
+                return self._exchange(payload, request)
+
+    def _exchange(self, payload: bytes, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        sock, reader = self._ensure_connected()
+        sock.sendall(payload)
+        line = reader.readline()
         if not line:
-            stderr = process.stderr.read() if process.stderr is not None else ""
-            raise RuntimeError(f"Quipu process exited without a response: {stderr}")
-        response = json.loads(line)
+            raise EOFError("Quipu Unix socket closed without a response")
+        response = json.loads(line.decode("utf-8"))
         if not isinstance(response, Mapping):
-            raise RuntimeError("Quipu process returned a non-object response")
+            raise RuntimeError("Quipu daemon returned a non-object response")
+        if "id" in request and response.get("id") != request.get("id"):
+            raise RuntimeError(
+                f"Quipu daemon response id mismatch: expected {request.get('id')!r}, got {response.get('id')!r}"
+            )
+        return response
+
+    def _ensure_connected(self) -> tuple[socket.socket, Any]:
+        if self._sock is None or self._reader is None:
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("AF_UNIX sockets are not supported on this platform")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect(self.socket_path)
+            except Exception:
+                sock.close()
+                raise
+            self._sock = sock
+            self._reader = sock.makefile("rb")
+        return self._sock, self._reader
+
+    def _close_locked(self) -> None:
+        if self._reader is not None:
+            try:
+                self._reader.close()
+            except OSError:
+                pass
+            self._reader = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+
+class QuipuHttpTransport:
+    """JSON-RPC transport for a `quipu serve --http HOST:PORT` endpoint."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.headers = dict(headers or {})
+
+    def __call__(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        req_headers = {"content-type": "application/json", **self.headers}
+        http_req = Request(self.url, data=body, headers=req_headers, method="POST")
+        try:
+            with urlopen(http_req, timeout=self.timeout) as resp:
+                raw = resp.read()
+        except HTTPError as exc:
+            raw = exc.read()
+            if not raw:
+                raise
+        response = json.loads(raw.decode("utf-8"))
+        if not isinstance(response, Mapping):
+            raise RuntimeError("Quipu HTTP endpoint returned a non-object response")
+        if "id" in request and response.get("id") != request.get("id"):
+            raise RuntimeError(
+                f"Quipu HTTP response id mismatch: expected {request.get('id')!r}, got {response.get('id')!r}"
+            )
         return response
 
     def close(self) -> None:
-        if self.process is None:
-            return
-        if self.process.stdin is not None:
-            self.process.stdin.close()
-        try:
-            self.process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
-            self.process.wait(timeout=2)
-        if self.process.stdout is not None:
-            self.process.stdout.close()
-        if self.process.stderr is not None:
-            self.process.stderr.close()
-        self.process = None
+        return None
+
+
+class QuipuStdioTransport:
+    """Thread-safe persistent NDJSON transport for a local `quipu serve-stdio` process.
+
+    When `socket_path` points to a live `quipu serve` Unix domain socket and no
+    child process has been spawned yet, requests connect directly over `AF_UNIX`
+    and fall back to spawning `command` if the socket is absent or stale.
+    """
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        socket_path: Optional[str] = None,
+    ) -> None:
+        self.command = list(command)
+        self.timeout = timeout
+        self.socket_path = socket_path
+        self.process: Optional[subprocess.Popen[str]] = None
+        self._socket_transport: Optional[QuipuUnixSocketTransport] = None
+        self._lock = threading.Lock()
+        self._stderr_lines: deque[str] = deque(maxlen=64)
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def __call__(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        with self._lock:
+            if self.process is None and self.socket_path and os.path.exists(self.socket_path):
+                if self._socket_transport is None:
+                    self._socket_transport = QuipuUnixSocketTransport(self.socket_path, timeout=self.timeout)
+                try:
+                    return self._socket_transport(request)
+                except OSError:
+                    self._socket_transport.close()
+                    self._socket_transport = None
+
+            process = self._ensure_process()
+            if process.stdin is None or process.stdout is None:
+                raise RuntimeError("Quipu process stdio is unavailable")
+            if process.poll() is not None:
+                raise RuntimeError(self._exit_message(process))
+
+            payload = json.dumps(request, separators=(",", ":")) + "\n"
+            try:
+                process.stdin.write(payload)
+                process.stdin.flush()
+            except BrokenPipeError as exc:
+                raise RuntimeError(self._exit_message(process)) from exc
+
+            line = self._readline_with_timeout(process)
+            if not line:
+                raise RuntimeError(self._exit_message(process))
+            response = json.loads(line)
+            if not isinstance(response, Mapping):
+                raise RuntimeError("Quipu process returned a non-object response")
+            if "id" in request and response.get("id") != request.get("id"):
+                raise RuntimeError(
+                    f"Quipu response id mismatch: expected {request.get('id')!r}, got {response.get('id')!r}"
+                )
+            return response
+
+    def _readline_with_timeout(self, process: subprocess.Popen[str]) -> str:
+        assert process.stdout is not None
+        if self.timeout and self.timeout > 0 and os.name != "nt":
+            try:
+                fd = process.stdout.fileno()
+                ready, _, _ = select.select([fd], [], [], self.timeout)
+                if not ready:
+                    raise TimeoutError(f"Timed out after {self.timeout}s waiting for Quipu response")
+            except (OSError, ValueError):
+                pass
+        return process.stdout.readline()
+
+    def _exit_message(self, process: subprocess.Popen[str]) -> str:
+        if self._stderr_thread is not None and process.poll() is not None:
+            self._stderr_thread.join(timeout=0.2)
+        stderr_text = "".join(self._stderr_lines).strip()
+        code = process.poll()
+        suffix = f": {stderr_text}" if stderr_text else ""
+        return f"Quipu process exited (code={code}) without a response{suffix}"
+
+    def close(self) -> None:
+        with self._lock:
+            if self._socket_transport is not None:
+                self._socket_transport.close()
+                self._socket_transport = None
+            if self.process is None:
+                return
+            proc = self.process
+            self.process = None
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+                self._stderr_thread = None
 
     def _ensure_process(self) -> subprocess.Popen[str]:
         if self.process is None:
+            self._stderr_lines.clear()
             self.process = subprocess.Popen(
                 self.command,
                 stdin=subprocess.PIPE,
@@ -106,6 +323,18 @@ class QuipuStdioTransport:
                 text=True,
                 bufsize=1,
             )
+            if self.process.stderr is not None:
+                stderr_pipe = self.process.stderr
+
+                def _drain() -> None:
+                    try:
+                        for err_line in stderr_pipe:
+                            self._stderr_lines.append(err_line)
+                    except (OSError, ValueError):
+                        pass
+
+                self._stderr_thread = threading.Thread(target=_drain, name="quipu-stderr-drain", daemon=True)
+                self._stderr_thread.start()
         return self.process
 
 
@@ -163,8 +392,8 @@ def _validate_scope(value: Any, label: str = "scope") -> None:
 
 
 def _validate_qid(value: Any, label: str) -> None:
-    if not isinstance(value, str) or not value.startswith("q_"):
-        raise QuipuProtocolError(f"{label} must be a qid string")
+    if not isinstance(value, str) or not QID_PATTERN.fullmatch(value):
+        raise QuipuProtocolError(f"{label} must be a valid qid string")
 
 
 def _validate_qid_list(value: Any, label: str) -> None:
@@ -212,7 +441,7 @@ def _validate_remember(params: Mapping[str, Any]) -> None:
         raise QuipuProtocolError("observations must be a list")
     if "importanceHint" in params:
         hint = params["importanceHint"]
-        if not isinstance(hint, (int, float)) or hint < 0 or hint > 1:
+        if isinstance(hint, bool) or not isinstance(hint, (int, float)) or not math.isfinite(hint) or hint < 0 or hint > 1:
             raise QuipuProtocolError("importanceHint must be between 0 and 1")
     if "privacyClass" in params and params["privacyClass"] not in {"public", "normal", "private", "secret"}:
         raise QuipuProtocolError("privacyClass is invalid")
@@ -220,8 +449,9 @@ def _validate_remember(params: Mapping[str, Any]) -> None:
         label = f"messages[{index}]"
         message_obj = _ensure_object(message, label)
         _reject_extra(message_obj, {"role", "content", "createdAt"}, label)
-        if message_obj.get("role") not in MESSAGE_ROLES:
-            raise QuipuProtocolError(f"{label}.role is invalid")
+        role = message_obj.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise QuipuProtocolError(f"{label}.role must be a non-empty string")
         _require_non_empty_string(message_obj.get("content"), f"{label}.content")
         _optional_string(message_obj, "createdAt", label)
 
@@ -237,46 +467,7 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
         _validate_scope(params["scope"])
     if "budgetTokens" in params:
         budget = params["budgetTokens"]
-        if not isinstance(budget, int) or budget < 1:
-            raise QuipuProtocolError("budgetTokens must be a positive integer")
-    if "needs" in params:
-        needs = params["needs"]
-        if not isinstance(needs, list) or any(need not in NEEDS for need in needs):
-            raise QuipuProtocolError("needs contains an unsupported value")
-    if "time" in params:
-        time = _ensure_object(params["time"], "time")
-        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd"}, "time")
-        for key in ("validAt", "eventWindowStart", "eventWindowEnd"):
-            _optional_string(time, key, "time")
-    if "options" in params:
-        options = _ensure_object(params["options"], "options")
-        _reject_extra(
-            options,
-            {"includeEvidence", "includeDebug", "logTrace", "logRetrieval", "abstainIfWeak", "format",
-             "rerank", "rerankCandidates", "temporalHints", "factKeys", "facts", "queryExpansion"},
-            "options",
-        )
-        for key in ("includeEvidence", "includeDebug", "logTrace", "logRetrieval", "abstainIfWeak", "rerank",
-                    "temporalHints", "factKeys", "facts"):
-            _optional_bool(options, key, "options")
-        if "format" in options and options["format"] not in {"prompt", "json"}:
-            raise QuipuProtocolError("options.format is invalid")
-        _validate_rerank_candidates(options)
-        _validate_query_expansion(options)
-
-
-def _validate_answer(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"}
-    _reject_extra(params, allowed, "memory.answer params")
-    _require_non_empty_string(params.get("query"), "query")
-    _optional_string(params, "task", "memory.answer params")
-    if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
-        raise QuipuProtocolError("mode is invalid")
-    if "scope" in params:
-        _validate_scope(params["scope"])
-    if "budgetTokens" in params:
-        budget = params["budgetTokens"]
-        if not isinstance(budget, int) or budget < 1:
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
             raise QuipuProtocolError("budgetTokens must be a positive integer")
     if "needs" in params:
         needs = params["needs"]
@@ -296,6 +487,69 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
                 "includeDebug",
                 "logTrace",
                 "logRetrieval",
+                "logAudit",
+                "abstainIfWeak",
+                "format",
+                "rerank",
+                "rerankCandidates",
+                "temporalHints",
+                "factKeys",
+                "facts",
+                "queryExpansion",
+            },
+            "options",
+        )
+        for key in (
+            "includeEvidence",
+            "includeDebug",
+            "logTrace",
+            "logRetrieval",
+            "logAudit",
+            "abstainIfWeak",
+            "rerank",
+            "temporalHints",
+            "factKeys",
+            "facts",
+        ):
+            _optional_bool(options, key, "options")
+        if "format" in options and options["format"] not in {"prompt", "json"}:
+            raise QuipuProtocolError("options.format is invalid")
+        _validate_rerank_candidates(options)
+        _validate_query_expansion(options)
+
+
+def _validate_answer(params: Mapping[str, Any]) -> None:
+    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"}
+    _reject_extra(params, allowed, "memory.answer params")
+    _require_non_empty_string(params.get("query"), "query")
+    _optional_string(params, "task", "memory.answer params")
+    if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
+        raise QuipuProtocolError("mode is invalid")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    if "budgetTokens" in params:
+        budget = params["budgetTokens"]
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
+            raise QuipuProtocolError("budgetTokens must be a positive integer")
+    if "needs" in params:
+        needs = params["needs"]
+        if not isinstance(needs, list) or any(need not in NEEDS for need in needs):
+            raise QuipuProtocolError("needs contains an unsupported value")
+    if "time" in params:
+        time = _ensure_object(params["time"], "time")
+        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd"}, "time")
+        for key in ("validAt", "eventWindowStart", "eventWindowEnd"):
+            _optional_string(time, key, "time")
+    if "options" in params:
+        options = _ensure_object(params["options"], "options")
+        _reject_extra(
+            options,
+            {
+                "includeEvidence",
+                "includeDebug",
+                "logTrace",
+                "logRetrieval",
+                "logAudit",
                 "abstainIfWeak",
                 "format",
                 "rerank",
@@ -313,6 +567,7 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
             "includeDebug",
             "logTrace",
             "logRetrieval",
+            "logAudit",
             "abstainIfWeak",
             "rerank",
             "readerReasoning",
@@ -339,7 +594,7 @@ def _validate_search(params: Mapping[str, Any]) -> None:
         _validate_scope(params["scope"])
     if "limit" in params:
         limit = params["limit"]
-        if not isinstance(limit, int) or limit < 1 or limit > 100:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
             raise QuipuProtocolError("limit must be between 1 and 100")
     _optional_bool(params, "includeDeleted", "memory.search params")
 
@@ -359,11 +614,16 @@ def _validate_forget(params: Mapping[str, Any]) -> None:
         raise QuipuProtocolError("mode is invalid")
     selector = _ensure_object(params.get("selector"), "selector")
     _reject_extra(selector, {"qids", "query", "scope", "timeWindow"}, "selector")
-    if "qids" not in selector and "query" not in selector:
+    has_qids = "qids" in selector
+    has_query = "query" in selector and selector["query"] is not None
+    if not has_qids and not has_query:
         raise QuipuProtocolError("selector.qids or selector.query is required")
-    if "qids" in selector:
+    if has_qids:
         _validate_qid_list(selector["qids"], "selector.qids")
     _optional_string(selector, "query", "selector")
+    if has_query:
+        if not str(selector["query"]).strip():
+            raise QuipuProtocolError("selector.query must be a non-empty string")
     if "scope" in selector:
         _validate_scope(selector["scope"])
     if "timeWindow" in selector and selector["timeWindow"] is not None:
@@ -486,10 +746,14 @@ class Quipu:
 
     transport: Optional[JsonRpcTransport] = None
     _next_id: int = field(default=1, init=False, repr=False)
+    _id_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.transport is None:
-            self.transport = QuipuStdioTransport(_default_local_command())
+            self.transport = QuipuStdioTransport(
+                _default_local_command(),
+                socket_path=resolve_socket_path(),
+            )
 
     @classmethod
     def local(
@@ -498,14 +762,36 @@ class Quipu:
         *,
         binary: str = "quipu",
         db_path: Optional[str] = None,
+        socket_path: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> "Quipu":
         if command is not None:
-            return cls.stdio(command)
-        return cls.stdio(_default_local_command(binary=binary, db_path=db_path))
+            return cls.stdio(command, timeout=timeout)
+        return cls(
+            transport=QuipuStdioTransport(
+                _default_local_command(binary=binary, db_path=db_path),
+                timeout=timeout,
+                socket_path=resolve_socket_path(db_path=db_path, socket_path=socket_path),
+            )
+        )
 
     @classmethod
-    def stdio(cls, command: Sequence[str]) -> "Quipu":
-        return cls(transport=QuipuStdioTransport(command))
+    def stdio(cls, command: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "Quipu":
+        return cls(transport=QuipuStdioTransport(command, timeout=timeout))
+
+    @classmethod
+    def unix(cls, socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "Quipu":
+        return cls(transport=QuipuUnixSocketTransport(socket_path, timeout=timeout))
+
+    @classmethod
+    def http(
+        cls,
+        url: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> "Quipu":
+        return cls(transport=QuipuHttpTransport(url, timeout=timeout, headers=headers))
 
     def close(self) -> None:
         close = getattr(self.transport, "close", None)
@@ -520,13 +806,16 @@ class Quipu:
 
     def call(self, method: str, params: Optional[Mapping[str, Any]] = None) -> Mapping[str, Any]:
         validate_rpc_params(method, params or {})
+        with self._id_lock:
+            req_id = f"py_{self._next_id}"
+            self._next_id += 1
         request: Dict[str, Any] = {
             "jsonrpc": "2.0",
-            "id": f"py_{self._next_id}",
+            "id": req_id,
             "method": method,
             "params": dict(params or {}),
         }
-        self._next_id += 1
+        assert self.transport is not None
         response = self.transport(request)
         validate_json_rpc_response(response)
         if "error" in response:
@@ -566,7 +855,13 @@ class Quipu:
 
 
 def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[str] = None) -> list[str]:
-    resolved_binary = binary or os.environ.get("QUIPU_CORE_BINARY") or "quipu"
+    resolved_binary = (
+        (binary if binary and binary != "quipu" else None)
+        or os.environ.get("QUIPU_CORE_BINARY")
+        or os.environ.get("QUIPU_BIN")
+        or binary
+        or "quipu"
+    )
     command = [resolved_binary]
     resolved_db_path = db_path or os.environ.get("QUIPU_DB_PATH")
     if resolved_db_path:
@@ -577,10 +872,13 @@ def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[st
 
 __all__ = [
     "Quipu",
+    "QuipuHttpTransport",
     "QuipuProtocolError",
     "QuipuRpcError",
     "QuipuStdioTransport",
+    "QuipuUnixSocketTransport",
     "SUPPORTED_METHODS",
+    "resolve_socket_path",
     "validate_json_rpc_request",
     "validate_json_rpc_response",
     "validate_rpc_params",

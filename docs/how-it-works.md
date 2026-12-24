@@ -8,16 +8,19 @@ and property; this page links to them instead of repeating them.
 
 ## Orientation
 
-Quipu is one Zig process that owns every memory semantic. The SDKs, the CLI
-and the MCP adapter send JSON-RPC 2.0 requests to it: the SDKs and the MCP
-adapter start `quipu serve-stdio` and write one request per line, and the CLI
-commands (`quipu remember`, `quipu retrieve`, ...) build the same requests and
-hand them to the same dispatcher (`Runtime.dispatch` in
-`core/src/runtime.zig`). The work splits in two halves. `memory.remember`
-stores and indexes raw text and queues jobs; it makes no model call. Jobs
-make the model calls later, either between requests in a daemon started with
-`--background on`, or when a caller runs them (`quipu jobs run ...`,
-`memory.extract.run` and the other `*.run` methods). All storage goes through
+Quipu is one Zig process that owns every memory semantic. Because LatticeDB
+locks a database file to one OS process, `quipu serve` listens on a local Unix
+domain socket (`<db_path>.sock` by default, or `--socket PATH` /
+`QUIPU_SOCKET_PATH`, plus optional `--http [HOST:]PORT`) and serializes
+concurrent client connections onto the `Runtime` owner thread. The SDKs connect
+directly over `<db_path>.sock` when a daemon is live (or start `quipu
+serve-stdio`), and both `quipu serve-stdio` and one-shot CLI commands (`quipu
+remember`, `quipu retrieve`, ...) transparently proxy over `<db_path>.sock`
+when a daemon is running so concurrent local clients never collide on the
+database lock. Standalone `quipu serve` enables background workers and
+consolidation automatically when an HTTP extraction model is configured (unless
+`--background off` or `--consolidate off` is set), while `quipu serve-stdio`
+keeps background workers opt-in (`--background on`). All storage goes through
 the `storage.Adapter` vtable in `core/src/storage.zig`: nodes, edges,
 full-text search, embeddings, vector search, append-only streams and
 verification. Two adapters implement it: `InMemoryAdapter` (no vectors) and
@@ -43,15 +46,15 @@ sections are not built, on a store whose adapter reports `vector: false`.
 
 ### `memory.remember` (synchronous)
 
-Everything below happens inside the request. Each node or edge write commits
-on its own; the call is not wrapped in one transaction.
+Everything below happens inside one storage write transaction so a failed or
+invalid call leaves no partial nodes behind.
 
-1. **Validate.** `messages` must be a non-empty array. If `idempotencyKey` is
-   given and an `Idempotency` node `q_idem_<key>` exists, the call returns
-   the stored session, turn and first message qids with
-   `status: "duplicate"` and writes nothing. Each message's `role` and
-   non-empty `content` are checked as it is written, so a bad message later
-   in the array fails the call after the earlier ones were stored.
+1. **Validate.** `messages`, `toolCalls`, and `observations` are validated up
+   front before any write. If `idempotencyKey` is given and a live scoped
+   `Idempotency` node (`q_idem_<hash of scope and key>`) exists whose target
+   session was not forgotten, the call returns the stored session, turn, full
+   `messageQids`, and `queuedJobs` with `status: "duplicate"` and writes
+   nothing.
 2. **Containers.** The `Session` node the call belongs to and a new `Turn`
    node (`q_turn_<n>`), joined by `Session -[HAS_TURN]-> Turn`. A call with
    a `sessionId` joins the session of that id in its scope, or starts it

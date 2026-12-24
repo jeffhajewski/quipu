@@ -50,7 +50,7 @@ HTML = """<!doctype html>
     <section>
       <h2>Query</h2>
       <label for="query">Search text</label>
-      <input id="query" value="pnpm">
+      <input id="query" placeholder="Leave blank for broad overview">
       <label for="project">Project ID</label>
       <input id="project" placeholder="repo:quipu">
       <label for="user">User ID</label>
@@ -59,13 +59,13 @@ HTML = """<!doctype html>
     </section>
     <div class="grid">
       <section><h2>Health</h2><pre id="health"></pre></section>
-      <section><h2>Memories</h2><pre id="memories"></pre></section>
+      <section><h2>Memories &amp; Claims</h2><pre id="memories"></pre></section>
       <section><h2>Evidence</h2><pre id="evidence"></pre></section>
       <section><h2>Entities</h2><pre id="entities"></pre></section>
-      <section><h2>Facts</h2><pre id="facts"></pre></section>
+      <section><h2>Facts &amp; Preferences</h2><pre id="facts"></pre></section>
       <section><h2>Core Blocks</h2><pre id="core"></pre></section>
-      <section><h2>Retrieval Traces</h2><pre id="traces"></pre></section>
-      <section class="wide"><h2>Jobs</h2><pre id="jobs"></pre></section>
+      <section><h2>Retrieval Trace Preview</h2><pre id="traces"></pre></section>
+      <section class="wide"><h2>Workers &amp; Jobs</h2><pre id="jobs"></pre></section>
     </div>
   </main>
   <script>
@@ -94,6 +94,8 @@ HTML = """<!doctype html>
 </html>
 """
 
+BROAD_FALLBACK_QUERY = "the to and of in for is on with user assistant repo project memory"
+
 
 class State:
     def __init__(self, memory: Quipu) -> None:
@@ -113,19 +115,25 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/search":
                 self._json(200, self._search(parsed.query))
             elif parsed.path == "/api/memories":
-                self._json(200, self._label_search(parsed.query, ["MemoryCard", "Episode"], "MemoryCard Episode"))
+                self._json(
+                    200,
+                    self._label_search(
+                        parsed.query,
+                        ["MemoryCard", "Assertion", "Episode", "Summary", "Pattern"],
+                    ),
+                )
             elif parsed.path == "/api/evidence":
-                self._json(200, self._label_search(parsed.query, ["Message", "ToolCall", "Observation"], "Message ToolCall Observation"))
+                self._json(200, self._label_search(parsed.query, ["Message", "Chunk", "ToolCall", "Observation"]))
             elif parsed.path == "/api/entities":
-                self._json(200, self._label_search(parsed.query, ["Entity"], "Entity"))
+                self._json(200, self._label_search(parsed.query, ["Entity"]))
             elif parsed.path == "/api/facts":
-                self._json(200, self._label_search(parsed.query, ["Fact", "Preference", "Procedure"], "Fact Preference Procedure"))
+                self._json(200, self._label_search(parsed.query, ["Fact", "Preference", "Procedure", "Assertion"]))
             elif parsed.path in {"/api/retrieve", "/api/retrieval-traces"}:
                 self._json(200, self._retrieval_traces(parsed.query))
             elif parsed.path in {"/api/core", "/api/core-blocks"}:
                 self._json(200, self._core(parsed.query))
             elif parsed.path == "/api/jobs":
-                self._json(200, self._label_search(parsed.query, ["Job"], "Job"))
+                self._json(200, {"workers": self.state.memory.health().get("workers", {})})
             else:
                 self._json(404, {"error": "not found"})
         except Exception as exc:  # pragma: no cover - defensive server boundary
@@ -137,10 +145,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _search(self, query_string: str) -> dict[str, Any]:
         params = parse_qs(query_string)
-        query = first(params, "q") or ""
-        return dict(self.state.memory.search(query=query or "memory", mode="fts", scope=scope(params), limit=limit(params)))
+        query = first(params, "q") or BROAD_FALLBACK_QUERY
+        return dict(self.state.memory.search(query=query, mode="fts", scope=scope(params), limit=limit(params)))
 
-    def _label_search(self, query_string: str, labels: list[str], default_query: str) -> dict[str, Any]:
+    def _label_search(self, query_string: str, labels: list[str], default_query: str = BROAD_FALLBACK_QUERY) -> dict[str, Any]:
         params = parse_qs(query_string)
         query = first(params, "q") or default_query
         return dict(
@@ -156,14 +164,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _retrieval_traces(self, query_string: str) -> dict[str, Any]:
         params = parse_qs(query_string)
-        query = first(params, "q") or "memory"
+        query = first(params, "q") or BROAD_FALLBACK_QUERY
         retrieved = self.state.memory.retrieve(
             query=query,
             scope=scope(params),
             budgetTokens=1200,
-            options={"includeDebug": True, "includeEvidence": True},
+            options={
+                "includeDebug": True,
+                "includeEvidence": True,
+                "logRetrieval": False,
+                "logAudit": False,
+            },
         )
-        return {"retrievalId": retrieved.get("retrievalId"), "warnings": retrieved.get("warnings"), "trace": retrieved.get("trace")}
+        return {
+            "retrievalId": retrieved.get("retrievalId"),
+            "warnings": retrieved.get("warnings"),
+            "threads": len(retrieved.get("context", {}).get("threads", [])),
+            "patterns": len(retrieved.get("context", {}).get("patterns", [])),
+            "trace": retrieved.get("trace"),
+        }
 
     def _core(self, query_string: str) -> dict[str, Any]:
         params = parse_qs(query_string)
@@ -192,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def first(params: dict[str, list[str]], key: str) -> str | None:
     values = params.get(key)
-    return values[0] if values and values[0] else None
+    return values[0] if values and values[0].strip() else None
 
 
 def bool_param(params: dict[str, list[str]], key: str) -> bool:

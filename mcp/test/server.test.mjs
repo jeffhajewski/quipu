@@ -52,8 +52,72 @@ test("tools/list exposes Quipu protocol tools", async () => {
 
   assert.ok(names.includes("quipu_remember"));
   assert.ok(names.includes("quipu_retrieve"));
+  assert.ok(names.includes("quipu_answer"));
   assert.ok(names.includes("quipu_forget"));
   assert.ok(names.includes("quipu_core_update"));
+});
+
+test("tools/call delegates quipu_answer to memory.answer", async () => {
+  const calls = [];
+  const server = createMcpServer(async (request) => {
+    calls.push(request);
+    return {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: {
+        retrievalId: "q_ret_1",
+        answer: "Use pnpm.",
+        provider: "deterministic",
+        model: null,
+        context: {
+          core: [],
+          currentFacts: [],
+          preferences: [],
+          procedural: [],
+          patterns: [],
+          threads: [],
+          episodes: [],
+          warnings: [],
+        },
+        items: [],
+        tokenEstimate: 12,
+        confidence: 0.9,
+        warnings: [],
+      },
+    };
+  });
+
+  const response = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ans",
+    method: "tools/call",
+    params: {
+      name: "quipu_answer",
+      arguments: {
+        query: "What package manager?",
+        scope: { projectId: "repo:test" },
+        options: { readerReasoning: true },
+      },
+    },
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "memory.answer");
+  assert.equal(calls[0].params.options.readerReasoning, true);
+  assert.equal(response.result.structuredContent.answer, "Use pnpm.");
+});
+
+test("createCoreTransport surfaces missing binary spawn errors without unhandled crash", async () => {
+  const transport = createCoreTransport({ binary: "/nonexistent/quipu-missing", timeoutMs: 2000 });
+  try {
+    await new Promise((r) => setTimeout(r, 50));
+    await assert.rejects(
+      () => transport.send({ jsonrpc: "2.0", id: "1", method: "system.health", params: {} }),
+      /Failed to spawn Quipu binary|ENOENT/,
+    );
+  } finally {
+    transport.close();
+  }
 });
 
 test("resources/list and resources/read expose project docs", async () => {

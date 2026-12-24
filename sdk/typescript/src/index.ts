@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import path from "node:path";
 import { createInterface, type Interface } from "node:readline";
 
 export type JsonValue =
@@ -54,6 +57,13 @@ export type QuipuLocalOptions = {
   command?: string[];
   binary?: string;
   dbPath?: string;
+  socketPath?: string;
+  timeoutMs?: number;
+};
+
+export type QuipuHttpOptions = {
+  timeoutMs?: number;
+  headers?: Record<string, string>;
 };
 
 export type RememberRequest = {
@@ -86,6 +96,7 @@ export type RetrieveRequest = {
     includeDebug?: boolean;
     logTrace?: boolean;
     logRetrieval?: boolean;
+    logAudit?: boolean;
     abstainIfWeak?: boolean;
     temporalHints?: boolean;
     /** Let extracted claims act as search keys that return their source evidence. */
@@ -113,6 +124,11 @@ export type AnswerRequest = Omit<RetrieveRequest, "options"> & {
     readerReasoning?: boolean;
   };
 };
+
+const MAX_SOCKET_PATH_BYTES = 100;
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_STDERR_CHARS = 8_192;
+const QID_PATTERN = /^q_[a-z0-9]+_[A-Za-z0-9_-]+$/;
 
 const ERROR_CODES = new Set([
   "invalid_request",
@@ -147,7 +163,6 @@ export const SUPPORTED_METHODS: QuipuMethod[] = [
 
 const METHOD_SET = new Set<string>(SUPPORTED_METHODS);
 const SCOPE_KEYS = new Set(["tenantId", "userId", "agentId", "projectId"]);
-const MESSAGE_ROLES = new Set(["system", "developer", "user", "assistant", "tool"]);
 const NEEDS = new Set(["core", "current_facts", "preferences", "procedural", "recent_episodes", "raw"]);
 
 export class QuipuProtocolError extends Error {
@@ -167,6 +182,22 @@ export class QuipuRpcError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+export function resolveSocketPath(options: { dbPath?: string; socketPath?: string } = {}): string | undefined {
+  const explicit = options.socketPath ?? process.env.QUIPU_SOCKET_PATH;
+  if (explicit && explicit.trim().length > 0) {
+    const trimmed = explicit.trim();
+    return Buffer.byteLength(trimmed, "utf8") <= MAX_SOCKET_PATH_BYTES ? trimmed : undefined;
+  }
+  if (process.platform === "win32") return undefined;
+  const rawDb =
+    options.dbPath ??
+    process.env.QUIPU_DB_PATH ??
+    (process.env.HOME ? path.join(process.env.HOME, ".quipu", "default", "quipu.lattice") : undefined);
+  if (!rawDb) return undefined;
+  const candidate = `${path.resolve(rawDb)}.sock`;
+  return Buffer.byteLength(candidate, "utf8") <= MAX_SOCKET_PATH_BYTES ? candidate : undefined;
 }
 
 function assertObject(value: unknown, label: string): asserts value is Record<string, unknown> {
@@ -226,8 +257,8 @@ function validateScope(value: unknown, label = "scope"): void {
 }
 
 function validateQid(value: unknown, label: string): void {
-  if (typeof value !== "string" || !value.startsWith("q_")) {
-    throw new QuipuProtocolError(`${label} must be a qid string`);
+  if (typeof value !== "string" || !QID_PATTERN.test(value)) {
+    throw new QuipuProtocolError(`${label} must be a valid qid string`);
   }
 }
 
@@ -282,7 +313,7 @@ function validateRemember(params: Record<string, unknown>): void {
   }
   if ("importanceHint" in params) {
     const hint = params.importanceHint;
-    if (typeof hint !== "number" || hint < 0 || hint > 1) {
+    if (typeof hint !== "number" || !Number.isFinite(hint) || hint < 0 || hint > 1) {
       throw new QuipuProtocolError("importanceHint must be between 0 and 1");
     }
   }
@@ -296,8 +327,8 @@ function validateRemember(params: Record<string, unknown>): void {
     const label = `messages[${index}]`;
     assertObject(message, label);
     rejectExtra(message, new Set(["role", "content", "createdAt"]), label);
-    if (!MESSAGE_ROLES.has(String(message.role))) {
-      throw new QuipuProtocolError(`${label}.role is invalid`);
+    if (typeof message.role !== "string" || message.role.trim().length === 0) {
+      throw new QuipuProtocolError(`${label}.role must be a non-empty string`);
     }
     requireNonEmptyString(message.content, `${label}.content`);
     optionalString(message, "createdAt", label);
@@ -339,6 +370,7 @@ function validateRetrieve(params: Record<string, unknown>): void {
         "includeDebug",
         "logTrace",
         "logRetrieval",
+        "logAudit",
         "abstainIfWeak",
         "format",
         "rerank",
@@ -355,6 +387,7 @@ function validateRetrieve(params: Record<string, unknown>): void {
       "includeDebug",
       "logTrace",
       "logRetrieval",
+      "logAudit",
       "abstainIfWeak",
       "rerank",
       "temporalHints",
@@ -406,6 +439,7 @@ function validateAnswer(params: Record<string, unknown>): void {
         "includeDebug",
         "logTrace",
         "logRetrieval",
+        "logAudit",
         "abstainIfWeak",
         "format",
         "rerank",
@@ -423,6 +457,7 @@ function validateAnswer(params: Record<string, unknown>): void {
       "includeDebug",
       "logTrace",
       "logRetrieval",
+      "logAudit",
       "abstainIfWeak",
       "rerank",
       "readerReasoning",
@@ -471,11 +506,16 @@ function validateForget(params: Record<string, unknown>): void {
   }
   assertObject(params.selector, "selector");
   rejectExtra(params.selector, new Set(["qids", "query", "scope", "timeWindow"]), "selector");
-  if (!("qids" in params.selector) && !("query" in params.selector)) {
+  const hasQids = "qids" in params.selector;
+  const hasQuery = "query" in params.selector && params.selector.query !== null;
+  if (!hasQids && !hasQuery) {
     throw new QuipuProtocolError("selector.qids or selector.query is required");
   }
-  if ("qids" in params.selector) validateQidList(params.selector.qids, "selector.qids");
+  if (hasQids) validateQidList(params.selector.qids, "selector.qids");
   optionalString(params.selector, "query", "selector");
+  if (hasQuery && String(params.selector.query).trim().length === 0) {
+    throw new QuipuProtocolError("selector.query must be a non-empty string");
+  }
   if ("scope" in params.selector) validateScope(params.selector.scope);
   if ("timeWindow" in params.selector && params.selector.timeWindow !== null) {
     assertObject(params.selector.timeWindow, "timeWindow");
@@ -604,7 +644,7 @@ function jsonParams(params: Record<string, unknown>): JsonObject {
 }
 
 function defaultLocalCommand(options: QuipuLocalOptions = {}): string[] {
-  const binary = options.binary ?? process.env.QUIPU_CORE_BINARY ?? "quipu";
+  const binary = options.binary ?? process.env.QUIPU_CORE_BINARY ?? process.env.QUIPU_BIN ?? "quipu";
   const command = [binary];
   const dbPath = options.dbPath ?? process.env.QUIPU_DB_PATH;
   if (dbPath) command.push("--db", dbPath);
@@ -612,27 +652,221 @@ function defaultLocalCommand(options: QuipuLocalOptions = {}): string[] {
   return command;
 }
 
-export class QuipuStdioTransport {
-  private command: string[];
-  private process?: ReturnType<typeof spawn>;
-  private lines?: Interface;
-  private queuedLines: string[] = [];
-  private waiters: Array<(line: string) => void> = [];
+type PendingCall = {
+  resolve: (response: JsonRpcResponse) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 
-  constructor(command: string[]) {
-    this.command = command;
+function rpcIdKey(id: JsonRpcId): string {
+  if (id === null) return "null";
+  return `${typeof id}:${String(id)}`;
+}
+
+export class QuipuUnixSocketTransport {
+  private readonly socketPath: string;
+  private readonly timeoutMs: number;
+  private socket?: Socket;
+  private lines?: Interface;
+  private connectPromise?: Promise<Socket>;
+  private pending = new Map<string, PendingCall>();
+
+  constructor(socketPath: string, options: { timeoutMs?: number } = {}) {
+    this.socketPath = socketPath;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   async call(request: JsonRpcRequest): Promise<JsonRpcResponse> {
-    const process = this.ensureProcess();
-    process.stdin!.write(`${JSON.stringify(request)}\n`);
-    const line = await this.nextLine();
-    const response = JSON.parse(line) as unknown;
-    validateJsonRpcResponse(response);
-    return response;
+    const socket = await this.ensureConnected();
+    const key = rpcIdKey(request.id);
+    if (this.pending.has(key)) {
+      throw new Error(`Duplicate in-flight JSON-RPC id: ${String(request.id)}`);
+    }
+    return new Promise<JsonRpcResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(key);
+        reject(new Error(`Timed out after ${this.timeoutMs}ms waiting for Quipu socket response`));
+      }, this.timeoutMs);
+      this.pending.set(key, { resolve, reject, timer });
+      socket.write(`${JSON.stringify(request)}\n`, (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(key);
+          reject(err);
+        }
+      });
+    });
   }
 
   close(): void {
+    this.lines?.close();
+    this.lines = undefined;
+    if (this.socket) {
+      this.socket.destroy();
+      this.socket = undefined;
+    }
+    this.connectPromise = undefined;
+    this.rejectAll(new Error("Quipu Unix socket transport closed"));
+  }
+
+  private ensureConnected(): Promise<Socket> {
+    if (this.socket && !this.socket.destroyed && this.socket.writable) {
+      return Promise.resolve(this.socket);
+    }
+    if (this.connectPromise) return this.connectPromise;
+
+    this.connectPromise = new Promise<Socket>((resolve, reject) => {
+      const socket = createConnection(this.socketPath);
+      const onConnectError = (err: Error) => {
+        this.connectPromise = undefined;
+        socket.destroy();
+        reject(err);
+      };
+      socket.once("error", onConnectError);
+      socket.once("connect", () => {
+        socket.removeListener("error", onConnectError);
+        this.socket = socket;
+        this.connectPromise = undefined;
+        const lines = createInterface({ input: socket });
+        this.lines = lines;
+        lines.on("line", (line) => this.handleLine(line));
+        socket.on("error", (err) => this.handleDisconnect(err));
+        socket.on("close", () => this.handleDisconnect(new Error("Quipu Unix socket closed")));
+        resolve(socket);
+      });
+    });
+
+    return this.connectPromise;
+  }
+
+  private handleLine(line: string): void {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+      validateJsonRpcResponse(parsed);
+    } catch (error) {
+      this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    const key = rpcIdKey(parsed.id);
+    const entry = this.pending.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(key);
+    entry.resolve(parsed);
+  }
+
+  private handleDisconnect(error: Error): void {
+    this.lines?.close();
+    this.lines = undefined;
+    this.socket = undefined;
+    this.connectPromise = undefined;
+    this.rejectAll(error);
+  }
+
+  private rejectAll(error: Error): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    this.pending.clear();
+  }
+}
+
+export class QuipuHttpTransport {
+  private readonly url: string;
+  private readonly timeoutMs: number;
+  private readonly headers: Record<string, string>;
+
+  constructor(url: string, options: QuipuHttpOptions = {}) {
+    this.url = url;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.headers = options.headers ?? {};
+  }
+
+  async call(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+    const res = await fetch(this.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...this.headers },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    const parsed = (await res.json()) as unknown;
+    validateJsonRpcResponse(parsed);
+    if (parsed.id !== request.id) {
+      throw new Error(`Quipu HTTP response id mismatch: expected ${String(request.id)}, got ${String(parsed.id)}`);
+    }
+    return parsed;
+  }
+
+  close(): void {}
+}
+
+export class QuipuStdioTransport {
+  private readonly command: string[];
+  private readonly timeoutMs: number;
+  private readonly socketPath?: string;
+  private socketTransport?: QuipuUnixSocketTransport;
+  private process?: ReturnType<typeof spawn>;
+  private lines?: Interface;
+  private stderrTail = "";
+  private exitError?: Error;
+  private pending = new Map<string, PendingCall>();
+
+  constructor(command: string[], options: { timeoutMs?: number; socketPath?: string } = {}) {
+    this.command = command;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.socketPath = options.socketPath;
+  }
+
+  async call(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+    if (!this.process && this.socketPath && existsSync(this.socketPath)) {
+      if (!this.socketTransport) {
+        this.socketTransport = new QuipuUnixSocketTransport(this.socketPath, { timeoutMs: this.timeoutMs });
+      }
+      try {
+        return await this.socketTransport.call(request);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ECONNREFUSED" || code === "ENOENT") {
+          this.socketTransport.close();
+          this.socketTransport = undefined;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const child = this.ensureProcess();
+    if (this.exitError || !child.stdin || !child.stdin.writable) {
+      throw this.exitError ?? new Error(this.formatFailure("Quipu process stdin is closed"));
+    }
+
+    const key = rpcIdKey(request.id);
+    if (this.pending.has(key)) {
+      throw new Error(`Duplicate in-flight JSON-RPC id: ${String(request.id)}`);
+    }
+
+    return new Promise<JsonRpcResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(key);
+        reject(new Error(`Timed out after ${this.timeoutMs}ms waiting for Quipu response`));
+      }, this.timeoutMs);
+      this.pending.set(key, { resolve, reject, timer });
+      child.stdin!.write(`${JSON.stringify(request)}\n`, (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(key);
+          reject(this.exitError ?? err);
+        }
+      });
+    });
+  }
+
+  close(): void {
+    this.socketTransport?.close();
+    this.socketTransport = undefined;
     if (this.process) {
       this.process.stdin?.end();
       if (!this.process.killed) {
@@ -642,8 +876,8 @@ export class QuipuStdioTransport {
     this.lines?.close();
     this.process = undefined;
     this.lines = undefined;
-    this.queuedLines = [];
-    this.waiters = [];
+    this.exitError = undefined;
+    this.rejectAll(new Error("Quipu stdio transport closed"));
   }
 
   private ensureProcess(): ReturnType<typeof spawn> {
@@ -652,37 +886,70 @@ export class QuipuStdioTransport {
     if (!command) {
       throw new Error("Quipu stdio command cannot be empty");
     }
+    this.stderrTail = "";
+    this.exitError = undefined;
+
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", (line) => {
-      const waiter = this.waiters.shift();
-      if (waiter) {
-        waiter(line);
-      } else {
-        this.queuedLines.push(line);
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      this.stderrTail += chunk;
+      if (this.stderrTail.length > MAX_STDERR_CHARS) {
+        this.stderrTail = this.stderrTail.slice(-MAX_STDERR_CHARS);
       }
     });
+
+    child.on("error", (err) => {
+      const wrapped = new Error(this.formatFailure(`Failed to start Quipu process (${err.message})`));
+      this.exitError = wrapped;
+      this.rejectAll(wrapped);
+    });
+
+    child.on("exit", (code, signal) => {
+      const wrapped = new Error(
+        this.formatFailure(`Quipu process exited with code ${code ?? "null"} signal ${signal ?? "null"}`),
+      );
+      this.exitError = wrapped;
+      this.process = undefined;
+      this.lines?.close();
+      this.lines = undefined;
+      this.rejectAll(wrapped);
+    });
+
+    const lines = createInterface({ input: child.stdout });
+    lines.on("line", (line) => {
+      if (!line.trim()) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+        validateJsonRpcResponse(parsed);
+      } catch (error) {
+        this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      const key = rpcIdKey(parsed.id);
+      const entry = this.pending.get(key);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.pending.delete(key);
+      entry.resolve(parsed);
+    });
+
     this.process = child;
     this.lines = lines;
     return child;
   }
 
-  private nextLine(timeoutMs = 5000): Promise<string> {
-    const queued = this.queuedLines.shift();
-    if (queued !== undefined) return Promise.resolve(queued);
-    return new Promise((resolve, reject) => {
-      let waiter: (line: string) => void;
-      const timer = setTimeout(() => {
-        const index = this.waiters.indexOf(waiter);
-        if (index >= 0) this.waiters.splice(index, 1);
-        reject(new Error("Timed out waiting for Quipu response"));
-      }, timeoutMs);
-      waiter = (line) => {
-        clearTimeout(timer);
-        resolve(line);
-      };
-      this.waiters.push(waiter);
-    });
+  private formatFailure(prefix: string): string {
+    const stderr = this.stderrTail.trim();
+    return stderr ? `${prefix}: ${stderr}` : prefix;
+  }
+
+  private rejectAll(error: Error): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    this.pending.clear();
   }
 }
 
@@ -696,7 +963,9 @@ export class Quipu {
       this.transport = transport;
       this.closeTransport = closeTransport;
     } else {
-      const local = new QuipuStdioTransport(defaultLocalCommand());
+      const local = new QuipuStdioTransport(defaultLocalCommand(), {
+        socketPath: resolveSocketPath(),
+      });
       this.transport = (request) => local.call(request);
       this.closeTransport = () => local.close();
     }
@@ -704,12 +973,26 @@ export class Quipu {
 
   static async local(options?: string[] | QuipuLocalOptions): Promise<Quipu> {
     if (Array.isArray(options)) return Quipu.stdio(options);
-    if (options?.command) return Quipu.stdio(options.command);
-    return Quipu.stdio(defaultLocalCommand(options));
+    if (options?.command) return Quipu.stdio(options.command, { timeoutMs: options.timeoutMs });
+    const transport = new QuipuStdioTransport(defaultLocalCommand(options), {
+      timeoutMs: options?.timeoutMs,
+      socketPath: resolveSocketPath({ dbPath: options?.dbPath, socketPath: options?.socketPath }),
+    });
+    return new Quipu((request) => transport.call(request), () => transport.close());
   }
 
-  static stdio(command: string[]): Quipu {
-    const transport = new QuipuStdioTransport(command);
+  static stdio(command: string[], options: { timeoutMs?: number } = {}): Quipu {
+    const transport = new QuipuStdioTransport(command, options);
+    return new Quipu((request) => transport.call(request), () => transport.close());
+  }
+
+  static unix(socketPath: string, options: { timeoutMs?: number } = {}): Quipu {
+    const transport = new QuipuUnixSocketTransport(socketPath, options);
+    return new Quipu((request) => transport.call(request), () => transport.close());
+  }
+
+  static http(url: string, options: QuipuHttpOptions = {}): Quipu {
+    const transport = new QuipuHttpTransport(url, options);
     return new Quipu((request) => transport.call(request), () => transport.close());
   }
 
@@ -720,7 +1003,7 @@ export class Quipu {
   async call<T extends JsonObject = JsonObject>(method: QuipuMethod, params: Record<string, unknown> = {}): Promise<T> {
     validateRpcParams(method, params);
     if (!this.transport) {
-      throw new Error("TODO: connect to Quipu daemon");
+      throw new Error("Quipu transport is not configured");
     }
     const request: JsonRpcRequest = {
       jsonrpc: "2.0",

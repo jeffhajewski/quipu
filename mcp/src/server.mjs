@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "quipu-mcp", version: "0.1.0" };
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const MAX_STDERR_CHARS = 8_192;
+
+const SEARCH_MODES = ["fts", "vector", "hybrid", "graph"];
+const NEEDS_ENUM = ["core", "current_facts", "preferences", "procedural", "recent_episodes", "raw"];
 
 const TOOL_DEFINITIONS = [
   {
@@ -34,19 +41,24 @@ const TOOL_DEFINITIONS = [
           items: {
             type: "object",
             properties: {
-              role: { type: "string" },
-              content: { type: "string" },
+              role: { type: "string", minLength: 1 },
+              content: { type: "string", minLength: 1 },
               createdAt: { type: "string" },
             },
             required: ["role", "content"],
-            additionalProperties: true,
+            additionalProperties: false,
           },
         },
+        toolCalls: { type: "array" },
+        observations: { type: "array" },
+        metadata: { type: "object", additionalProperties: true },
         extract: { type: "boolean" },
+        importanceHint: { type: "number", minimum: 0, maximum: 1 },
+        privacyClass: { type: "string", enum: ["public", "normal", "private", "secret"] },
         idempotencyKey: { type: "string" },
       },
       required: ["messages"],
-      additionalProperties: true,
+      additionalProperties: false,
       $defs: sharedDefs(),
     },
   },
@@ -57,52 +69,80 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
+        query: { type: "string", minLength: 1 },
         task: { type: "string" },
+        mode: { type: "string", enum: SEARCH_MODES },
         scope: { $ref: "#/$defs/scope" },
-        budgetTokens: { type: "integer", minimum: 0 },
+        budgetTokens: { type: "integer", minimum: 1 },
         needs: {
           type: "array",
-          items: { type: "string" },
+          items: { type: "string", enum: NEEDS_ENUM },
         },
-        time: { type: "object", additionalProperties: true },
-        options: { type: "object", additionalProperties: true },
+        time: { $ref: "#/$defs/time" },
+        options: { $ref: "#/$defs/retrieveOptions" },
       },
       required: ["query"],
-      additionalProperties: true,
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_answer",
+    method: "memory.answer",
+    description: "Retrieve scoped evidence and synthesize an evidence-backed answer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1 },
+        task: { type: "string" },
+        mode: { type: "string", enum: SEARCH_MODES },
+        scope: { $ref: "#/$defs/scope" },
+        budgetTokens: { type: "integer", minimum: 1 },
+        needs: {
+          type: "array",
+          items: { type: "string", enum: NEEDS_ENUM },
+        },
+        time: { $ref: "#/$defs/time" },
+        options: { $ref: "#/$defs/answerOptions" },
+      },
+      required: ["query"],
+      additionalProperties: false,
       $defs: sharedDefs(),
     },
   },
   {
     name: "quipu_search",
     method: "memory.search",
-    description: "Search stored memory items with Quipu's current search adapter.",
+    description: "Search stored memory items with lexical, vector, hybrid, or graph search.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
+        query: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: SEARCH_MODES },
         scope: { $ref: "#/$defs/scope" },
-        limit: { type: "integer", minimum: 1 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
         labels: {
           type: "array",
           items: { type: "string" },
         },
+        includeDeleted: { type: "boolean" },
       },
       required: ["query"],
-      additionalProperties: true,
+      additionalProperties: false,
       $defs: sharedDefs(),
     },
   },
   {
     name: "quipu_inspect",
     method: "memory.inspect",
-    description: "Inspect one memory item, optionally including provenance and dependents.",
+    description: "Inspect one memory item, optionally including provenance, dependents, and raw JSON.",
     inputSchema: {
       type: "object",
       properties: {
         qid: { type: "string" },
         includeProvenance: { type: "boolean" },
         includeDependents: { type: "boolean" },
+        includeRaw: { type: "boolean" },
       },
       required: ["qid"],
       additionalProperties: false,
@@ -111,17 +151,35 @@ const TOOL_DEFINITIONS = [
   {
     name: "quipu_forget",
     method: "memory.forget",
-    description: "Dry-run or apply forgetting for selected Quipu memory roots.",
+    description: "Dry-run or apply forgetting for selected Quipu memory roots and derived dependents.",
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "object", additionalProperties: true },
-        mode: { type: "string" },
+        mode: { type: "string", enum: ["hard_delete", "redact", "expire"] },
+        selector: {
+          type: "object",
+          properties: {
+            qids: { type: "array", items: { type: "string" } },
+            query: { type: ["string", "null"] },
+            scope: { $ref: "#/$defs/scope" },
+            timeWindow: {
+              type: ["object", "null"],
+              properties: {
+                start: { type: ["string", "null"] },
+                end: { type: ["string", "null"] },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+        propagate: { type: "boolean" },
         dryRun: { type: "boolean" },
         reason: { type: "string" },
       },
-      required: ["selector"],
-      additionalProperties: true,
+      required: ["mode", "selector"],
+      additionalProperties: false,
+      $defs: sharedDefs(),
     },
   },
   {
@@ -132,7 +190,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         retrievalId: { type: "string" },
-        rating: { type: "string" },
+        rating: { type: "string", enum: ["helpful", "not_helpful", "harmful"] },
         usedItemQids: {
           type: "array",
           items: { type: "string" },
@@ -143,12 +201,20 @@ const TOOL_DEFINITIONS = [
         },
         corrections: {
           type: "array",
-          items: { type: "object", additionalProperties: true },
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", minLength: 1 },
+              text: { type: "string", minLength: 1 },
+            },
+            required: ["type", "text"],
+            additionalProperties: false,
+          },
         },
         metadata: { type: "object", additionalProperties: true },
       },
       required: ["retrievalId", "rating"],
-      additionalProperties: true,
+      additionalProperties: false,
     },
   },
   {
@@ -161,6 +227,7 @@ const TOOL_DEFINITIONS = [
         scope: { $ref: "#/$defs/scope" },
         blockKey: { type: "string" },
       },
+      required: ["scope"],
       additionalProperties: false,
       $defs: sharedDefs(),
     },
@@ -172,18 +239,18 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        blockKey: { type: "string" },
+        blockKey: { type: "string", minLength: 1 },
         scope: { $ref: "#/$defs/scope" },
         text: { type: "string" },
-        mode: { type: "string" },
+        mode: { type: "string", enum: ["replace", "append"] },
         evidenceQids: {
           type: "array",
           items: { type: "string" },
         },
-        managedBy: { type: "string" },
+        managedBy: { type: "string", enum: ["user", "system"] },
       },
-      required: ["blockKey", "text"],
-      additionalProperties: true,
+      required: ["blockKey", "scope", "text", "mode", "managedBy"],
+      additionalProperties: false,
       $defs: sharedDefs(),
     },
   },
@@ -248,14 +315,51 @@ const PROMPT_DEFINITIONS = [
 const PROMPT_BY_NAME = new Map(PROMPT_DEFINITIONS.map((prompt) => [prompt.name, prompt]));
 
 function sharedDefs() {
+  const baseOptions = {
+    includeEvidence: { type: "boolean" },
+    includeDebug: { type: "boolean" },
+    logTrace: { type: "boolean" },
+    logRetrieval: { type: "boolean" },
+    logAudit: { type: "boolean" },
+    abstainIfWeak: { type: "boolean" },
+    rerank: { type: "boolean" },
+    rerankCandidates: { type: "integer", minimum: 1 },
+    temporalHints: { type: "boolean" },
+    factKeys: { type: "boolean" },
+    facts: { type: "boolean" },
+    queryExpansion: { type: "string", enum: ["off", "rules", "llm"] },
+    format: { type: "string", enum: ["prompt", "json"] },
+  };
   return {
     scope: {
       type: "object",
       properties: {
-        tenantId: { type: "string" },
-        userId: { type: "string" },
-        agentId: { type: "string" },
-        projectId: { type: "string" },
+        tenantId: { type: ["string", "null"] },
+        userId: { type: ["string", "null"] },
+        agentId: { type: ["string", "null"] },
+        projectId: { type: ["string", "null"] },
+      },
+      additionalProperties: false,
+    },
+    time: {
+      type: "object",
+      properties: {
+        validAt: { type: ["string", "null"] },
+        eventWindowStart: { type: ["string", "null"] },
+        eventWindowEnd: { type: ["string", "null"] },
+      },
+      additionalProperties: false,
+    },
+    retrieveOptions: {
+      type: "object",
+      properties: baseOptions,
+      additionalProperties: false,
+    },
+    answerOptions: {
+      type: "object",
+      properties: {
+        ...baseOptions,
+        readerReasoning: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -466,27 +570,37 @@ function errorResponse(id, code, message, data) {
 export function createCoreTransport(options = {}) {
   const binary = options.binary ?? defaultCoreBinary();
   const args = options.args ?? ["serve-stdio"];
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const child = spawn(binary, args, {
     stdio: ["pipe", "pipe", "pipe"],
   });
   const pending = new Map();
+  let failureError = null;
+  let stderr = "";
+
+  child.on("error", (err) => {
+    const message = formatStderr(`Failed to spawn Quipu binary '${binary}': ${err.message}`);
+    failureError = new Error(message);
+    rejectAll(message);
+  });
 
   child.on("exit", (code, signal) => {
-    const message = `Quipu core exited with code ${code ?? "null"} signal ${signal ?? "null"}`;
-    for (const { reject } of pending.values()) {
-      reject(new Error(message));
-    }
-    pending.clear();
+    const message = formatStderr(`Quipu core exited with code ${code ?? "null"} signal ${signal ?? "null"}`);
+    failureError = new Error(message);
+    rejectAll(message);
   });
 
   child.stderr.setEncoding("utf8");
-  let stderr = "";
   child.stderr.on("data", (chunk) => {
     stderr += chunk;
+    if (stderr.length > MAX_STDERR_CHARS) {
+      stderr = stderr.slice(-MAX_STDERR_CHARS);
+    }
   });
 
   const lines = createInterface({ input: child.stdout });
   lines.on("line", (line) => {
+    if (!line.trim()) return;
     let response;
     try {
       response = JSON.parse(line);
@@ -496,12 +610,19 @@ export function createCoreTransport(options = {}) {
     }
     const request = pending.get(response.id);
     if (!request) return;
+    clearTimeout(request.timer);
     pending.delete(response.id);
     request.resolve(response);
   });
 
+  function formatStderr(prefix) {
+    const trimmed = stderr.trim();
+    return trimmed ? `${prefix}: ${trimmed}` : prefix;
+  }
+
   function rejectAll(message) {
-    for (const { reject } of pending.values()) {
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
       reject(new Error(message));
     }
     pending.clear();
@@ -509,22 +630,30 @@ export function createCoreTransport(options = {}) {
 
   return {
     async send(request) {
-      if (!child.stdin.writable) {
-        throw new Error(stderr || "Quipu core stdin is closed");
+      if (failureError) throw failureError;
+      if (!child.stdin || !child.stdin.writable) {
+        throw new Error(formatStderr("Quipu core stdin is closed"));
       }
       return new Promise((resolvePromise, rejectPromise) => {
-        pending.set(request.id, { resolve: resolvePromise, reject: rejectPromise });
+        const timer = setTimeout(() => {
+          pending.delete(request.id);
+          rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for Quipu core response`));
+        }, timeoutMs);
+        pending.set(request.id, { resolve: resolvePromise, reject: rejectPromise, timer });
         child.stdin.write(`${JSON.stringify(request)}\n`, (error) => {
           if (error) {
+            clearTimeout(timer);
             pending.delete(request.id);
-            rejectPromise(error);
+            rejectPromise(failureError ?? error);
           }
         });
       });
     },
     close() {
-      child.stdin.end();
+      lines.close();
+      child.stdin?.end();
       child.kill();
+      rejectAll("Quipu core transport closed");
     },
   };
 }
@@ -555,9 +684,14 @@ export async function serveMcp({ input = process.stdin, output = process.stdout,
   }
 }
 
-function defaultCoreBinary() {
+export function defaultCoreBinary() {
   if (process.env.QUIPU_CORE_BINARY) return process.env.QUIPU_CORE_BINARY;
-  return resolve(repoRoot(), "core/zig-out/bin/quipu");
+  if (process.env.QUIPU_BIN) return process.env.QUIPU_BIN;
+  const repoCandidate = resolve(repoRoot(), "core/zig-out/bin/quipu");
+  if (existsSync(repoCandidate)) return repoCandidate;
+  const homeCandidate = join(homedir(), ".quipu", "bin", "quipu");
+  if (existsSync(homeCandidate)) return homeCandidate;
+  return "quipu";
 }
 
 function repoRoot() {

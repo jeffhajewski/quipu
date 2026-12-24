@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import quipu_dashboard  # noqa: E402
+import quipu_proxy  # noqa: E402
 
 
 class FakeMemory:
@@ -78,7 +79,26 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(memory.calls[0][0], "retrieve")
         self.assertEqual(memory.calls[0][1]["query"], "pnpm")
         self.assertEqual(memory.calls[0][1]["scope"], {"userId": "local-user"})
-        self.assertEqual(memory.calls[0][1]["options"], {"includeDebug": True, "includeEvidence": True})
+        self.assertEqual(
+            memory.calls[0][1]["options"],
+            {"includeDebug": True, "includeEvidence": True, "logRetrieval": False, "logAudit": False},
+        )
+
+
+class ProxyHelperTests(unittest.TestCase):
+    def test_multimodal_content_and_sse_delta_extraction(self) -> None:
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "Part A"}, {"type": "image_url", "url": "x"}, {"type": "text", "text": "Part B"}]}
+        ]
+        self.assertEqual(quipu_proxy.latest_user_message(messages), "Part A\nPart B")
+
+        delta_line = b'data: {"choices":[{"delta":{"content":"hello "}}]}\n'
+        done_line = b"data: [DONE]\n"
+        self.assertEqual(quipu_proxy.extract_sse_delta(delta_line), "hello ")
+        self.assertEqual(quipu_proxy.extract_sse_delta(done_line), "")
+
+        headers = quipu_proxy.trace_headers({"retrievalId": "q_ret_9", "items": [{"qid": "q_msg_1"}]})
+        self.assertEqual(headers, {"x-quipu-retrieval-id": "q_ret_9", "x-quipu-injected-count": "1"})
 
 
 if __name__ == "__main__":

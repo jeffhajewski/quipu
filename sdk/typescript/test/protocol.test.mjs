@@ -396,3 +396,51 @@ test("local client auto-starts core stdio process", { skip: !hasZig }, async () 
     temp.cleanup();
   }
 });
+
+test("validator accepts speaker roles and logAudit while rejecting NaN, empty forget query, and malformed qids", () => {
+  const rpcSchema = JSON.parse(readFileSync(path.join(root, "protocol", "schemas", "json-rpc.schema.json"), "utf8"));
+  assert.ok(rpcSchema.$defs.method.enum.includes("memory.answer"));
+
+  validateRpcParams("memory.remember", {
+    messages: [{ role: "Caroline", content: "Custom speaker name." }],
+  });
+  validateRpcParams("memory.retrieve", {
+    query: "q",
+    options: { logAudit: false, logRetrieval: false },
+  });
+  validateRpcParams("memory.answer", {
+    query: "q",
+    options: { logAudit: false },
+  });
+
+  for (const badRole of ["", "   ", 42]) {
+    assert.throws(
+      () => validateRpcParams("memory.remember", { messages: [{ role: badRole, content: "hi" }] }),
+      QuipuProtocolError,
+    );
+  }
+  for (const badHint of [Number.NaN, Number.POSITIVE_INFINITY, -0.1, 1.1]) {
+    assert.throws(
+      () => validateRpcParams("memory.remember", { messages: [{ role: "user", content: "hi" }], importanceHint: badHint }),
+      QuipuProtocolError,
+    );
+  }
+  assert.throws(() => validateRpcParams("memory.inspect", { qid: "q_" }), QuipuProtocolError);
+  assert.throws(
+    () => validateRpcParams("memory.forget", { mode: "hard_delete", selector: { query: "  " } }),
+    QuipuProtocolError,
+  );
+  assert.throws(
+    () => validateRpcParams("memory.forget", { mode: "hard_delete", selector: { query: null } }),
+    QuipuProtocolError,
+  );
+});
+
+test("stdio client rejects cleanly when binary is missing", async () => {
+  const client = Quipu.stdio(["/nonexistent/quipu-missing-binary", "serve-stdio"], { timeoutMs: 2000 });
+  try {
+    await assert.rejects(() => client.health(), /Failed to start Quipu process|ENOENT/);
+  } finally {
+    client.close();
+  }
+});

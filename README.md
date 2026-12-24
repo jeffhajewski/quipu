@@ -119,10 +119,11 @@ Quipu currently supports:
 - Durable stream events can be materialized into idempotent `Job` nodes for
   extraction, async entity resolution, consolidation, forgetting, retrieval
   logging, and feedback work.
-- Python and TypeScript SDKs that validate JSON-RPC shape and talk to a local
-  `quipu serve-stdio` process.
-- A dependency-free MCP stdio adapter with tools, docs/schema resources, and
-  workflow prompts for tool-calling hosts.
+- Python and TypeScript SDKs that validate JSON-RPC shape and connect to a
+  running `quipu serve` Unix domain socket (or HTTP endpoint), automatically
+  spawning `quipu serve-stdio` when no daemon is active.
+- A dependency-free MCP stdio adapter with tools (including `quipu_answer`),
+  docs/schema resources, and workflow prompts for tool-calling hosts.
 - Synthetic evals that check temporal truth, cross-scope leakage, evidence
   faithfulness, forgetting leakage, and emit run manifests.
 - External benchmark readiness gates, LoCoMo smoke fixtures, a real LoCoMo
@@ -216,7 +217,15 @@ Current external benchmark status:
 
 ## Try It
 
-Start a local durable Quipu process:
+Start a local multi-client Quipu daemon (listens on `<db_path>.sock`, or add `--http 127.0.0.1:7336`; when an HTTP LLM provider is configured, background extraction and consolidation run automatically unless `--background off` or `--consolidate off` is passed):
+
+```bash
+quipu --db "$HOME/.quipu/memory.lattice" serve
+# Stop a running background daemon cleanly:
+quipu --db "$HOME/.quipu/memory.lattice" stop
+```
+
+Or start a stdio NDJSON session (automatically proxies over `<db_path>.sock` when a daemon is already running):
 
 ```bash
 quipu --db "$HOME/.quipu/memory.lattice" serve-stdio
@@ -255,10 +264,15 @@ QUIPU_EMBEDDING_PROVIDER=openrouter \
 With the `openrouter` or `openai` embedding provider, the core Lattice adapter
 stores `text-embedding-3-small` vectors at their native 1536 dimensions and
 does not send a `dimensions` parameter. Set `QUIPU_VECTOR_DIMENSIONS` (or
-`--vector-dimensions`) to ask the provider for shorter vectors. The vector width
-is fixed when a store is created. The `LatticeIo` commit failure at `1017`
-dimensions and above seen with LatticeDB `0.6.0` does not occur with `0.18.0`:
-2,000 1536-dimensional vectors commit and reopen intact on 4KB and 8KB pages.
+`--vector-dimensions`) to ask the provider for shorter vectors. When switching
+an existing store from default 128-dimension hash vectors to a hosted embedding
+provider (or changing `--vector-dimensions`), run `quipu reindex` to rebuild
+vectors in place:
+
+```bash
+export OPENAI_API_KEY=...
+quipu --db "$HOME/.quipu/memory.lattice" --embedding-provider openai reindex
+```
 
 Provider-backed answer generation and async entity resolution use the unified
 LLM provider surface:

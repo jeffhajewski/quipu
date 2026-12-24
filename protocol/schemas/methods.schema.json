@@ -562,7 +562,7 @@
             "properties": {
               "role": {
                 "type": "string",
-                "enum": ["system", "developer", "user", "assistant", "tool"]
+                "minLength": 1
               },
               "content": { "type": "string", "minLength": 1 },
               "createdAt": { "type": "string", "format": "date-time" }
@@ -633,6 +633,7 @@
             "includeDebug": { "type": "boolean" },
             "logTrace": { "type": "boolean" },
             "logRetrieval": { "type": "boolean" },
+            "logAudit": { "type": "boolean" },
             "abstainIfWeak": { "type": "boolean" },
             "rerank": {
               "type": "boolean",
@@ -762,6 +763,7 @@
             "includeDebug": { "type": "boolean" },
             "logTrace": { "type": "boolean" },
             "logRetrieval": { "type": "boolean" },
+            "logAudit": { "type": "boolean" },
             "abstainIfWeak": { "type": "boolean" },
             "rerank": {
               "type": "boolean",

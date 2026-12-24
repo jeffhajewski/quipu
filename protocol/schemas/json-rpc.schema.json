@@ -16,6 +16,7 @@
         "system.health",
         "memory.remember",
         "memory.retrieve",
+        "memory.answer",
         "memory.search",
         "memory.inspect",
         "memory.forget",

@@ -449,6 +449,90 @@ class QuipuClientTests(unittest.TestCase):
             with Quipu.local(binary=str(CORE_BINARY), db_path=db_path) as client:
                 self.assertEqual(client.health()["status"], "ok")
 
+    def test_validation_accepts_speaker_roles_log_audit_and_rejects_bool_nan_and_bad_qids(self):
+        validate_rpc_params(
+            "memory.remember",
+            {"messages": [{"role": "Caroline", "content": "Custom speaker name."}]},
+        )
+        validate_rpc_params(
+            "memory.retrieve",
+            {"query": "q", "options": {"logAudit": False, "logRetrieval": False}},
+        )
+        validate_rpc_params(
+            "memory.answer",
+            {"query": "q", "options": {"logAudit": False}},
+        )
+
+        for bad_role in ("", "   ", 123):
+            with self.assertRaises(QuipuProtocolError):
+                validate_rpc_params("memory.remember", {"messages": [{"role": bad_role, "content": "hi"}]})
+
+        for bad_hint in (True, False, float("nan"), float("inf"), -0.1, 1.1):
+            with self.assertRaises(QuipuProtocolError):
+                validate_rpc_params(
+                    "memory.remember",
+                    {"messages": [{"role": "user", "content": "hi"}], "importanceHint": bad_hint},
+                )
+
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.retrieve", {"query": "q", "budgetTokens": True})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.search", {"query": "q", "limit": True})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.inspect", {"qid": "q_"})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.forget", {"mode": "hard_delete", "selector": {"query": "   "}})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.forget", {"mode": "hard_delete", "selector": {"query": None}})
+
+    @unittest.skipUnless(shutil.which("zig"), "zig is not installed")
+    def test_concurrent_clients_share_running_unix_socket_daemon(self):
+        env = os.environ.copy()
+        env["ZIG_GLOBAL_CACHE_DIR"] = "/tmp/quipu-zig-cache"
+        subprocess.run(["zig", "build"], cwd=str(CORE_DIR), check=True, env=env)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = str(Path(tmp_dir) / "shared.lattice")
+            sock_path = f"/tmp/quipu-py-test-{os.getpid()}.sock"
+            daemon = subprocess.Popen(
+                [str(CORE_BINARY), "--db", db_path, "--socket", sock_path, "serve"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # Wait briefly for the Unix domain socket to accept connections.
+                import time
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not os.path.exists(sock_path):
+                    time.sleep(0.05)
+
+                with Quipu.local(binary=str(CORE_BINARY), db_path=db_path, socket_path=sock_path) as c1, Quipu.unix(
+                    sock_path
+                ) as c2:
+                    c1.remember(
+                        scope={"projectId": "repo:shared"},
+                        messages=[{"role": "Alice", "content": "Shared daemon memory entry."}],
+                        extract=False,
+                    )
+                    hits = c2.search(query="Shared daemon", scope={"projectId": "repo:shared"})
+                    self.assertEqual(len(hits["results"]), 1)
+            finally:
+                subprocess.run(
+                    [str(CORE_BINARY), "--socket", sock_path, "stop"],
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                daemon.wait(timeout=5)
+                if daemon.stdout is not None:
+                    daemon.stdout.close()
+                if daemon.stderr is not None:
+                    daemon.stderr.close()
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
+
 
 if __name__ == "__main__":
     unittest.main()

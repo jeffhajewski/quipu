@@ -81,6 +81,7 @@ block. It makes no model call.
 - `time.validAt` for temporal facts and procedures.
 - `time.eventWindowStart` / `time.eventWindowEnd` for timestamped raw and derived memories.
 - `options.includeDebug` or `options.logTrace` to include a retrieval trace with candidate, kept, and dropped counts.
+- `options.logRetrieval` and `options.logAudit` (both default `true`) to suppress stream logging for read-only inspection calls such as dashboard refreshes.
 - `options.rerank` (default `true`) and `options.rerankCandidates` (default 50)
   for the optional cross-encoder reranker. Both are ignored when no reranker is
   configured. With one configured, the trace gains a `rerank` block and a
@@ -216,10 +217,13 @@ unless `labels` names the label; an `Assertion` result has type `assertion`.
 `backend`, `durable`, `fullText`, `vector`, `vectorDimensions`, and
 `embeddingModel`.
 
-Lattice-enabled CLI processes accept storage-level vector flags before the
-command: `--vector-dimensions`, `--page-size`, `--embedding-provider`,
-`--embedding-url`, and `--embedding-model`. The matching environment variables
-are `QUIPU_VECTOR_DIMENSIONS`, `QUIPU_LATTICE_PAGE_SIZE`,
+Lattice-enabled CLI processes accept global storage and provider flags before
+or after the subcommand: `--vector-dimensions`, `--page-size`,
+`--embedding-provider`, `--embedding-url`, `--embedding-model`, and
+`--embedding-api-key`. Use `quipu reindex` after changing `--embedding-provider`
+or `--vector-dimensions` on an existing database to migrate all nodes, edges,
+summaries, and streams to the new vector index width. The matching environment
+variables are `QUIPU_VECTOR_DIMENSIONS`, `QUIPU_LATTICE_PAGE_SIZE`,
 `QUIPU_EMBEDDING_PROVIDER`, `QUIPU_EMBEDDING_URL`,
 `QUIPU_EMBEDDING_MODEL`, and `QUIPU_EMBEDDING_API_KEY`.
 

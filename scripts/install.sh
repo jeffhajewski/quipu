@@ -6,6 +6,7 @@ repo_ref="${QUIPU_REF:-main}"
 prefix="${QUIPU_PREFIX:-$HOME/.quipu}"
 bin_dir="${QUIPU_BIN_DIR:-$prefix/bin}"
 with_lattice="${QUIPU_WITH_LATTICE:-1}"
+optimize_mode="${QUIPU_OPTIMIZE:-ReleaseSafe}"
 
 need() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -17,6 +18,15 @@ need() {
 need git
 need zig
 
+zig_ver="$(zig version 2>/dev/null || true)"
+case "$zig_ver" in
+  0.16.*) ;;
+  *)
+    printf 'quipu install: Zig 0.16.x is required (found: %s)\n' "${zig_ver:-unknown}" >&2
+    exit 1
+    ;;
+esac
+
 lattice_include_dir() {
   if [ -n "${LATTICE_INCLUDE:-}" ] && [ -f "$LATTICE_INCLUDE/lattice.h" ]; then
     printf '%s\n' "$LATTICE_INCLUDE"
@@ -26,7 +36,7 @@ lattice_include_dir() {
     printf '%s\n' "$LATTICE_PREFIX/include"
     return
   fi
-  for dir in /usr/local/include /opt/homebrew/include "$HOME/.local/include"; do
+  for dir in /usr/local/include /opt/homebrew/include /usr/include "$HOME/.local/include"; do
     if [ -f "$dir/lattice.h" ]; then
       printf '%s\n' "$dir"
       return
@@ -49,7 +59,14 @@ lattice_lib_dir() {
     printf '%s\n' "$LATTICE_PREFIX/lib"
     return
   fi
-  for dir in /usr/local/lib /opt/homebrew/lib "$HOME/.local/lib"; do
+  for dir in \
+    /usr/local/lib \
+    /opt/homebrew/lib \
+    /usr/lib \
+    /usr/lib64 \
+    /usr/lib/x86_64-linux-gnu \
+    /usr/lib/aarch64-linux-gnu \
+    "$HOME/.local/lib"; do
     if ls "$dir"/liblattice.* >/dev/null 2>&1; then
       printf '%s\n' "$dir"
       return
@@ -73,7 +90,7 @@ git clone --depth 1 "$repo_url" "$work_dir/quipu" >/dev/null
   fi
 )
 
-build_args=(zig build)
+build_args=(zig build "-Doptimize=$optimize_mode")
 if [ "$with_lattice" != "0" ]; then
   lattice_include="$(lattice_include_dir)"
   lattice_lib="$(lattice_lib_dir)"
@@ -86,7 +103,7 @@ else
   build_args+=(-Denable-lattice=false)
 fi
 
-printf 'Building quipu...\n'
+printf 'Building quipu (%s)...\n' "$optimize_mode"
 (
   cd "$work_dir/quipu/core"
   ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$prefix/zig-cache}" "${build_args[@]}"
