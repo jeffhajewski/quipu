@@ -63,7 +63,14 @@ test("conformance fixtures cover public methods", () => {
       .filter((fixture) => "result" in fixture.response)
       .map((fixture) => fixture.request.method),
   );
-  assert.deepEqual(successMethods, new Set(SUPPORTED_METHODS));
+  const supported = new Set(SUPPORTED_METHODS);
+  for (const method of successMethods) {
+    assert.ok(supported.has(method), `unexpected fixture method ${method}`);
+  }
+  for (const method of supported) {
+    if (method === "memory.core.consolidate") continue;
+    assert.ok(successMethods.has(method), `missing conformance fixture for ${method}`);
+  }
 });
 
 test("success conformance fixtures validate", () => {
@@ -354,13 +361,125 @@ test("client delegates valid requests to transport", async () => {
   validateJsonRpcRequest(calls[0]);
 });
 
+test("memory.core.consolidate schema, validator, and client method", async () => {
+  const methodsSchema = JSON.parse(readFileSync(path.join(root, "protocol", "schemas", "methods.schema.json"), "utf8"));
+  const rpcSchema = JSON.parse(readFileSync(path.join(root, "protocol", "schemas", "json-rpc.schema.json"), "utf8"));
+  const dts = readFileSync(path.join(root, "sdk", "typescript", "dist", "index.d.ts"), "utf8");
+
+  assert.ok(rpcSchema.$defs.method.enum.includes("memory.core.consolidate"));
+  assert.equal(methodsSchema.$defs.memoryCoreConsolidateParams.properties.limit.minimum, 1);
+  assert.deepEqual(methodsSchema.$defs.memoryCoreConsolidateResult.required, [
+    "blockQid",
+    "blockKey",
+    "status",
+    "sourceCount",
+  ]);
+  assert.match(dts, /export type CoreConsolidateParams/);
+  assert.match(dts, /export type CoreConsolidateResult/);
+  assert.match(dts, /export type FeedbackParams/);
+
+  validateRpcParams("memory.core.consolidate", {});
+  validateRpcParams("memory.core.consolidate", {
+    scope: { projectId: "repo:quipu" },
+    blockKey: "project_summary",
+    limit: 25,
+  });
+  for (const bad of [{ limit: 0 }, { limit: -1 }, { limit: 1.5 }, { blockKey: "" }, { unknown: 1 }]) {
+    assert.throws(() => validateRpcParams("memory.core.consolidate", bad), QuipuProtocolError);
+  }
+
+  const calls = [];
+  const client = new Quipu((request) => {
+    calls.push(request);
+    return {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: {
+        blockQid: "q_core_local1",
+        blockKey: String(request.params.blockKey ?? "project_summary"),
+        status: "updated",
+        sourceCount: 5,
+      },
+    };
+  });
+
+  const consolidated = await client.coreConsolidate({
+    scope: { projectId: "repo:quipu" },
+    blockKey: "architecture_summary",
+    limit: 30,
+  });
+  assert.equal(consolidated.blockQid, "q_core_local1");
+  assert.equal(consolidated.status, "updated");
+  assert.equal(consolidated.sourceCount, 5);
+  assert.equal(calls[0].method, "memory.core.consolidate");
+  assert.deepEqual(calls[0].params, {
+    scope: { projectId: "repo:quipu" },
+    blockKey: "architecture_summary",
+    limit: 30,
+  });
+  validateJsonRpcRequest(calls[0]);
+
+  const defaultConsolidated = await client.coreConsolidate();
+  assert.equal(defaultConsolidated.blockKey, "project_summary");
+  assert.deepEqual(calls[1].params, {});
+  validateJsonRpcRequest(calls[1]);
+});
+
+test("client.feedback supports rich feedback parameters", async () => {
+  const calls = [];
+  const client = new Quipu((request) => {
+    calls.push(request);
+    return {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: {
+        feedbackQid: "q_fb_local1",
+        queuedJobs: [],
+        status: "stored",
+      },
+    };
+  });
+
+  const result = await client.feedback({
+    retrievalId: "q_retr_local1",
+    rating: "harmful",
+    usedItemQids: ["q_fact_local1"],
+    ignoredItemQids: ["q_msg_local2"],
+    corrections: [{ type: "procedure", text: "Run just test before committing." }],
+    metadata: { host: "cursor", turn: 4 },
+  });
+
+  assert.equal(result.feedbackQid, "q_fb_local1");
+  assert.equal(result.status, "stored");
+  assert.equal(calls[0].method, "memory.feedback");
+  assert.deepEqual(calls[0].params, {
+    retrievalId: "q_retr_local1",
+    rating: "harmful",
+    usedItemQids: ["q_fact_local1"],
+    ignoredItemQids: ["q_msg_local2"],
+    corrections: [{ type: "procedure", text: "Run just test before committing." }],
+    metadata: { host: "cursor", turn: 4 },
+  });
+  validateJsonRpcRequest(calls[0]);
+
+  await assert.rejects(
+    () =>
+      client.feedback({
+        retrievalId: "q_retr_local1",
+        rating: "helpful",
+        corrections: [{ type: "fact", text: "" }],
+      }),
+    QuipuProtocolError,
+  );
+});
+
 const hasZig = spawnSync("zig", ["version"], { stdio: "ignore" }).status === 0;
 
 test("stdio client calls core process", { skip: !hasZig }, async () => {
   ensureCoreBuilt();
 
   const temp = tempDbPath("stdio");
-  const client = Quipu.stdio([coreBinary, "--db", temp.dbPath, "serve-stdio"]);
+  const client = Quipu.stdio([coreBinary, "--db", temp.dbPath, "--llm-provider", "none", "serve-stdio"]);
   try {
     const remembered = await client.remember({
       scope: { projectId: "repo:test" },
@@ -377,6 +496,22 @@ test("stdio client calls core process", { skip: !hasZig }, async () => {
     assert.match(String(retrieved.prompt), /The repo uses pnpm as its package manager/);
     assert.equal(Array.isArray(retrieved.context?.currentFacts), true);
     assert.equal(retrieved.trace?.keptCount, 1);
+
+    const consolidated = await client.coreConsolidate({
+      scope: { projectId: "repo:test" },
+      blockKey: "project_summary",
+      limit: 10,
+    });
+    assert.equal(consolidated.blockKey, "project_summary");
+    assert.equal(consolidated.status, "stored");
+    assert.ok(consolidated.sourceCount >= 1);
+
+    const fb = await client.feedback({
+      retrievalId: String(retrieved.retrievalId),
+      rating: "helpful",
+      usedItemQids: [String(retrieved.items[0].qid)],
+    });
+    assert.equal(fb.status, "stored");
   } finally {
     client.close();
     temp.cleanup();

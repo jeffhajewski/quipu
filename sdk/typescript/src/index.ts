@@ -32,7 +32,8 @@ export type QuipuMethod =
   | "memory.forget"
   | "memory.feedback"
   | "memory.core.get"
-  | "memory.core.update";
+  | "memory.core.update"
+  | "memory.core.consolidate";
 
 export type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -125,6 +126,41 @@ export type AnswerRequest = Omit<RetrieveRequest, "options"> & {
   };
 };
 
+export type FeedbackCorrection = {
+  type: string;
+  text: string;
+};
+
+export type FeedbackParams = {
+  retrievalId: string;
+  rating: "helpful" | "not_helpful" | "harmful";
+  usedItemQids?: string[];
+  ignoredItemQids?: string[];
+  corrections?: FeedbackCorrection[];
+  metadata?: JsonObject;
+};
+
+export type FeedbackRequest = FeedbackParams;
+
+export type FeedbackResult = {
+  feedbackQid: string;
+  queuedJobs: string[];
+  status: "stored";
+};
+
+export type CoreConsolidateParams = {
+  scope?: QuipuScope;
+  blockKey?: string;
+  limit?: number;
+};
+
+export type CoreConsolidateResult = {
+  blockQid: string;
+  blockKey: string;
+  status: "stored" | "updated";
+  sourceCount: number;
+};
+
 const MAX_SOCKET_PATH_BYTES = 100;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_STDERR_CHARS = 8_192;
@@ -159,6 +195,7 @@ export const SUPPORTED_METHODS: QuipuMethod[] = [
   "memory.feedback",
   "memory.core.get",
   "memory.core.update",
+  "memory.core.consolidate",
 ];
 
 const METHOD_SET = new Set<string>(SUPPORTED_METHODS);
@@ -573,6 +610,17 @@ function validateCoreUpdate(params: Record<string, unknown>): void {
   if ("evidenceQids" in params) validateQidList(params.evidenceQids, "evidenceQids");
 }
 
+function validateCoreConsolidate(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["scope", "blockKey", "limit"]), "memory.core.consolidate params");
+  if ("scope" in params) validateScope(params.scope);
+  if ("blockKey" in params) requireNonEmptyString(params.blockKey, "blockKey");
+  if ("limit" in params) {
+    if (!Number.isInteger(params.limit) || Number(params.limit) < 1) {
+      throw new QuipuProtocolError("limit must be a positive integer");
+    }
+  }
+}
+
 const VALIDATORS: Record<QuipuMethod, (params: Record<string, unknown>) => void> = {
   "system.health": validateSystemHealth,
   "memory.remember": validateRemember,
@@ -584,6 +632,7 @@ const VALIDATORS: Record<QuipuMethod, (params: Record<string, unknown>) => void>
   "memory.feedback": validateFeedback,
   "memory.core.get": validateCoreGet,
   "memory.core.update": validateCoreUpdate,
+  "memory.core.consolidate": validateCoreConsolidate,
 };
 
 export function validateRpcParams(method: string, params: unknown = {}): asserts method is QuipuMethod {
@@ -641,6 +690,14 @@ export function validateJsonRpcResponse(response: unknown): asserts response is 
 
 function jsonParams(params: Record<string, unknown>): JsonObject {
   return params as JsonObject;
+}
+
+function compactRecord(params: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
 }
 
 function defaultLocalCommand(options: QuipuLocalOptions = {}): string[] {
@@ -1048,8 +1105,8 @@ export class Quipu {
     return this.call("memory.forget", request);
   }
 
-  feedback(request: Record<string, unknown>): Promise<JsonObject> {
-    return this.call("memory.feedback", request);
+  feedback(request: FeedbackParams): Promise<FeedbackResult> {
+    return this.call<FeedbackResult>("memory.feedback", compactRecord(request as Record<string, unknown>));
   }
 
   coreGet(request: Record<string, unknown>): Promise<JsonObject> {
@@ -1058,5 +1115,9 @@ export class Quipu {
 
   coreUpdate(request: Record<string, unknown>): Promise<JsonObject> {
     return this.call("memory.core.update", request);
+  }
+
+  coreConsolidate(params: CoreConsolidateParams = {}): Promise<CoreConsolidateResult> {
+    return this.call<CoreConsolidateResult>("memory.core.consolidate", compactRecord(params as Record<string, unknown>));
   }
 }

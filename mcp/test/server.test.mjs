@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createCoreTransport, createMcpServer } from "../src/server.mjs";
+import {
+  createCoreTransport,
+  createMcpServer,
+  detectGitProjectId,
+  normalizeGitOrigin,
+  resolveCliMcpOptions,
+} from "../src/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "../..");
@@ -35,6 +41,12 @@ test("initialize advertises tools capability", async () => {
   assert.deepEqual(response.result.capabilities.tools, {});
   assert.deepEqual(response.result.capabilities.resources, {});
   assert.deepEqual(response.result.capabilities.prompts, {});
+  assert.match(response.result.instructions, /quipu:\/\/core\/project/);
+  assert.match(response.result.instructions, /quipu_retrieve/);
+  assert.match(response.result.instructions, /quipu_remember/);
+  assert.match(response.result.instructions, /toolCalls/);
+  assert.match(response.result.instructions, /observations/);
+  assert.match(response.result.instructions, /quipu_feedback/);
 });
 
 test("tools/list exposes Quipu protocol tools", async () => {
@@ -54,7 +66,14 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.ok(names.includes("quipu_retrieve"));
   assert.ok(names.includes("quipu_answer"));
   assert.ok(names.includes("quipu_forget"));
+  assert.ok(names.includes("quipu_core_get"));
   assert.ok(names.includes("quipu_core_update"));
+  assert.ok(names.includes("quipu_core_consolidate"));
+
+  const byName = new Map(response.result.tools.map((tool) => [tool.name, tool]));
+  assert.equal((byName.get("quipu_core_get").inputSchema.required ?? []).includes("scope"), false);
+  assert.equal((byName.get("quipu_core_update").inputSchema.required ?? []).includes("scope"), false);
+  assert.equal((byName.get("quipu_core_consolidate").inputSchema.required ?? []).includes("scope"), false);
 });
 
 test("tools/call delegates quipu_answer to memory.answer", async () => {
@@ -259,6 +278,294 @@ test("unknown tool returns a JSON-RPC invalid params error", async () => {
   assert.match(response.error.message, /unknown Quipu tool/);
 });
 
+test("quipu_core_consolidate tool and defaultScope merging preserve explicit caller scope", async () => {
+  const calls = [];
+  const server = createMcpServer(
+    async (request) => {
+      calls.push(request);
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: {
+          blockQid: "q_core_1",
+          blockKey: request.params.blockKey ?? "project_summary",
+          status: "stored",
+          sourceCount: 4,
+        },
+      };
+    },
+    {
+      defaultScope: {
+        projectId: "repo:default-workspace",
+        userId: "alice",
+      },
+    },
+  );
+
+  const init = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "init-scoped",
+    method: "initialize",
+    params: {},
+  });
+  assert.match(init.result.instructions, /projectId=repo:default-workspace/);
+
+  const consolidated = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "cons-1",
+    method: "tools/call",
+    params: {
+      name: "quipu_core_consolidate",
+      arguments: { limit: 15 },
+    },
+  });
+  assert.equal(consolidated.result.structuredContent.blockQid, "q_core_1");
+  assert.equal(calls[0].method, "memory.core.consolidate");
+  assert.deepEqual(calls[0].params, {
+    limit: 15,
+    scope: { projectId: "repo:default-workspace", userId: "alice" },
+  });
+
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ret-override",
+    method: "tools/call",
+    params: {
+      name: "quipu_retrieve",
+      arguments: {
+        query: "deployment checklist",
+        scope: { projectId: "repo:explicit-override" },
+      },
+    },
+  });
+  assert.equal(calls[1].method, "memory.retrieve");
+  assert.deepEqual(calls[1].params.scope, {
+    projectId: "repo:explicit-override",
+    userId: "alice",
+  });
+
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "core-unscoped",
+    method: "tools/call",
+    params: {
+      name: "quipu_core_get",
+      arguments: {
+        scope: { projectId: null },
+      },
+    },
+  });
+  assert.equal(calls[2].method, "memory.core.get");
+  assert.deepEqual(calls[2].params.scope, {
+    projectId: null,
+    userId: "alice",
+  });
+
+  const unscopedCalls = [];
+  const unscopedServer = createMcpServer(async (request) => {
+    unscopedCalls.push(request);
+    return { jsonrpc: "2.0", id: request.id, result: { blocks: [] } };
+  });
+  await unscopedServer.handleMessage({
+    jsonrpc: "2.0",
+    id: "core-empty-default",
+    method: "tools/call",
+    params: {
+      name: "quipu_core_get",
+      arguments: { blockKey: "project_summary" },
+    },
+  });
+  assert.deepEqual(unscopedCalls[0].params, {
+    blockKey: "project_summary",
+    scope: {},
+  });
+});
+
+test("git auto-scope detection and CLI/env scope resolution", async () => {
+  assert.equal(normalizeGitOrigin("https://github.com/acme/quipu.git"), "repo:acme/quipu");
+  assert.equal(normalizeGitOrigin("git@github.com:acme/quipu.git"), "repo:acme/quipu");
+  assert.equal(normalizeGitOrigin("ssh://git@github.com/acme/quipu.git"), "repo:acme/quipu");
+  assert.equal(normalizeGitOrigin("/Users/dev/projects/local-repo.git"), "repo:local-repo");
+
+  const nonGitDir = mkdtempSync(path.join(tmpdir(), "quipu-nongit-"));
+  const localGitBase = mkdtempSync(path.join(tmpdir(), "quipu-git-"));
+  const localRepoDir = path.join(localGitBase, "sample-service");
+  spawnSync("git", ["init", localRepoDir], { stdio: "ignore" });
+
+  try {
+    assert.equal(detectGitProjectId(nonGitDir), null);
+    assert.equal(detectGitProjectId(localRepoDir), "repo:sample-service");
+
+    spawnSync("git", ["remote", "add", "origin", "git@github.com:acme/sample-service.git"], {
+      cwd: localRepoDir,
+      stdio: "ignore",
+    });
+    assert.equal(detectGitProjectId(localRepoDir), "repo:acme/sample-service");
+
+    const cliDetected = resolveCliMcpOptions({
+      argv: [],
+      env: { QUIPU_USER_ID: "dev-user" },
+      cwd: localRepoDir,
+    });
+    assert.equal(cliDetected.autoScope, true);
+    assert.deepEqual(cliDetected.defaultScope, {
+      projectId: "repo:acme/sample-service",
+      userId: "dev-user",
+    });
+
+    const envDisabled = resolveCliMcpOptions({
+      argv: [],
+      env: { QUIPU_MCP_AUTO_SCOPE: "off", QUIPU_USER_ID: "dev-user" },
+      cwd: localRepoDir,
+    });
+    assert.equal(envDisabled.autoScope, false);
+    assert.deepEqual(envDisabled.defaultScope, { userId: "dev-user" });
+
+    const flagDisabled = resolveCliMcpOptions({
+      argv: ["--auto-scope", "off"],
+      env: {},
+      cwd: localRepoDir,
+    });
+    assert.equal(flagDisabled.autoScope, false);
+    assert.deepEqual(flagDisabled.defaultScope, {});
+
+    const envOverride = resolveCliMcpOptions({
+      argv: [],
+      env: { QUIPU_PROJECT_ID: "repo:custom-override" },
+      cwd: localRepoDir,
+    });
+    assert.deepEqual(envOverride.defaultScope, { projectId: "repo:custom-override" });
+
+    const calls = [];
+    const autoServer = createMcpServer(
+      async (request) => {
+        calls.push(request);
+        return { jsonrpc: "2.0", id: request.id, result: { results: [] } };
+      },
+      { autoScope: true, cwd: localRepoDir },
+    );
+    await autoServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "search-auto",
+      method: "tools/call",
+      params: {
+        name: "quipu_search",
+        arguments: { query: "migrations" },
+      },
+    });
+    assert.deepEqual(calls[0].params.scope, { projectId: "repo:acme/sample-service" });
+  } finally {
+    rmSync(nonGitDir, { recursive: true, force: true });
+    rmSync(localGitBase, { recursive: true, force: true });
+  }
+});
+
+test("live dynamic resources and quipu://core/{blockKey} templates delegate to Quipu", async () => {
+  const calls = [];
+  const server = createMcpServer(
+    async (request) => {
+      calls.push(request);
+      if (request.method === "system.health") {
+        return {
+          jsonrpc: "2.0",
+          id: request.id,
+          result: { status: "ok", version: "0.1.0" },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: {
+          blocks: [
+            {
+              qid: "q_core_1",
+              blockKey: request.params.blockKey,
+              scope: request.params.scope,
+              text: `Block ${request.params.blockKey}`,
+              managedBy: "system",
+            },
+          ],
+        },
+      };
+    },
+    {
+      defaultScope: {
+        tenantId: "acme",
+        userId: "alice",
+        projectId: "repo:quipu",
+      },
+    },
+  );
+
+  const listed = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "res-list",
+    method: "resources/list",
+    params: {},
+  });
+  const uris = listed.result.resources.map((r) => r.uri);
+  assert.ok(uris.includes("quipu://health"));
+  assert.ok(uris.includes("quipu://core/project"));
+  assert.ok(uris.includes("quipu://core/user"));
+
+  const templates = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "tpl-list",
+    method: "resources/templates/list",
+    params: {},
+  });
+  assert.deepEqual(
+    templates.result.resourceTemplates.map((t) => t.uriTemplate),
+    ["quipu://core/{blockKey}"],
+  );
+
+  const healthRead = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "read-health",
+    method: "resources/read",
+    params: { uri: "quipu://health" },
+  });
+  assert.equal(healthRead.result.contents[0].mimeType, "application/json");
+  assert.equal(JSON.parse(healthRead.result.contents[0].text).status, "ok");
+  assert.equal(calls[0].method, "system.health");
+
+  const projectRead = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "read-project",
+    method: "resources/read",
+    params: { uri: "quipu://core/project" },
+  });
+  assert.equal(JSON.parse(projectRead.result.contents[0].text).blocks[0].blockKey, "project_summary");
+  assert.deepEqual(calls[1].params, {
+    scope: { tenantId: "acme", userId: "alice", projectId: "repo:quipu" },
+    blockKey: "project_summary",
+  });
+
+  const userRead = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "read-user",
+    method: "resources/read",
+    params: { uri: "quipu://core/user" },
+  });
+  assert.equal(JSON.parse(userRead.result.contents[0].text).blocks[0].blockKey, "user_preferences");
+  assert.deepEqual(calls[2].params, {
+    scope: { tenantId: "acme", userId: "alice" },
+    blockKey: "user_preferences",
+  });
+
+  const customRead = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "read-custom",
+    method: "resources/read",
+    params: { uri: "quipu://core/architecture%2Fdecisions" },
+  });
+  assert.equal(JSON.parse(customRead.result.contents[0].text).blocks[0].blockKey, "architecture/decisions");
+  assert.deepEqual(calls[3].params, {
+    scope: { tenantId: "acme", userId: "alice", projectId: "repo:quipu" },
+    blockKey: "architecture/decisions",
+  });
+});
+
 const hasZig = spawnSync("zig", ["version"], { stdio: "ignore" }).status === 0;
 
 test("tools/call can reach the Quipu core stdio process", { skip: !hasZig }, async () => {
@@ -271,8 +578,13 @@ test("tools/call can reach the Quipu core stdio process", { skip: !hasZig }, asy
 
   const tempDir = mkdtempSync(path.join(tmpdir(), "quipu-mcp-"));
   const dbPath = path.join(tempDir, "mcp.lattice");
-  const transport = createCoreTransport({ binary: coreBinary, args: ["--db", dbPath, "serve-stdio"] });
-  const server = createMcpServer((request) => transport.send(request));
+  const transport = createCoreTransport({
+    binary: coreBinary,
+    args: ["--db", dbPath, "--llm-provider", "none", "serve-stdio"],
+  });
+  const server = createMcpServer((request) => transport.send(request), {
+    defaultScope: { projectId: "repo:mcp-e2e" },
+  });
   try {
     const response = await server.handleMessage({
       jsonrpc: "2.0",
@@ -286,6 +598,42 @@ test("tools/call can reach the Quipu core stdio process", { skip: !hasZig }, asy
 
     assert.equal(response.result.structuredContent.status, "ok");
     assert.equal(response.result.structuredContent.protocolVersion, "2026-04-quipu-v1");
+
+    const remembered = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "rem",
+      method: "tools/call",
+      params: {
+        name: "quipu_remember",
+        arguments: {
+          messages: [{ role: "user", content: "This repo uses pnpm and just test." }],
+        },
+      },
+    });
+    assert.equal(remembered.result.structuredContent.status, "stored");
+
+    const consolidated = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "cons",
+      method: "tools/call",
+      params: {
+        name: "quipu_core_consolidate",
+        arguments: {},
+      },
+    });
+    assert.equal(consolidated.result.structuredContent.blockKey, "project_summary");
+    assert.equal(consolidated.result.structuredContent.status, "stored");
+    assert.ok(consolidated.result.structuredContent.sourceCount >= 1);
+
+    const projectCore = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "res-proj",
+      method: "resources/read",
+      params: { uri: "quipu://core/project" },
+    });
+    const parsedCore = JSON.parse(projectCore.result.contents[0].text);
+    assert.equal(parsedCore.blocks.length, 1);
+    assert.match(parsedCore.blocks[0].text, /Consolidated memory:/);
   } finally {
     transport.close();
     rmSync(tempDir, { recursive: true, force: true });

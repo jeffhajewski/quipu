@@ -4,12 +4,11 @@ See [../SPEC.md](../SPEC.md) for the full design. This file tracks implemented p
 
 ## Methods
 
-The daemon dispatches sixteen JSON-RPC methods (`Runtime.dispatch`). Ten are
+The daemon dispatches sixteen JSON-RPC methods (`Runtime.dispatch`). Eleven are
 the public surface: they have a schema in
-[`protocol/schemas/methods.schema.json`](../protocol/schemas/methods.schema.json)
-and fixtures in `protocol/conformance/`, and the SDKs and the MCP adapter
-wrap them. Six are operational: the CLI and the eval harness call them, they
-have no schema, and no SDK wraps them.
+[`protocol/schemas/methods.schema.json`](../protocol/schemas/methods.schema.json),
+and the SDKs and the MCP adapter wrap them. Five are operational: the CLI and
+the eval harness call them, they have no schema, and no SDK wraps them.
 
 | Method | Does | Described in |
 | --- | --- | --- |
@@ -23,7 +22,7 @@ have no schema, and no SDK wraps them.
 | `memory.feedback` | records a rating for a retrieval id | [data-model.md](data-model.md#deterministic-derived-memory) (`Feedback`) |
 | `memory.core.get` | reads the core blocks of a scope | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
 | `memory.core.update` | writes or replaces a core block | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
-| `memory.core.consolidate` | compiles a core block from a scope's memories | [Operational methods](#operational-methods) |
+| `memory.core.consolidate` | compiles a core block from a scope's memories | [Core Consolidation](#core-consolidation) |
 | `memory.extract.run` | runs pending `extract` jobs | [Operational methods](#operational-methods) |
 | `memory.consolidate.run` | runs pending `consolidate` jobs | [Operational methods](#operational-methods) |
 | `memory.summaries.run` | runs pending `summary` jobs | [Operational methods](#operational-methods) |
@@ -65,12 +64,47 @@ The extract, consolidate and summary runners answer `provider_error` when no
 extract provider is configured, and the pattern runner when neither a
 pattern provider nor an extract provider is.
 
-`memory.core.consolidate` takes `scope`, `blockKey` (default
-`project_summary`) and `limit` (default 50), compiles a `Core` block from up
-to `limit` live memories of the scope, oldest first, and returns `blockQid`,
-`blockKey`, `status` (`stored` or `updated`) and `sourceCount`. The block has
-a `COMPILED_FROM` edge to each source, so forgetting a source forgets the
-block. It makes no model call.
+## Core Consolidation
+
+`memory.core.consolidate` (wrapped as `Quipu.core_consolidate` in Python,
+`Quipu.coreConsolidate` in TypeScript, and `quipu_core_consolidate` in MCP)
+takes optional `scope`, `blockKey` (default `project_summary`), and `limit`
+(default 50, minimum 1), compiles a `Core` block from up to `limit` live
+memories of the scope, oldest first, and returns `blockQid`, `blockKey`,
+`status` (`stored` or `updated`), and `sourceCount`. The block has a
+`COMPILED_FROM` edge to each source, so forgetting a source contaminates and
+forgets the block. It makes no model call.
+
+## MCP Adapter
+
+`mcp/src/server.mjs` (`quipu-mcp`) exposes all eleven public methods as MCP
+tools (`quipu_health`, `quipu_remember`, `quipu_retrieve`, `quipu_answer`,
+`quipu_search`, `quipu_inspect`, `quipu_forget`, `quipu_feedback`,
+`quipu_core_get`, `quipu_core_update`, `quipu_core_consolidate`) along with
+turn-0 working-memory resources and automatic workspace scoping:
+
+- **Default & git auto-scoping:** At CLI startup, `quipu-mcp` resolves a default
+  scope from `--project` / `--user` / `--tenant` / `--agent` flags,
+  `QUIPU_PROJECT_ID` / `QUIPU_USER_ID` / `QUIPU_TENANT_ID` / `QUIPU_AGENT_ID`
+  environment variables, and—unless `QUIPU_MCP_AUTO_SCOPE=off` or
+  `--auto-scope off` is set—the current workspace git repository as
+  `projectId: "repo:<normalized-origin-or-basename>"`. Default scope fields are
+  merged into `quipu_remember`, `quipu_retrieve`, `quipu_answer`,
+  `quipu_search`, `quipu_core_get`, `quipu_core_update`, and
+  `quipu_core_consolidate` whenever omitted by the caller (`scope` is optional
+  on all three `quipu_core_*` tools), without clobbering explicit caller scope
+  fields.
+- **Live dynamic resources & templates:** Alongside static documentation
+  resources, `resources/list` and `resources/read` serve `quipu://health`
+  (`system.health`), `quipu://core/project` (`project_summary` in default
+  scope), and `quipu://core/user` (`user_preferences` in user-only or default
+  scope). `resources/templates/list` advertises `quipu://core/{blockKey}`, and
+  `resources/read` resolves any `quipu://core/<blockKey>` URI (URL-decoded) via
+  `memory.core.get`.
+- **Proactive `initialize` instructions:** The MCP `initialize` response
+  includes `instructions` guiding host agents to read `quipu://core/project` and
+  `quipu_retrieve` at task start, store decisions/preferences/fixes via
+  `quipu_remember`, and record utility ratings via `quipu_feedback`.
 
 ## Retrieval V0
 

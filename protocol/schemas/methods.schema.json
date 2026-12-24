@@ -1106,6 +1106,26 @@
         "blockQid": { "$ref": "#/$defs/qid" },
         "status": { "type": "string", "enum": ["stored", "updated"] }
       }
+    },
+    "memoryCoreConsolidateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "$ref": "#/$defs/scope" },
+        "blockKey": { "type": "string", "minLength": 1 },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "memoryCoreConsolidateResult": {
+      "type": "object",
+      "required": ["blockQid", "blockKey", "status", "sourceCount"],
+      "additionalProperties": false,
+      "properties": {
+        "blockQid": { "$ref": "#/$defs/qid" },
+        "blockKey": { "type": "string" },
+        "status": { "type": "string", "enum": ["stored", "updated"] },
+        "sourceCount": { "type": "integer", "minimum": 0 }
+      }
     }
   }
 }

@@ -22,7 +22,8 @@
         "memory.forget",
         "memory.feedback",
         "memory.core.get",
-        "memory.core.update"
+        "memory.core.update",
+        "memory.core.consolidate"
       ]
     },
     "errorCode": {

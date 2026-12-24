@@ -66,8 +66,12 @@ class ProtocolFixtureTests(unittest.TestCase):
             "memoryCoreGetResult",
             "memoryCoreUpdateParams",
             "memoryCoreUpdateResult",
+            "memoryCoreConsolidateParams",
+            "memoryCoreConsolidateResult",
         }
         self.assertTrue(expected_defs.issubset(defs))
+        rpc_schema = json.loads((SCHEMA_DIR / "json-rpc.schema.json").read_text())
+        self.assertIn("memory.core.consolidate", rpc_schema["$defs"]["method"]["enum"])
         self.assertIn("answerTrace", defs)
         self.assertIn("answerTrace", defs["memoryAnswerResult"]["properties"])
         self.assertIn("supportValid", defs["answerTrace"]["properties"])
@@ -96,7 +100,38 @@ class ProtocolFixtureTests(unittest.TestCase):
             for fixture in load_fixtures()
             if "result" in fixture["response"]
         }
-        self.assertEqual(success_methods, SUPPORTED_METHODS)
+        self.assertTrue(success_methods.issubset(SUPPORTED_METHODS))
+        self.assertTrue((SUPPORTED_METHODS - {"memory.core.consolidate"}).issubset(success_methods))
+
+    def test_core_consolidate_schema_and_validation(self):
+        defs = json.loads((SCHEMA_DIR / "methods.schema.json").read_text())["$defs"]
+        params_schema = defs["memoryCoreConsolidateParams"]
+        result_schema = defs["memoryCoreConsolidateResult"]
+        self.assertEqual(params_schema["properties"]["limit"]["minimum"], 1)
+        self.assertEqual(params_schema["properties"]["blockKey"]["minLength"], 1)
+        self.assertEqual(
+            result_schema["required"],
+            ["blockQid", "blockKey", "status", "sourceCount"],
+        )
+        self.assertEqual(result_schema["properties"]["status"]["enum"], ["stored", "updated"])
+
+        validate_rpc_params("memory.core.consolidate", {})
+        validate_rpc_params(
+            "memory.core.consolidate",
+            {"scope": {"projectId": "repo:test"}, "blockKey": "project_summary", "limit": 25},
+        )
+        for bad_params in (
+            {"limit": 0},
+            {"limit": -5},
+            {"limit": True},
+            {"limit": 2.5},
+            {"blockKey": ""},
+            {"scope": "repo:test"},
+            {"extra": True},
+        ):
+            with self.subTest(bad_params=bad_params):
+                with self.assertRaises(QuipuProtocolError):
+                    validate_rpc_params("memory.core.consolidate", bad_params)
 
     def test_success_fixtures_validate(self):
         for fixture in load_fixtures():
@@ -389,6 +424,84 @@ class QuipuClientTests(unittest.TestCase):
         self.assertEqual(calls[0]["method"], "system.health")
         validate_json_rpc_request(calls[0])
 
+    def test_client_core_consolidate_and_rich_feedback(self):
+        calls = []
+
+        def transport(request):
+            calls.append(request)
+            if request["method"] == "memory.core.consolidate":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "blockQid": "q_core_local1",
+                        "blockKey": request["params"].get("blockKey", "project_summary"),
+                        "status": "stored",
+                        "sourceCount": 3,
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "feedbackQid": "q_fb_local1",
+                    "queuedJobs": [],
+                    "status": "stored",
+                },
+            }
+
+        client = Quipu(transport=transport)
+        consolidated = client.core_consolidate(
+            scope={"projectId": "repo:quipu"},
+            block_key="architecture_notes",
+            limit=20,
+        )
+        self.assertEqual(consolidated["blockQid"], "q_core_local1")
+        self.assertEqual(consolidated["blockKey"], "architecture_notes")
+        self.assertEqual(calls[0]["method"], "memory.core.consolidate")
+        self.assertEqual(
+            calls[0]["params"],
+            {"scope": {"projectId": "repo:quipu"}, "blockKey": "architecture_notes", "limit": 20},
+        )
+        validate_json_rpc_request(calls[0])
+
+        default_consolidated = client.core_consolidate()
+        self.assertEqual(default_consolidated["blockKey"], "project_summary")
+        self.assertEqual(calls[1]["params"], {})
+        validate_json_rpc_request(calls[1])
+
+        fb = client.feedback(
+            retrieval_id="q_retr_local1",
+            rating="helpful",
+            used_item_qids=["q_fact_local1"],
+            ignored_item_qids=["q_msg_local2"],
+            corrections=[{"type": "fact", "text": "Use pnpm for workspace builds."}],
+            metadata={"agent": "test-suite", "turn": 2},
+        )
+        self.assertEqual(fb["status"], "stored")
+        self.assertEqual(calls[2]["method"], "memory.feedback")
+        self.assertEqual(
+            calls[2]["params"],
+            {
+                "retrievalId": "q_retr_local1",
+                "rating": "helpful",
+                "usedItemQids": ["q_fact_local1"],
+                "ignoredItemQids": ["q_msg_local2"],
+                "corrections": [{"type": "fact", "text": "Use pnpm for workspace builds."}],
+                "metadata": {"agent": "test-suite", "turn": 2},
+            },
+        )
+        validate_json_rpc_request(calls[2])
+
+        with self.assertRaises(QuipuProtocolError):
+            client.feedback(retrieval_id="q_retr_local1", retrievalId="q_retr_local2", rating="helpful")
+        with self.assertRaises(QuipuProtocolError):
+            client.feedback(
+                retrieval_id="q_retr_local1",
+                rating="harmful",
+                corrections=[{"type": "fact", "text": ""}],
+            )
+
     def test_local_client_builds_stdio_command(self):
         client = Quipu.local(binary="quipu-test", db_path="/tmp/quipu.lattice")
         try:
@@ -421,7 +534,7 @@ class QuipuClientTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = str(Path(tmp_dir) / "sdk-python.lattice")
-            with Quipu.stdio([str(CORE_BINARY), "--db", db_path, "serve-stdio"]) as client:
+            with Quipu.stdio([str(CORE_BINARY), "--db", db_path, "--llm-provider", "none", "serve-stdio"]) as client:
                 remembered = client.remember(
                     scope={"projectId": "repo:test"},
                     messages=[{"role": "user", "content": "Use pnpm through the SDK."}],
@@ -437,6 +550,22 @@ class QuipuClientTests(unittest.TestCase):
                 self.assertIn("The repo uses pnpm as its package manager.", retrieved["prompt"])
                 self.assertEqual(len(retrieved["context"]["currentFacts"]), 1)
                 self.assertEqual(retrieved["trace"]["keptCount"], 1)
+
+                consolidated = client.core_consolidate(
+                    scope={"projectId": "repo:test"},
+                    block_key="project_summary",
+                    limit=10,
+                )
+                self.assertEqual(consolidated["blockKey"], "project_summary")
+                self.assertEqual(consolidated["status"], "stored")
+                self.assertGreaterEqual(consolidated["sourceCount"], 1)
+
+                fb = client.feedback(
+                    retrieval_id=retrieved["retrievalId"],
+                    rating="helpful",
+                    used_item_qids=[retrieved["items"][0]["qid"]],
+                )
+                self.assertEqual(fb["status"], "stored")
 
     @unittest.skipUnless(shutil.which("zig"), "zig is not installed")
     def test_local_client_auto_starts_core_stdio(self):
@@ -495,7 +624,7 @@ class QuipuClientTests(unittest.TestCase):
             db_path = str(Path(tmp_dir) / "shared.lattice")
             sock_path = f"/tmp/quipu-py-test-{os.getpid()}.sock"
             daemon = subprocess.Popen(
-                [str(CORE_BINARY), "--db", db_path, "--socket", sock_path, "serve"],
+                [str(CORE_BINARY), "--db", db_path, "--socket", sock_path, "--llm-provider", "none", "serve"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

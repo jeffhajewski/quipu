@@ -50,6 +50,7 @@ SUPPORTED_METHODS = {
     "memory.feedback",
     "memory.core.get",
     "memory.core.update",
+    "memory.core.consolidate",
 }
 
 SCOPE_KEYS = {"tenantId", "userId", "agentId", "projectId"}
@@ -684,6 +685,19 @@ def _validate_core_update(params: Mapping[str, Any]) -> None:
         _validate_qid_list(params["evidenceQids"], "evidenceQids")
 
 
+def _validate_core_consolidate(params: Mapping[str, Any]) -> None:
+    allowed = {"scope", "blockKey", "limit"}
+    _reject_extra(params, allowed, "memory.core.consolidate params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    if "blockKey" in params:
+        _require_non_empty_string(params["blockKey"], "blockKey")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise QuipuProtocolError("limit must be a positive integer")
+
+
 VALIDATORS = {
     "system.health": _validate_system_health,
     "memory.remember": _validate_remember,
@@ -695,6 +709,7 @@ VALIDATORS = {
     "memory.feedback": _validate_feedback,
     "memory.core.get": _validate_core_get,
     "memory.core.update": _validate_core_update,
+    "memory.core.consolidate": _validate_core_consolidate,
 }
 
 
@@ -844,14 +859,62 @@ class Quipu:
     def forget(self, **kwargs: Any) -> Mapping[str, Any]:
         return self.call("memory.forget", kwargs)
 
-    def feedback(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.feedback", kwargs)
+    def feedback(
+        self,
+        *,
+        retrieval_id: Optional[str] = None,
+        rating: Optional[str] = None,
+        used_item_qids: Optional[Sequence[str]] = None,
+        ignored_item_qids: Optional[Sequence[str]] = None,
+        corrections: Optional[Sequence[Mapping[str, Any]]] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Mapping[str, Any]:
+        params: Dict[str, Any] = dict(kwargs)
+        if retrieval_id is not None:
+            if "retrievalId" in params:
+                raise QuipuProtocolError("feedback received both retrieval_id and retrievalId")
+            params["retrievalId"] = retrieval_id
+        if rating is not None:
+            params["rating"] = rating
+        if used_item_qids is not None:
+            if "usedItemQids" in params:
+                raise QuipuProtocolError("feedback received both used_item_qids and usedItemQids")
+            params["usedItemQids"] = list(used_item_qids)
+        if ignored_item_qids is not None:
+            if "ignoredItemQids" in params:
+                raise QuipuProtocolError("feedback received both ignored_item_qids and ignoredItemQids")
+            params["ignoredItemQids"] = list(ignored_item_qids)
+        if corrections is not None:
+            params["corrections"] = [dict(item) if isinstance(item, Mapping) else item for item in corrections]
+        if metadata is not None:
+            params["metadata"] = dict(metadata) if isinstance(metadata, Mapping) else metadata
+        return self.call("memory.feedback", params)
 
     def core_get(self, **kwargs: Any) -> Mapping[str, Any]:
         return self.call("memory.core.get", kwargs)
 
     def core_update(self, **kwargs: Any) -> Mapping[str, Any]:
         return self.call("memory.core.update", kwargs)
+
+    def core_consolidate(
+        self,
+        *,
+        scope: Optional[Mapping[str, Optional[str]]] = None,
+        block_key: Optional[str] = None,
+        limit: Optional[int] = None,
+        **kwargs: Any,
+    ) -> Mapping[str, Any]:
+        params: Dict[str, Any] = dict(kwargs)
+        if scope is not None:
+            params["scope"] = scope
+        if block_key is not None:
+            if "blockKey" in params:
+                raise QuipuProtocolError("core_consolidate received both block_key and blockKey")
+            params["blockKey"] = block_key
+        if limit is not None:
+            params["limit"] = limit
+        return self.call("memory.core.consolidate", params)
 
 
 def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[str] = None) -> list[str]:
