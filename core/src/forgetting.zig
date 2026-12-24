@@ -296,6 +296,10 @@ pub const LeakIndex = struct {
             .object => |object| object,
             else => return,
         };
+        try self.addTombstoneObject(qid, object);
+    }
+
+    pub fn addTombstoneObject(self: *LeakIndex, qid: []const u8, object: std.json.ObjectMap) !void {
         const list = switch (object.get(fingerprints_property) orelse return) {
             .array => |array| array,
             else => return,
@@ -436,36 +440,49 @@ pub fn verify(allocator: std.mem.Allocator, store: storage.Adapter, options: Ver
                 if (tombstoneRetainsText(object)) {
                     try appendIssue(allocator, &issues, "tombstone_retains_text", "tombstoned node still carries content properties", node.qid, null);
                 }
-                if (options.leaks) try leak_index.addTombstone(node.qid, node.properties_json);
+                if (options.leaks) try leak_index.addTombstoneObject(node.qid, object);
                 continue;
             }
             try checkCurrentSlot(allocator, &issues, &current_slots, node, object);
         }
     }
 
+    var reported_dependents = QidList.init(allocator);
+    defer reported_dependents.deinit();
+    var reported_entities = QidList.init(allocator);
+    defer reported_entities.deinit();
+    var reported_compiled = QidList.init(allocator);
+    defer reported_compiled.deinit();
+
     for (tombstones.items.items) |tombstone| {
         var dependents = try dependentQids(allocator, store, tombstone);
         defer dependents.deinit();
         for (dependents.items.items) |dependent| {
+            if (reported_dependents.contains(dependent)) continue;
             const node = (try store.getNode(allocator, dependent)) orelse continue;
             defer store.freeNode(allocator, node);
             if (try isDeleted(allocator, node.properties_json)) continue;
+            _ = try reported_dependents.appendUnique(dependent);
             try appendIssue(allocator, &issues, "active_derived_from_deleted_evidence", "live node is derived from forgotten evidence", dependent, tombstone);
         }
         var entities = try orphanedEntityQids(allocator, store, tombstone, {}, isDeletedQid);
         defer entities.deinit();
         for (entities.items.items) |entity| {
+            if (reported_entities.contains(entity)) continue;
             const node = (try store.getNode(allocator, entity)) orelse continue;
             defer store.freeNode(allocator, node);
             if (try isDeleted(allocator, node.properties_json)) continue;
+            _ = try reported_entities.appendUnique(entity);
             try appendIssue(allocator, &issues, "entity_only_from_deleted_evidence", "live entity is mentioned only by forgotten nodes", entity, tombstone);
         }
         var compiled = try compiledFromQids(allocator, store, tombstone);
         defer compiled.deinit();
         for (compiled.items.items) |block| {
+            if (reported_compiled.contains(block)) continue;
             const node = (try store.getNode(allocator, block)) orelse continue;
             defer store.freeNode(allocator, node);
             if (try isDeleted(allocator, node.properties_json)) continue;
+            _ = try reported_compiled.appendUnique(block);
             try appendIssue(allocator, &issues, "core_compiled_from_deleted_evidence", "live core block is compiled from forgotten evidence", block, tombstone);
         }
     }
@@ -523,7 +540,6 @@ fn unexplainedLeak(
     while (position < queue.items.items.len and pending.count() > 0) : (position += 1) {
         const source = (try store.getNode(allocator, queue.items.items[position])) orelse continue;
         defer store.freeNode(allocator, source);
-        try appendSourceQids(allocator, store, source, &queue);
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, source.properties_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
@@ -534,6 +550,10 @@ fn unexplainedLeak(
             else => continue,
         };
         if (jsonBool(object.get("deleted")) == true) continue;
+        try appendSourceQidsFromObject(allocator, store, source, object, &queue);
+        // Only live raw evidence may explain raw text fingerprints; an
+        // intermediate derived node must still trace back to live raw text.
+        if (!isRawTextLabel(source.label)) continue;
         var explained = Matches.empty;
         defer explained.deinit(allocator);
         try index.collectValue(allocator, parsed.value, &explained, &pending);
@@ -544,15 +564,9 @@ fn unexplainedLeak(
 }
 
 /// What `node` was derived or compiled from: targets of its EVIDENCED_BY,
-/// DERIVED_FROM and COMPILED_FROM edges, and its `evidenceQid` or, for a
+/// DERIVED_FROM and cited COMPILED_FROM edges, and its `evidenceQid` or, for a
 /// chunk, `messageQid`.
 fn appendSourceQids(allocator: std.mem.Allocator, store: storage.Adapter, node: storage.Node, out: *QidList) !void {
-    const edge_types = provenance_edge_types ++ [_][]const u8{compiled_edge_type};
-    for (edge_types) |edge_type| {
-        const edges = try store.findEdges(allocator, .{ .from_qid = node.qid, .edge_type = edge_type, .limit = storage.unlimited });
-        defer store.freeEdges(allocator, edges);
-        for (edges) |edge| _ = try out.appendUnique(edge.to_qid);
-    }
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
@@ -562,11 +576,44 @@ fn appendSourceQids(allocator: std.mem.Allocator, store: storage.Adapter, node: 
         .object => |object| object,
         else => return,
     };
+    try appendSourceQidsFromObject(allocator, store, node, object, out);
+}
+
+fn appendSourceQidsFromObject(
+    allocator: std.mem.Allocator,
+    store: storage.Adapter,
+    node: storage.Node,
+    object: std.json.ObjectMap,
+    out: *QidList,
+) !void {
+    for (provenance_edge_types) |edge_type| {
+        const edges = try store.findEdges(allocator, .{ .from_qid = node.qid, .edge_type = edge_type, .limit = storage.unlimited });
+        defer store.freeEdges(allocator, edges);
+        for (edges) |edge| _ = try out.appendUnique(edge.to_qid);
+    }
+    const compiled_edges = try store.findEdges(allocator, .{ .from_qid = node.qid, .edge_type = compiled_edge_type, .limit = storage.unlimited });
+    defer store.freeEdges(allocator, compiled_edges);
+    for (compiled_edges) |edge| {
+        if (!citesEvidenceObject(object, edge.to_qid)) continue;
+        _ = try out.appendUnique(edge.to_qid);
+    }
     for ([_][]const u8{ "evidenceQid", "messageQid" }) |key| {
         if (jsonString(object.get(key))) |qid| {
             if (qid.len > 0) _ = try out.appendUnique(qid);
         }
     }
+}
+
+fn citesEvidenceObject(object: std.json.ObjectMap, qid: []const u8) bool {
+    const list = switch (object.get("evidenceQids") orelse return true) {
+        .array => |array| array,
+        else => return true,
+    };
+    for (list.items) |item| switch (item) {
+        .string => |string| if (std.mem.eql(u8, string, qid)) return true,
+        else => {},
+    };
+    return false;
 }
 
 const tombstone_fields = [_][]const u8{ "kind", "deleted", "state", "mode", "reason", "previousLabel", fingerprints_property };
@@ -578,10 +625,11 @@ fn tombstoneRetainsText(object: std.json.ObjectMap) bool {
             if (std.mem.eql(u8, entry.key_ptr.*, allowed)) continue :outer;
         }
         switch (entry.value_ptr.*) {
+            .null => {},
             .string => |string| if (string.len > 0) return true,
             .array => |array| if (array.items.len > 0) return true,
             .object => |nested| if (nested.count() > 0) return true,
-            else => {},
+            .integer, .float, .number_string, .bool => return true,
         }
     }
     return false;
@@ -599,7 +647,7 @@ fn checkCurrentSlot(
     const slot_key = jsonString(object.get("slotKey")) orelse return;
     if (slot_key.len == 0) return;
     if (!std.mem.eql(u8, jsonString(object.get("state")) orelse "", "current")) return;
-    if (!std.mem.eql(u8, jsonString(object.get("aggregationMode")) orelse "", "single_value")) return;
+    if (!std.mem.eql(u8, jsonString(object.get("aggregationMode")) orelse "single_value", "single_value")) return;
     const key = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}\x1f{s}\x1f{s}\x1f{s}", .{
         node.label,
         jsonString(object.get("tenantId")) orelse "",

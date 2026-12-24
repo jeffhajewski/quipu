@@ -40,7 +40,20 @@ pub const FullTextQuery = struct {
 /// Top-level string properties every adapter indexes for `findNodes`: a
 /// lookup on one of these costs about the size of its result, not the store.
 /// A lookup on any other property is answered by a scan.
-pub const indexed_properties = [_][]const u8{ "slotKey", "state", "evidenceQid", "blockKey", "cardKind", "status" };
+pub const indexed_properties = [_][:0]const u8{
+    "slotKey",
+    "state",
+    "evidenceQid",
+    "blockKey",
+    "cardKind",
+    "status",
+    "jobType",
+    "tenantId",
+    "userId",
+    "agentId",
+    "projectId",
+    "scopeKey",
+};
 
 pub fn indexedPropertyIndex(name: []const u8) ?usize {
     for (indexed_properties, 0..) |indexed, index| {
@@ -49,22 +62,27 @@ pub fn indexedPropertyIndex(name: []const u8) ?usize {
     return null;
 }
 
+/// Lower value means higher selectivity, so `findNodes` intersects narrow keys
+/// (`evidenceQid`, `slotKey`, `blockKey`, `jobType`, scope) before broad
+/// lifecycle buckets (`status`, `state`).
+pub fn indexedPropertySelectivity(name: []const u8) u8 {
+    if (std.mem.eql(u8, name, "evidenceQid")) return 0;
+    if (std.mem.eql(u8, name, "blockKey")) return 1;
+    if (std.mem.eql(u8, name, "slotKey")) return 2;
+    if (std.mem.eql(u8, name, "scopeKey")) return 3;
+    if (std.mem.eql(u8, name, "projectId") or std.mem.eql(u8, name, "userId") or
+        std.mem.eql(u8, name, "agentId") or std.mem.eql(u8, name, "tenantId")) return 4;
+    if (std.mem.eql(u8, name, "jobType") or std.mem.eql(u8, name, "cardKind")) return 5;
+    if (std.mem.eql(u8, name, "status")) return 8;
+    if (std.mem.eql(u8, name, "state")) return 9;
+    return 10;
+}
+
 pub const IndexedValues = [indexed_properties.len]?[]u8;
 
-/// The non-empty top-level string value of each indexed property in
-/// `properties_json`, owned by the caller; null where absent. JSON that is not
-/// an object indexes nothing.
-pub fn indexedValues(allocator: std.mem.Allocator, properties_json: []const u8) !IndexedValues {
+/// Extracts indexed property values from an already-parsed JSON object.
+pub fn indexedValuesFromObject(allocator: std.mem.Allocator, object: std.json.ObjectMap) !IndexedValues {
     var values: IndexedValues = @splat(null);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return values,
-    };
-    defer parsed.deinit();
-    const object = switch (parsed.value) {
-        .object => |object| object,
-        else => return values,
-    };
     errdefer freeIndexedValues(allocator, values);
     for (indexed_properties, 0..) |name, index| {
         const value = switch (object.get(name) orelse continue) {
@@ -77,8 +95,125 @@ pub fn indexedValues(allocator: std.mem.Allocator, properties_json: []const u8) 
     return values;
 }
 
+/// The non-empty top-level string value of each indexed property in
+/// `properties_json`, owned by the caller; null where absent. JSON that is not
+/// an object indexes nothing.
+pub fn indexedValues(allocator: std.mem.Allocator, properties_json: []const u8) !IndexedValues {
+    const values: IndexedValues = @splat(null);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return values,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return values,
+    };
+    return indexedValuesFromObject(allocator, object);
+}
+
 pub fn freeIndexedValues(allocator: std.mem.Allocator, values: IndexedValues) void {
     for (values) |value| if (value) |owned| allocator.free(owned);
+}
+
+/// Checks all unindexed `where` clauses against a single parsed JSON object.
+pub fn matchesUnindexedJson(allocator: std.mem.Allocator, properties_json: []const u8, where: []const PropertyMatch) !bool {
+    var has_unindexed = false;
+    for (where) |match| {
+        if (indexedPropertyIndex(match.name) == null) {
+            if (match.value.len == 0) return false;
+            has_unindexed = true;
+        }
+    }
+    if (!has_unindexed) return true;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return false,
+    };
+    for (where) |match| {
+        if (indexedPropertyIndex(match.name) != null) continue;
+        const val = object.get(match.name) orelse return false;
+        switch (val) {
+            .string => |s| if (!std.mem.eql(u8, s, match.value)) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+const invariable_s_words = [_][]const u8{
+    "news",    "does",    "goes",    "was",     "has",   "his",    "its",   "yes",
+    "always",  "perhaps", "towards", "besides", "series", "species", "means", "lens",
+    "mars",    "plus",    "bias",    "chaos",   "ethos", "alias",  "canvas", "atlas",
+    "gas",     "bus",
+};
+
+fn isAsciiVowel(byte: u8) bool {
+    return switch (byte) {
+        'a', 'e', 'i', 'o', 'u' => true,
+        else => false,
+    };
+}
+
+pub fn isInvariableSWord(lower: []const u8) bool {
+    if (lower.len < 3 or lower[lower.len - 1] != 's') return false;
+    for (invariable_s_words) |word| {
+        if (std.mem.eql(u8, lower, word)) return true;
+    }
+    if (lower.len < 4) return false;
+    if (std.mem.endsWith(u8, lower, "ss") or std.mem.endsWith(u8, lower, "us") or std.mem.endsWith(u8, lower, "is")) return true;
+    return false;
+}
+
+/// Lowercases ASCII letters of `word` (up to 64 bytes) into `buf` and folds
+/// regular English plurals (`bananas` -> `banana`, `memories` -> `memory`,
+/// `boxes` -> `box`) without mangling non-plurals (`news`, `paris`, `status`, `this`).
+pub fn normalizeSearchTerm(word: []const u8, buf: *[65]u8) []const u8 {
+    const len = @min(word.len, 64);
+    for (word[0..len], 0..) |byte, i| buf[i] = std.ascii.toLower(byte);
+    const lower = buf[0..len];
+    if (len < 4 or lower[len - 1] != 's') return lower;
+    if (isInvariableSWord(lower)) return lower;
+    if (len >= 5 and std.mem.endsWith(u8, lower, "ies") and !isAsciiVowel(lower[len - 4])) {
+        buf[len - 3] = 'y';
+        return buf[0 .. len - 2];
+    }
+    if (len >= 5 and (std.mem.endsWith(u8, lower, "xes") or
+        std.mem.endsWith(u8, lower, "zes") or
+        std.mem.endsWith(u8, lower, "ches") or
+        std.mem.endsWith(u8, lower, "shes") or
+        std.mem.endsWith(u8, lower, "sses") or
+        (std.mem.endsWith(u8, lower, "ses") and isInvariableSWord(lower[0 .. len - 2]))))
+    {
+        return buf[0 .. len - 2];
+    }
+    return buf[0 .. len - 1];
+}
+
+/// Builds the regular English plural of an already-normalized `term` into `buf`,
+/// or returns null when `term` shouldn't take a plural expansion.
+pub fn pluralizeSearchTerm(term: []const u8, buf: *[66]u8) ?[]const u8 {
+    if (term.len < 2 or term.len > 63) return null;
+    if (term.len >= 3 and term[term.len - 1] == 'y' and !isAsciiVowel(term[term.len - 2])) {
+        @memcpy(buf[0 .. term.len - 1], term[0 .. term.len - 1]);
+        @memcpy(buf[term.len - 1 .. term.len + 2], "ies");
+        return buf[0 .. term.len + 2];
+    }
+    if (term[term.len - 1] == 's' or term[term.len - 1] == 'x' or term[term.len - 1] == 'z' or
+        std.mem.endsWith(u8, term, "ch") or std.mem.endsWith(u8, term, "sh"))
+    {
+        @memcpy(buf[0..term.len], term);
+        @memcpy(buf[term.len .. term.len + 2], "es");
+        return buf[0 .. term.len + 2];
+    }
+    @memcpy(buf[0..term.len], term);
+    buf[term.len] = 's';
+    return buf[0 .. term.len + 1];
 }
 
 /// Whether `properties_json` has `name` as a top-level, non-empty string equal
@@ -216,6 +351,7 @@ pub const Adapter = struct {
         put_node: *const fn (*anyopaque, Node) anyerror!void,
         get_node: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!?Node,
         put_edge: *const fn (*anyopaque, Edge) anyerror!void,
+        delete_edge: *const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void,
         find_edges: *const fn (*anyopaque, std.mem.Allocator, EdgeQuery) anyerror![]Edge,
         find_nodes: *const fn (*anyopaque, std.mem.Allocator, NodeQuery) anyerror!NodePage,
         full_text_search: *const fn (*anyopaque, std.mem.Allocator, FullTextQuery) anyerror![]SearchHit,
@@ -251,6 +387,10 @@ pub const Adapter = struct {
 
     pub fn putEdge(self: Adapter, edge: Edge) !void {
         try self.vtable.put_edge(self.context, edge);
+    }
+
+    pub fn deleteEdge(self: Adapter, from_qid: []const u8, to_qid: []const u8, edge_type: []const u8) !void {
+        try self.vtable.delete_edge(self.context, from_qid, to_qid, edge_type);
     }
 
     pub fn findEdges(self: Adapter, allocator: std.mem.Allocator, query: EdgeQuery) ![]Edge {

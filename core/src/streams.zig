@@ -22,6 +22,17 @@ pub const StreamSpec = struct {
     worker_kind: []const u8,
 };
 
+/// Streams backed by an executable job runner. `materializeDefaultStreams`
+/// materializes only these so audit/log streams do not fill the pending job
+/// queue with unconsumable work.
+pub const worker_streams = [_]StreamSpec{
+    .{ .name = extract_requested, .worker_kind = "extract" },
+    .{ .name = entity_resolve_requested, .worker_kind = "entity_resolve" },
+    .{ .name = consolidate_requested, .worker_kind = "consolidate" },
+    .{ .name = pattern_requested, .worker_kind = "pattern" },
+    .{ .name = summary_requested, .worker_kind = "summary" },
+};
+
 pub const materialized_streams = [_]StreamSpec{
     .{ .name = raw_event, .worker_kind = "raw_event" },
     .{ .name = extract_requested, .worker_kind = "extract" },

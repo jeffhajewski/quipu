@@ -8,6 +8,8 @@ const c = @cImport({
 /// Every Quipu node carries this Lattice label in addition to its Quipu label,
 /// so a label scan enumerates the whole store.
 const node_label = "QuipuNode";
+/// Internal adapter metadata node (never carries `QuipuNode` or `QuipuSearchable`).
+const meta_label = "__QuipuMeta";
 /// Nodes that full-text search may return carry this label. One FTS index is
 /// declared over (search_label, search_property), so BM25 statistics are shared
 /// and scores are comparable across Quipu labels.
@@ -30,6 +32,7 @@ const embedding_batch_max_inputs: usize = 128;
 /// Most text bytes one batched embedding request carries. Every token covers at
 /// least one byte, so a batch stays far under OpenAI's 300K-token request limit.
 const embedding_batch_max_bytes: usize = 128 * 1024;
+const default_embedding_timeout_ms: u32 = 60_000;
 
 pub const EmbeddingProviderKind = enum {
     hash,
@@ -45,6 +48,7 @@ pub const Options = struct {
     embedding_model: []const u8 = default_embedding_model,
     embedding_api_key: ?[]const u8 = null,
     embedding_request_dimensions: bool = false,
+    embedding_timeout_ms: ?u32 = default_embedding_timeout_ms,
     skip_close: bool = false,
 };
 
@@ -95,6 +99,30 @@ fn freeEdge(allocator: std.mem.Allocator, edge: storage.Edge) void {
     allocator.free(edge.properties_json);
 }
 
+const TxUndoEntry = struct {
+    qid: []u8,
+    node_id: u64,
+    had_previous: bool,
+    prev_label: ?[]u8 = null,
+    prev_searchable: bool = false,
+    prev_has_vector: bool = false,
+
+    fn deinit(self: TxUndoEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.qid);
+        if (self.prev_label) |lbl| allocator.free(lbl);
+    }
+};
+
+const ReadTx = struct {
+    tx: *c.lattice_txn,
+    owned: bool,
+};
+
+const WriteTx = struct {
+    tx: *c.lattice_txn,
+    standalone: bool,
+};
+
 pub const LatticeAdapter = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -102,7 +130,7 @@ pub const LatticeAdapter = struct {
     path: []u8,
     qid_to_node: std.StringHashMap(NodeIndex),
     /// Lattice node id to qid. Values borrow the keys of `qid_to_node`, which
-    /// are never removed.
+    /// are never removed outside transaction rollback.
     node_to_qid: std.AutoHashMap(u64, []const u8),
     page_size: u32,
     vector_dimensions: u16,
@@ -111,7 +139,18 @@ pub const LatticeAdapter = struct {
     embedding_model: [:0]u8,
     embedding_api_key: ?[:0]u8,
     embedding_request_dimensions: bool,
+    embedding_timeout_ms: ?u32,
     skip_close: bool,
+    http_client: ?std.http.Client = null,
+    meta_node_id: ?u64 = null,
+    persisted_runtime_id: u64 = 0,
+    active_tx: ?*c.lattice_txn = null,
+    tx_depth: usize = 0,
+    tx_aborted: bool = false,
+    tx_saved_runtime_id: u64 = 1,
+    tx_saved_persisted_runtime_id: u64 = 0,
+    tx_saved_meta_node_id: ?u64 = null,
+    tx_undo: std.ArrayList(TxUndoEntry) = .empty,
     next_tx_id: u64 = 1,
     next_runtime_id: u64 = 1,
     /// Vectors from `prefetchEmbeddings`, keyed by the exact text embedded.
@@ -178,6 +217,7 @@ pub const LatticeAdapter = struct {
             .embedding_model = owned_embedding_model,
             .embedding_api_key = owned_embedding_api_key,
             .embedding_request_dimensions = options.embedding_request_dimensions,
+            .embedding_timeout_ms = options.embedding_timeout_ms,
             .skip_close = options.skip_close,
         };
         owned_path_transferred = true;
@@ -196,6 +236,18 @@ pub const LatticeAdapter = struct {
     }
 
     pub fn deinit(self: *LatticeAdapter) void {
+        if (self.active_tx) |tx| {
+            self.rollbackQuiet(tx);
+            self.active_tx = null;
+            self.tx_depth = 0;
+            self.tx_aborted = false;
+        }
+        self.clearTxUndo();
+        self.tx_undo.deinit(self.allocator);
+        if (self.http_client) |*client| {
+            client.deinit();
+            self.http_client = null;
+        }
         self.clearPrefetched();
         self.prefetched.deinit(self.allocator);
         self.node_to_qid.deinit();
@@ -272,22 +324,18 @@ pub const LatticeAdapter = struct {
         try self.backfillIndexedProperties();
         for (storage.indexed_properties, 0..) |name, index| {
             if (!missing[index]) continue;
-            const name_z = try self.allocator.dupeZ(u8, name);
-            defer self.allocator.free(name_z);
-            try check(c.lattice_node_property_index_create(self.db, node_label, name_z.ptr));
+            try check(c.lattice_node_property_index_create(self.db, node_label, name.ptr));
         }
     }
 
     /// Lattice reports a lookup on an undeclared index as unsupported.
-    fn propertyIndexExists(self: *LatticeAdapter, name: []const u8) !bool {
-        const name_z = try self.allocator.dupeZ(u8, name);
-        defer self.allocator.free(name_z);
+    fn propertyIndexExists(self: *LatticeAdapter, name: [:0]const u8) !bool {
         const tx = try self.beginRead();
         defer self.rollbackQuiet(tx);
         var probe = stringValue("\x00");
         var ids: [*c]c.lattice_node_id = null;
         var count: usize = 0;
-        const rc = c.lattice_nodes_find_by_label_property(tx, node_label, name_z.ptr, &probe, 1, &ids, &count);
+        const rc = c.lattice_nodes_find_by_label_property(tx, node_label, name.ptr, &probe, 1, &ids, &count);
         if (ids != null) c.lattice_free_node_ids(ids, count);
         if (rc == c.LATTICE_ERROR_UNSUPPORTED) return false;
         try check(rc);
@@ -353,19 +401,117 @@ pub const LatticeAdapter = struct {
             self.trackRuntimeId(qid);
         }
 
-        // Edge qids consume runtime ids too.
-        var result: ?*c.lattice_edge_result = null;
-        try check(c.lattice_edge_scan(tx, null, 0, &result));
-        defer if (result) |ptr| c.lattice_edge_result_free(ptr);
-        const count = c.lattice_edge_result_count(result);
-        var index: u32 = 0;
-        while (index < count) : (index += 1) {
-            var edge_id: c.lattice_edge_id = 0;
-            try check(c.lattice_edge_result_get_id(result, index, &edge_id));
-            const qid = (try readEdgeString(self.allocator, tx, edge_id, "qid")) orelse continue;
-            defer self.allocator.free(qid);
-            self.trackRuntimeId(qid);
+        // Fast path: read persisted sequential runtime id counter from `__QuipuMeta`
+        // so opening a large database does not have to scan every edge in the store.
+        const meta_ids = try nodesWithLabel(self.allocator, tx, meta_label);
+        defer self.allocator.free(meta_ids);
+        if (meta_ids.len > 0) {
+            self.meta_node_id = meta_ids[0];
+            if (try readNodeInt(tx, meta_ids[0], "nextRuntimeId")) |stored_next| {
+                if (stored_next > 0) {
+                    const as_u64: u64 = @intCast(stored_next);
+                    self.next_runtime_id = @max(self.next_runtime_id, as_u64);
+                    self.persisted_runtime_id = as_u64;
+                }
+            }
+        } else if (node_ids.len > 0) {
+            // Legacy store without `__QuipuMeta`: scan edge qids once.
+            var result: ?*c.lattice_edge_result = null;
+            try check(c.lattice_edge_scan(tx, null, 0, &result));
+            defer if (result) |ptr| c.lattice_edge_result_free(ptr);
+            const count = c.lattice_edge_result_count(result);
+            var index: u32 = 0;
+            while (index < count) : (index += 1) {
+                var edge_id: c.lattice_edge_id = 0;
+                try check(c.lattice_edge_result_get_id(result, index, &edge_id));
+                const qid = (try readEdgeString(self.allocator, tx, edge_id, "qid")) orelse continue;
+                defer self.allocator.free(qid);
+                self.trackRuntimeId(qid);
+            }
         }
+    }
+
+    fn syncMetaRuntimeId(self: *LatticeAdapter, tx: *c.lattice_txn) !void {
+        if (self.next_runtime_id <= self.persisted_runtime_id and self.meta_node_id != null) return;
+        const meta_id: u64 = if (self.meta_node_id) |id| id else blk: {
+            var created: c.lattice_node_id = 0;
+            try check(c.lattice_node_create(tx, meta_label, &created));
+            const id: u64 = @intCast(created);
+            self.meta_node_id = id;
+            break :blk id;
+        };
+        const clamped: i64 = @intCast(@min(self.next_runtime_id, @as(u64, std.math.maxInt(i64))));
+        var val = c.lattice_value{
+            .type = c.LATTICE_VALUE_INT,
+            .data = .{ .int_val = clamped },
+        };
+        try check(c.lattice_node_set_property(tx, @intCast(meta_id), "nextRuntimeId", &val));
+        self.persisted_runtime_id = self.next_runtime_id;
+    }
+
+    fn recordTxUndo(self: *LatticeAdapter, qid: []const u8, node_id: u64, existing: ?NodeIndex) !void {
+        const qid_copy = try self.allocator.dupe(u8, qid);
+        errdefer self.allocator.free(qid_copy);
+        const prev_label = if (existing) |e| try self.allocator.dupe(u8, e.label) else null;
+        errdefer if (prev_label) |lbl| self.allocator.free(lbl);
+        try self.tx_undo.append(self.allocator, .{
+            .qid = qid_copy,
+            .node_id = node_id,
+            .had_previous = existing != null,
+            .prev_label = prev_label,
+            .prev_searchable = if (existing) |e| e.searchable else false,
+            .prev_has_vector = if (existing) |e| e.has_vector else false,
+        });
+    }
+
+    fn clearTxUndo(self: *LatticeAdapter) void {
+        for (self.tx_undo.items) |entry| entry.deinit(self.allocator);
+        self.tx_undo.clearRetainingCapacity();
+    }
+
+    fn replayTxUndo(self: *LatticeAdapter) void {
+        var i = self.tx_undo.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.tx_undo.items[i];
+            if (entry.had_previous) {
+                if (self.qid_to_node.getPtr(entry.qid)) |current| {
+                    // Swap back `prev_label` ownership into `current.label`.
+                    self.allocator.free(current.label);
+                    current.label = entry.prev_label.?;
+                    current.node_id = entry.node_id;
+                    current.searchable = entry.prev_searchable;
+                    current.has_vector = entry.prev_has_vector;
+                    self.allocator.free(entry.qid);
+                    continue;
+                }
+            } else {
+                _ = self.node_to_qid.remove(entry.node_id);
+                if (self.qid_to_node.fetchRemove(entry.qid)) |removed| {
+                    self.allocator.free(removed.key);
+                    removed.value.deinit(self.allocator);
+                }
+            }
+            entry.deinit(self.allocator);
+        }
+        self.tx_undo.clearRetainingCapacity();
+    }
+
+    fn acquireReadTx(self: *LatticeAdapter) !ReadTx {
+        if (self.active_tx) |tx| return .{ .tx = tx, .owned = false };
+        return .{ .tx = try self.beginRead(), .owned = true };
+    }
+
+    fn releaseReadTx(self: *LatticeAdapter, read_tx: ReadTx) void {
+        if (read_tx.owned) self.rollbackQuiet(read_tx.tx);
+    }
+
+    fn acquireWriteTx(self: *LatticeAdapter) !WriteTx {
+        if (self.active_tx) |tx| {
+            if (self.tx_aborted) return error.TransactionAborted;
+            return .{ .tx = tx, .standalone = false };
+        }
+        return .{ .tx = try self.beginWrite(), .standalone = true };
     }
 
     fn putNode(context: *anyopaque, node: storage.Node) !void {
@@ -380,13 +526,26 @@ pub const LatticeAdapter = struct {
         const label_z = try self.allocator.dupeZ(u8, node.label);
         defer self.allocator.free(label_z);
 
-        const tx = try self.beginWrite();
-        errdefer self.rollbackQuiet(tx);
+        // Pre-allocate in-memory index strings and capacity BEFORE touching/committing
+        // Lattice so `indexNode` cannot fail after a standalone commit.
+        const key_copy = try self.allocator.dupe(u8, node.qid);
+        var key_transferred = false;
+        errdefer if (!key_transferred) self.allocator.free(key_copy);
+        const label_copy = try self.allocator.dupe(u8, node.label);
+        var label_transferred = false;
+        errdefer if (!label_transferred) self.allocator.free(label_copy);
+        try self.qid_to_node.ensureUnusedCapacity(1);
+        try self.node_to_qid.ensureUnusedCapacity(1);
+
+        const write_tx = try self.acquireWriteTx();
+        const tx = write_tx.tx;
+        errdefer if (write_tx.standalone) self.rollbackQuiet(tx);
 
         var was_searchable = false;
         var had_vector = false;
-        const existed = self.qid_to_node.contains(node.qid);
-        const node_id: u64 = if (self.qid_to_node.get(node.qid)) |entry| blk: {
+        const prev_entry = self.qid_to_node.get(node.qid);
+        const existed = prev_entry != null;
+        const node_id: u64 = if (prev_entry) |entry| blk: {
             was_searchable = entry.searchable;
             had_vector = entry.has_vector;
             if (!std.mem.eql(u8, entry.label, node.label)) {
@@ -423,17 +582,56 @@ pub const LatticeAdapter = struct {
         } else if (had_vector) {
             try self.dropNodeVector(tx, node_id);
         }
-        try check(c.lattice_commit(tx));
 
-        try self.indexNode(node.qid, node_id, node.label, is_searchable, has_vector);
-        self.trackRuntimeId(node.qid);
+        if (!write_tx.standalone) {
+            try self.recordTxUndo(node.qid, node_id, prev_entry);
+            self.trackRuntimeId(node.qid);
+        } else {
+            const saved_id = self.next_runtime_id;
+            const saved_meta = self.meta_node_id;
+            const saved_persisted = self.persisted_runtime_id;
+            self.trackRuntimeId(node.qid);
+            self.syncMetaRuntimeId(tx) catch |err| {
+                self.next_runtime_id = saved_id;
+                self.meta_node_id = saved_meta;
+                self.persisted_runtime_id = saved_persisted;
+                return err;
+            };
+            check(c.lattice_commit(tx)) catch |err| {
+                self.next_runtime_id = saved_id;
+                self.meta_node_id = saved_meta;
+                self.persisted_runtime_id = saved_persisted;
+                return err;
+            };
+        }
+
+        const map_entry = self.qid_to_node.getOrPutAssumeCapacity(key_copy);
+        if (map_entry.found_existing) {
+            self.allocator.free(key_copy);
+            key_transferred = true;
+            map_entry.value_ptr.deinit(self.allocator);
+        } else {
+            key_transferred = true;
+        }
+        label_transferred = true;
+        map_entry.value_ptr.* = .{ .node_id = node_id, .label = label_copy, .searchable = is_searchable, .has_vector = has_vector };
+        self.node_to_qid.putAssumeCapacity(node_id, map_entry.key_ptr.*);
     }
 
     fn planIndexes(self: *LatticeAdapter, node: storage.Node) !IndexPlan {
         var plan = IndexPlan{};
         errdefer plan.deinit(self.allocator);
-        plan.indexed = try storage.indexedValues(self.allocator, node.properties_json);
-        plan.text = try searchTextFor(self.allocator, node.label, node.properties_json);
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, node.properties_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return plan,
+        };
+        defer parsed.deinit();
+        const object = switch (parsed.value) {
+            .object => |object| object,
+            else => return plan,
+        };
+        plan.indexed = try storage.indexedValuesFromObject(self.allocator, object);
+        plan.text = try searchTextFromObject(self.allocator, node.label, object);
         if (plan.text) |text| {
             if (isVectorIndexedLabel(node.label)) {
                 // A prefetched vector embeds this exact text with the same
@@ -455,10 +653,10 @@ pub const LatticeAdapter = struct {
     fn getNode(context: *anyopaque, allocator: std.mem.Allocator, qid: []const u8) !?storage.Node {
         const self = ctx(context);
         const index = self.qid_to_node.get(qid) orelse return null;
-        const tx = try self.beginRead();
-        defer self.rollbackQuiet(tx);
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
 
-        const properties_json = (try readNodeString(allocator, tx, index.node_id, "propertiesJson")) orelse return null;
+        const properties_json = (try readNodeString(allocator, read_tx.tx, index.node_id, "propertiesJson")) orelse return null;
         errdefer allocator.free(properties_json);
         const label = try allocator.dupe(u8, index.label);
         errdefer allocator.free(label);
@@ -479,20 +677,59 @@ pub const LatticeAdapter = struct {
         const type_z = try self.allocator.dupeZ(u8, edge.edge_type);
         defer self.allocator.free(type_z);
 
-        const tx = try self.beginWrite();
-        errdefer self.rollbackQuiet(tx);
+        const write_tx = try self.acquireWriteTx();
+        const tx = write_tx.tx;
+        errdefer if (write_tx.standalone) self.rollbackQuiet(tx);
 
+        var is_new = false;
         const edge_id = (try self.findEdgeId(tx, from.node_id, to.node_id, type_z, edge.qid)) orelse blk: {
             var created: c.lattice_edge_id = 0;
             try check(c.lattice_edge_create(tx, from.node_id, to.node_id, type_z.ptr, &created));
             try setEdgeString(tx, created, "qid", edge.qid);
             try setEdgeString(tx, created, "fromQid", edge.from_qid);
             try setEdgeString(tx, created, "toQid", edge.to_qid);
+            is_new = true;
             break :blk created;
         };
-        try setEdgeString(tx, edge_id, "propertiesJson", edge.properties_json);
-        try check(c.lattice_commit(tx));
-        self.trackRuntimeId(edge.qid);
+        if (!is_new or !std.mem.eql(u8, edge.properties_json, "{}")) {
+            try setEdgeString(tx, edge_id, "propertiesJson", edge.properties_json);
+        }
+        if (!write_tx.standalone) {
+            self.trackRuntimeId(edge.qid);
+        } else {
+            const saved_id = self.next_runtime_id;
+            const saved_meta = self.meta_node_id;
+            const saved_persisted = self.persisted_runtime_id;
+            self.trackRuntimeId(edge.qid);
+            self.syncMetaRuntimeId(tx) catch |err| {
+                self.next_runtime_id = saved_id;
+                self.meta_node_id = saved_meta;
+                self.persisted_runtime_id = saved_persisted;
+                return err;
+            };
+            check(c.lattice_commit(tx)) catch |err| {
+                self.next_runtime_id = saved_id;
+                self.meta_node_id = saved_meta;
+                self.persisted_runtime_id = saved_persisted;
+                return err;
+            };
+        }
+    }
+
+    fn deleteEdge(context: *anyopaque, from_qid: []const u8, to_qid: []const u8, edge_type: []const u8) !void {
+        const self = ctx(context);
+        const from = self.qid_to_node.get(from_qid) orelse return;
+        const to = self.qid_to_node.get(to_qid) orelse return;
+        const type_z = try self.allocator.dupeZ(u8, edge_type);
+        defer self.allocator.free(type_z);
+
+        const write_tx = try self.acquireWriteTx();
+        const tx = write_tx.tx;
+        errdefer if (write_tx.standalone) self.rollbackQuiet(tx);
+
+        const rc = c.lattice_edge_delete(tx, from.node_id, to.node_id, type_z.ptr);
+        if (rc != c.LATTICE_OK and rc != c.LATTICE_ERROR_NOT_FOUND) try check(rc);
+        if (write_tx.standalone) try check(c.lattice_commit(tx));
     }
 
     fn findEdgeId(
@@ -537,8 +774,9 @@ pub const LatticeAdapter = struct {
         // its 0 means unlimited.
         const native_limit: usize = if ((from_node != null and to_node != null) or query.limit == storage.unlimited) 0 else query.limit;
 
-        const tx = try self.beginRead();
-        defer self.rollbackQuiet(tx);
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+        const tx = read_tx.tx;
 
         var result: ?*c.lattice_edge_result = null;
         if (from_node) |node_id| {
@@ -618,20 +856,35 @@ pub const LatticeAdapter = struct {
         }
         if (query.limit == 0) return .{ .qids = try qids.toOwnedSlice(allocator) };
 
-        const tx = try self.beginRead();
-        defer self.rollbackQuiet(tx);
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+        const tx = read_tx.tx;
+
+        var indexed_matches: [storage.indexed_properties.len]storage.PropertyMatch = undefined;
+        var indexed_count: usize = 0;
+        for (query.where) |match| {
+            if (storage.indexedPropertyIndex(match.name) == null) continue;
+            if (indexed_count < indexed_matches.len) {
+                indexed_matches[indexed_count] = match;
+                indexed_count += 1;
+            }
+        }
+        std.mem.sort(storage.PropertyMatch, indexed_matches[0..indexed_count], {}, moreSelectivePropertyMatch);
 
         var candidates: ?[]u64 = null;
         defer if (candidates) |ids| allocator.free(ids);
-        for (query.where) |match| {
-            if (storage.indexedPropertyIndex(match.name) == null) continue;
-            const ids = try findIdsByProperty(allocator, tx, match.name, match.value);
+        for (indexed_matches[0..indexed_count]) |match| {
+            const prop_idx = storage.indexedPropertyIndex(match.name).?;
+            const prop_key = storage.indexed_properties[prop_idx];
+            const ids = try self.findIdsByProperty(allocator, tx, prop_key, match.value, if (candidates == null) query.label else null);
             if (candidates) |previous| {
                 defer allocator.free(ids);
                 const kept = intersectSorted(previous, ids);
                 candidates = try allocator.realloc(previous, kept);
+                if (kept == 0) break;
             } else {
                 candidates = ids;
+                if (ids.len == 0) break;
             }
         }
         if (candidates == null) {
@@ -677,16 +930,17 @@ pub const LatticeAdapter = struct {
 
     fn matchesUnindexed(self: *LatticeAdapter, allocator: std.mem.Allocator, tx: *c.lattice_txn, node_id: u64, where: []const storage.PropertyMatch) !bool {
         _ = self;
-        var properties_json: ?[]u8 = null;
-        defer if (properties_json) |json| allocator.free(json);
+        var has_unindexed = false;
         for (where) |match| {
-            if (storage.indexedPropertyIndex(match.name) != null) continue;
-            if (properties_json == null) {
-                properties_json = (try readNodeString(allocator, tx, node_id, "propertiesJson")) orelse return false;
+            if (storage.indexedPropertyIndex(match.name) == null) {
+                has_unindexed = true;
+                break;
             }
-            if (!try storage.propertyStringEquals(allocator, properties_json.?, match.name, match.value)) return false;
         }
-        return true;
+        if (!has_unindexed) return true;
+        const properties_json = (try readNodeString(allocator, tx, node_id, "propertiesJson")) orelse return false;
+        defer allocator.free(properties_json);
+        return storage.matchesUnindexedJson(allocator, properties_json, where);
     }
 
     /// Empty text enumerates every node, searchable or not, in creation order.
@@ -716,9 +970,9 @@ pub const LatticeAdapter = struct {
     }
 
     fn enumerateLabel(self: *LatticeAdapter, allocator: std.mem.Allocator, label: []const u8, limit: usize) ![]storage.SearchHit {
-        const tx = try self.beginRead();
-        defer self.rollbackQuiet(tx);
-        const node_ids = try nodesWithLabel(allocator, tx, label);
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+        const node_ids = try nodesWithLabel(allocator, read_tx.tx, label);
         defer allocator.free(node_ids);
         // A label scan returns ids in no particular order; ids grow with
         // creation.
@@ -742,24 +996,29 @@ pub const LatticeAdapter = struct {
     /// scores are summed: BM25 is additive over query terms, so the sum is the
     /// document's BM25 score for the whole query. Sorted best first.
     ///
-    /// Lattice does not stem, so a term also matches its plural or singular
-    /// ("response" and "responses"); a document scores the better of the two.
+    /// Lattice does not stem, so a term also matches its regular plural or
+    /// singular ("response"/"responses", "memory"/"memories", "box"/"boxes");
+    /// a document scores the better of the two.
     fn rankNodeIds(self: *LatticeAdapter, allocator: std.mem.Allocator, text: []const u8) ![]LatticeHit {
         const terms = try queryTerms(allocator, text);
         defer freeTerms(allocator, terms);
+        if (terms.len == 0) return allocator.alloc(LatticeHit, 0);
+
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
 
         var scores: std.AutoArrayHashMapUnmanaged(u64, f32) = .empty;
         defer scores.deinit(allocator);
         var term_scores: std.AutoArrayHashMapUnmanaged(u64, f32) = .empty;
         defer term_scores.deinit(allocator);
-        var plural_buffer: [max_term_len + 1]u8 = undefined;
+        var plural_buffer: [66]u8 = undefined;
         for (terms) |term| {
             term_scores.clearRetainingCapacity();
-            try self.collectTermScores(allocator, &term_scores, term);
-            if (term.len < max_term_len) {
-                @memcpy(plural_buffer[0..term.len], term);
-                plural_buffer[term.len] = 's';
-                try self.collectTermScores(allocator, &term_scores, plural_buffer[0 .. term.len + 1]);
+            try collectTermScores(read_tx.tx, allocator, &term_scores, term);
+            if (storage.pluralizeSearchTerm(term, &plural_buffer)) |plural| {
+                if (!std.mem.eql(u8, plural, term)) {
+                    try collectTermScores(read_tx.tx, allocator, &term_scores, plural);
+                }
             }
             for (term_scores.keys(), term_scores.values()) |node_id, score| {
                 const entry = try scores.getOrPut(allocator, node_id);
@@ -777,9 +1036,9 @@ pub const LatticeAdapter = struct {
     }
 
     /// Keeps each document's best BM25 score for `term` in `scores`.
-    fn collectTermScores(self: *LatticeAdapter, allocator: std.mem.Allocator, scores: *std.AutoArrayHashMapUnmanaged(u64, f32), term: []const u8) !void {
+    fn collectTermScores(tx: *c.lattice_txn, allocator: std.mem.Allocator, scores: *std.AutoArrayHashMapUnmanaged(u64, f32), term: []const u8) !void {
         var result: ?*c.lattice_fts_result = null;
-        try check(c.lattice_fts_search(self.db, search_label, search_property, term.ptr, term.len, std.math.maxInt(u32), &result));
+        try check(c.lattice_fts_search_txn(tx, search_label, search_property, term.ptr, term.len, std.math.maxInt(u32), &result));
         defer if (result) |ptr| c.lattice_fts_result_free(ptr);
         const count = c.lattice_fts_result_count(result);
         var index: u32 = 0;
@@ -796,6 +1055,9 @@ pub const LatticeAdapter = struct {
         const self = ctx(context);
         if (query.vector.len == 0 or query.limit == 0) return allocator.alloc(storage.SearchHit, 0);
 
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+
         var hits = std.ArrayList(storage.SearchHit).empty;
         errdefer {
             for (hits.items) |hit| allocator.free(hit.qid);
@@ -803,7 +1065,7 @@ pub const LatticeAdapter = struct {
         }
 
         var result: ?*c.lattice_vector_result = null;
-        try check(c.lattice_vector_search(self.db, query.vector.ptr, @intCast(query.vector.len), @intCast(@min(query.limit, std.math.maxInt(u32))), 0, &result));
+        try check(c.lattice_vector_search_txn(read_tx.tx, query.vector.ptr, @intCast(query.vector.len), @intCast(@min(query.limit, std.math.maxInt(u32))), 0, &result));
         defer if (result) |ptr| c.lattice_vector_result_free(ptr);
 
         const count = c.lattice_vector_result_count(result);
@@ -813,6 +1075,8 @@ pub const LatticeAdapter = struct {
             var distance: f32 = 0;
             try check(c.lattice_vector_result_get(result, index, &node_id, &distance));
             const qid = self.node_to_qid.get(node_id) orelse continue;
+            const entry = self.qid_to_node.get(qid) orelse continue;
+            if (!entry.searchable or !entry.has_vector) continue;
             try hits.append(allocator, .{ .qid = try allocator.dupe(u8, qid), .score = 1.0 / (1.0 + distance) });
         }
         return hits.toOwnedSlice(allocator);
@@ -883,12 +1147,13 @@ pub const LatticeAdapter = struct {
 
     fn appendStream(context: *anyopaque, stream: []const u8, payload_json: []const u8) !storage.StreamEntry {
         const self = ctx(context);
-        const tx = try self.beginWrite();
-        errdefer self.rollbackQuiet(tx);
+        const write_tx = try self.acquireWriteTx();
+        const tx = write_tx.tx;
+        errdefer if (write_tx.standalone) self.rollbackQuiet(tx);
         var payload = stringValue(payload_json);
         var sequence: u64 = 0;
         try check(c.lattice_stream_publish_get_sequence(tx, stream.ptr, stream.len, "message", "message".len, &payload, &sequence));
-        try check(c.lattice_commit(tx));
+        if (write_tx.standalone) try check(c.lattice_commit(tx));
         return .{ .stream = stream, .sequence = sequence, .payload_json = payload_json };
     }
 
@@ -943,25 +1208,87 @@ pub const LatticeAdapter = struct {
         return entries.toOwnedSlice(allocator);
     }
 
+    fn abortOuterTransaction(self: *LatticeAdapter) void {
+        if (self.active_tx) |tx| {
+            self.rollbackQuiet(tx);
+            self.active_tx = null;
+        }
+        self.replayTxUndo();
+        self.next_runtime_id = self.tx_saved_runtime_id;
+        self.persisted_runtime_id = self.tx_saved_persisted_runtime_id;
+        self.meta_node_id = self.tx_saved_meta_node_id;
+        self.tx_depth = 0;
+        self.tx_aborted = false;
+    }
+
     fn beginTransaction(context: *anyopaque) !storage.Transaction {
         const self = ctx(context);
+        if (self.tx_depth == 0) {
+            const tx = try self.beginWrite();
+            self.active_tx = tx;
+            self.tx_aborted = false;
+            self.tx_saved_runtime_id = self.next_runtime_id;
+            self.tx_saved_persisted_runtime_id = self.persisted_runtime_id;
+            self.tx_saved_meta_node_id = self.meta_node_id;
+            self.clearTxUndo();
+        } else if (self.tx_aborted) {
+            return error.TransactionAborted;
+        }
+        self.tx_depth += 1;
         const tx = storage.Transaction{ .id = self.next_tx_id };
-        self.next_tx_id += 1;
+        self.next_tx_id +|= 1;
         return tx;
     }
 
-    fn commitTransaction(_: *anyopaque, _: storage.Transaction) !void {}
+    fn commitTransaction(context: *anyopaque, _: storage.Transaction) !void {
+        const self = ctx(context);
+        if (self.tx_depth == 0) return error.InvalidRequest;
+        if (self.tx_aborted) {
+            self.tx_depth -= 1;
+            if (self.tx_depth == 0) self.abortOuterTransaction();
+            return error.TransactionAborted;
+        }
+        if (self.tx_depth > 1) {
+            self.tx_depth -= 1;
+            return;
+        }
+        const tx = self.active_tx orelse return error.InvalidRequest;
+        self.syncMetaRuntimeId(tx) catch |err| {
+            self.abortOuterTransaction();
+            return err;
+        };
+        check(c.lattice_commit(tx)) catch |err| {
+            self.abortOuterTransaction();
+            return err;
+        };
+        self.active_tx = null;
+        self.tx_depth = 0;
+        self.tx_aborted = false;
+        self.clearTxUndo();
+    }
 
-    fn rollbackTransaction(_: *anyopaque, _: storage.Transaction) !void {}
+    fn rollbackTransaction(context: *anyopaque, _: storage.Transaction) !void {
+        const self = ctx(context);
+        if (self.tx_depth == 0) return error.InvalidRequest;
+        self.tx_depth -= 1;
+        if (self.tx_depth > 0) {
+            self.tx_aborted = true;
+            return;
+        }
+        self.abortOuterTransaction();
+    }
 
     fn verify(context: *anyopaque, allocator: std.mem.Allocator) ![]storage.VerificationIssue {
         const self = ctx(context);
         var issues = std.ArrayList(storage.VerificationIssue).empty;
-        errdefer freeIssues(allocator, issues.items);
-        errdefer issues.deinit(allocator);
+        errdefer {
+            freeIssues(allocator, issues.items);
+            issues.deinit(allocator);
+        }
 
-        const tx = try self.beginRead();
-        defer self.rollbackQuiet(tx);
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+        const tx = read_tx.tx;
 
         try self.verifyEdges(allocator, tx, &issues);
 
@@ -1111,6 +1438,12 @@ pub const LatticeAdapter = struct {
         _ = self;
         const expected = try searchTextFor(allocator, label, properties_json);
         defer if (expected) |text| allocator.free(text);
+
+        const expects_vector = expected != null and isVectorIndexedLabel(label);
+        if (expects_vector != try nodeHoldsVector(tx, node_id)) {
+            try appendIssue(allocator, issues, "vector_index_mismatch", "node vector index presence does not match expected state", qid);
+        }
+
         if (expected == null and indexed) {
             try appendIssue(allocator, issues, "search_index_stale", "unsearchable node is still in the full-text index", qid);
             return;
@@ -1147,14 +1480,13 @@ pub const LatticeAdapter = struct {
     }
 
     fn trackRuntimeId(self: *LatticeAdapter, qid: []const u8) void {
-        var last_underscore: ?usize = null;
-        for (qid, 0..) |byte, index| {
-            if (byte == '_') last_underscore = index;
-        }
-        const start = (last_underscore orelse return) + 1;
-        if (start >= qid.len) return;
-        const parsed = std.fmt.parseInt(u64, qid[start..], 10) catch return;
-        self.next_runtime_id = @max(self.next_runtime_id, parsed + 1);
+        if (!std.mem.startsWith(u8, qid, "q_")) return;
+        const second_underscore = std.mem.indexOfScalarPos(u8, qid, 2, '_') orelse return;
+        const suffix = qid[second_underscore + 1 ..];
+        if (suffix.len == 0 or suffix.len >= 16 or suffix[0] == '0') return;
+        if (std.mem.indexOfScalar(u8, suffix, '_') != null) return;
+        const parsed = std.fmt.parseInt(u64, suffix, 10) catch return;
+        self.next_runtime_id = @max(self.next_runtime_id, parsed +| 1);
     }
 
     fn beginRead(self: *LatticeAdapter) !*c.lattice_txn {
@@ -1199,6 +1531,13 @@ pub const LatticeAdapter = struct {
         return parseBatchEmbeddingResponse(allocator, response, texts.len, self.vector_dimensions);
     }
 
+    fn resetHttpClient(self: *LatticeAdapter) void {
+        if (self.http_client) |*client| {
+            client.deinit();
+            self.http_client = null;
+        }
+    }
+
     /// POSTs an embeddings request whose `input` is one string or an array of
     /// strings, and returns the response body.
     fn postEmbeddings(self: *LatticeAdapter, allocator: std.mem.Allocator, input: anytype) ![]u8 {
@@ -1221,11 +1560,66 @@ pub const LatticeAdapter = struct {
             null;
         defer if (authorization) |value| allocator.free(value);
 
-        var client = std.http.Client{ .allocator = allocator, .io = self.io };
-        defer client.deinit();
+        return self.postEmbeddingsBytesWithRetries(allocator, request_body, authorization);
+    }
+
+    fn postEmbeddingsBytesWithRetries(
+        self: *LatticeAdapter,
+        allocator: std.mem.Allocator,
+        request_body: []const u8,
+        authorization: ?[]const u8,
+    ) ![]u8 {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            return self.postEmbeddingsBytesWithDeadline(allocator, request_body, authorization) catch |err| {
+                if (attempt < 2 and isRetryableEmbeddingError(err)) {
+                    _ = self.io.sleep(std.Io.Duration.fromMilliseconds(if (attempt == 0) 150 else 350), .awake) catch {};
+                    continue;
+                }
+                if (err == error.EmbeddingProviderRateLimited) return error.EmbeddingProviderRequestFailed;
+                return err;
+            };
+        }
+    }
+
+    fn postEmbeddingsBytesWithDeadline(
+        self: *LatticeAdapter,
+        allocator: std.mem.Allocator,
+        request_body: []const u8,
+        authorization: ?[]const u8,
+    ) ![]u8 {
+        const limit = self.embedding_timeout_ms orelse
+            return self.postEmbeddingsBytesOnce(allocator, request_body, authorization);
+        const outcome = blk: {
+            var buffer: [2]EmbeddingPostOutcome = undefined;
+            var select = std.Io.Select(EmbeddingPostOutcome).init(self.io, &buffer);
+            defer drainEmbeddingPostOutcomes(&select, allocator);
+            select.concurrent(.response, postEmbeddingsBytesOnce, .{ self, allocator, request_body, authorization }) catch
+                return self.postEmbeddingsBytesOnce(allocator, request_body, authorization);
+            select.concurrent(.deadline, std.Io.sleep, .{ self.io, std.Io.Duration.fromMilliseconds(limit), .awake }) catch {};
+            break :blk try select.await();
+        };
+        return switch (outcome) {
+            .response => |response| response,
+            .deadline => {
+                self.resetHttpClient();
+                return error.EmbeddingProviderTimeout;
+            },
+        };
+    }
+
+    fn postEmbeddingsBytesOnce(
+        self: *LatticeAdapter,
+        allocator: std.mem.Allocator,
+        request_body: []const u8,
+        authorization: ?[]const u8,
+    ) anyerror![]u8 {
+        if (self.http_client == null) {
+            self.http_client = .{ .allocator = self.allocator, .io = self.io };
+        }
         var response_body: std.Io.Writer.Allocating = .init(allocator);
         defer response_body.deinit();
-        const result = try client.fetch(.{
+        const result = self.http_client.?.fetch(.{
             .location = .{ .url = self.embedding_url },
             .method = .POST,
             .payload = request_body,
@@ -1235,7 +1629,13 @@ pub const LatticeAdapter = struct {
                 .content_type = .{ .override = "application/json" },
                 .user_agent = .{ .override = "quipu/0.1.0" },
             },
-        });
+        }) catch |err| {
+            self.resetHttpClient();
+            return err;
+        };
+        if (result.status == .too_many_requests or result.status == .request_timeout) {
+            return error.EmbeddingProviderRateLimited;
+        }
         if (result.status.class() != .success) return error.EmbeddingProviderRequestFailed;
         return response_body.toOwnedSlice();
     }
@@ -1297,6 +1697,7 @@ pub const LatticeAdapter = struct {
         .put_node = putNode,
         .get_node = getNode,
         .put_edge = putEdge,
+        .delete_edge = deleteEdge,
         .find_edges = findEdges,
         .find_nodes = findNodes,
         .full_text_search = fullTextSearch,
@@ -1311,7 +1712,87 @@ pub const LatticeAdapter = struct {
         .rollback_transaction = rollbackTransaction,
         .verify = verify,
     };
+
+    fn findIdsByProperty(
+        self: *const LatticeAdapter,
+        allocator: std.mem.Allocator,
+        tx: *c.lattice_txn,
+        name: [:0]const u8,
+        value: []const u8,
+        expected_label: ?[]const u8,
+    ) ![]u64 {
+        var property = stringValue(value);
+        var ids: [*c]c.lattice_node_id = null;
+        var count: usize = 0;
+        try check(c.lattice_nodes_find_by_label_property(tx, node_label, name.ptr, &property, std.math.maxInt(usize), &ids, &count));
+        defer if (ids != null) c.lattice_free_node_ids(ids, count);
+        var out = try allocator.alloc(u64, count);
+        errdefer allocator.free(out);
+        var kept: usize = 0;
+        for (0..count) |index| {
+            const node_id: u64 = @intCast(ids[index]);
+            if (expected_label) |label| {
+                const qid = self.node_to_qid.get(node_id) orelse continue;
+                const entry = self.qid_to_node.get(qid) orelse continue;
+                if (!std.mem.eql(u8, entry.label, label)) continue;
+            }
+            out[kept] = node_id;
+            kept += 1;
+        }
+        if (kept < count) out = try allocator.realloc(out, kept);
+        std.mem.sort(u64, out, {}, std.sort.asc(u64));
+        return out;
+    }
 };
+
+const EmbeddingPostOutcome = union(enum) {
+    response: anyerror![]u8,
+    deadline: std.Io.Cancelable!void,
+};
+
+fn drainEmbeddingPostOutcomes(select: *std.Io.Select(EmbeddingPostOutcome), allocator: std.mem.Allocator) void {
+    while (select.cancel()) |outcome| switch (outcome) {
+        .response => |response| if (response) |bytes| allocator.free(bytes) else |_| {},
+        .deadline => {},
+    };
+}
+
+fn isRetryableEmbeddingError(err: anyerror) bool {
+    const name = @errorName(err);
+    return std.mem.eql(u8, name, "EmbeddingProviderRateLimited") or
+        std.mem.eql(u8, name, "ConnectionRefused") or
+        std.mem.eql(u8, name, "ConnectionResetByPeer") or
+        std.mem.eql(u8, name, "ConnectionTimedOut") or
+        std.mem.eql(u8, name, "TemporaryNameServerFailure") or
+        std.mem.eql(u8, name, "NetworkUnreachable") or
+        std.mem.eql(u8, name, "TlsFailure") or
+        std.mem.eql(u8, name, "EndOfStream") or
+        std.mem.eql(u8, name, "HttpConnectionClosing");
+}
+
+fn moreSelectivePropertyMatch(_: void, left: storage.PropertyMatch, right: storage.PropertyMatch) bool {
+    return storage.indexedPropertySelectivity(left.name) < storage.indexedPropertySelectivity(right.name);
+}
+
+fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object: std.json.ObjectMap) !?[]u8 {
+    if (!isSearchableLabel(label)) return null;
+    if (jsonBool(object.get("searchable")) == false) return null;
+    if (jsonBool(object.get("deleted")) == true) return null;
+
+    for (search_text_fields) |field| {
+        const value = jsonString(object.get(field)) orelse continue;
+        if (isBlank(value)) continue;
+        return try allocator.dupe(u8, value);
+    }
+
+    const canonical_name = jsonString(object.get("canonicalName")) orelse return null;
+    if (isBlank(canonical_name)) return null;
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    try writer.writer.writeAll(canonical_name);
+    try appendStringArrayField(&writer.writer, object.get("aliases"));
+    return try writer.toOwnedSlice();
+}
 
 /// The text full-text search and vectors index for a node, or null when the node
 /// must not be a search hit: internal, Session and Turn labels, nodes marked
@@ -1331,22 +1812,7 @@ fn searchTextFor(allocator: std.mem.Allocator, label: []const u8, properties_jso
         .object => |object| object,
         else => return null,
     };
-    if (jsonBool(object.get("searchable")) == false) return null;
-    if (jsonBool(object.get("deleted")) == true) return null;
-
-    for (search_text_fields) |field| {
-        const value = jsonString(object.get(field)) orelse continue;
-        if (isBlank(value)) continue;
-        return try allocator.dupe(u8, value);
-    }
-
-    const canonical_name = jsonString(object.get("canonicalName")) orelse return null;
-    if (isBlank(canonical_name)) return null;
-    var writer: std.Io.Writer.Allocating = .init(allocator);
-    errdefer writer.deinit();
-    try writer.writer.writeAll(canonical_name);
-    try appendStringArrayField(&writer.writer, object.get("aliases"));
-    return try writer.toOwnedSlice();
+    return searchTextFromObject(allocator, label, object);
 }
 
 /// Distinct query terms, split where Lattice's tokenizer splits words: runs of
@@ -1356,14 +1822,16 @@ fn searchTextFor(allocator: std.mem.Allocator, label: []const u8, properties_jso
 /// term it would split again matches only documents with all the pieces.
 ///
 /// ASCII letters are lowercased here; Lattice folds the case and accents of
-/// the rest. A plural becomes its singular ("responses" -> "response"), so the
-/// two count once. No term holds a character of Lattice's query syntax.
+/// the rest. Regular English plurals become their singular ("responses" ->
+/// "response", "memories" -> "memory", "boxes" -> "box"), so singular and
+/// plural count once without mangling words like "news" or "Paris".
 fn queryTerms(allocator: std.mem.Allocator, text: []const u8) ![][]u8 {
     var terms = std.ArrayList([]u8).empty;
     errdefer {
         for (terms.items) |term| allocator.free(term);
         terms.deinit(allocator);
     }
+    var norm_buf: [65]u8 = undefined;
     var start: ?usize = null;
     var index: usize = 0;
     while (true) {
@@ -1380,33 +1848,23 @@ fn queryTerms(allocator: std.mem.Allocator, text: []const u8) ![][]u8 {
         start = null;
         const word = text[word_start..end];
         if (word.len < min_term_len or word.len > max_term_len) continue;
-        const term = try std.ascii.allocLowerString(allocator, singular(word));
+        const normalized = storage.normalizeSearchTerm(word, &norm_buf);
+        if (normalized.len < min_term_len) continue;
         var duplicate = false;
         for (terms.items) |existing| {
-            if (std.mem.eql(u8, existing, term)) {
+            if (std.mem.eql(u8, existing, normalized)) {
                 duplicate = true;
                 break;
             }
         }
-        if (duplicate) {
-            allocator.free(term);
-            continue;
-        }
+        if (duplicate) continue;
+        const term = try allocator.dupe(u8, normalized);
         terms.append(allocator, term) catch |err| {
             allocator.free(term);
             return err;
         };
     }
     return terms.toOwnedSlice(allocator);
-}
-
-/// Drops a plural "s" from words of four or more letters, but not "ss".
-fn singular(word: []const u8) []const u8 {
-    if (word.len < 4) return word;
-    const last = std.ascii.toLower(word[word.len - 1]);
-    const before = std.ascii.toLower(word[word.len - 2]);
-    if (last != 's' or before == 's') return word;
-    return word[0 .. word.len - 1];
 }
 
 fn freeTerms(allocator: std.mem.Allocator, terms: []const []u8) void {
@@ -1465,21 +1923,6 @@ fn nodesWithLabel(allocator: std.mem.Allocator, tx: *c.lattice_txn, label: []con
     return out;
 }
 
-/// Sorted ids of the nodes whose native `name` property equals `value`.
-fn findIdsByProperty(allocator: std.mem.Allocator, tx: *c.lattice_txn, name: []const u8, value: []const u8) ![]u64 {
-    const name_z = try allocator.dupeZ(u8, name);
-    defer allocator.free(name_z);
-    var property = stringValue(value);
-    var ids: [*c]c.lattice_node_id = null;
-    var count: usize = 0;
-    try check(c.lattice_nodes_find_by_label_property(tx, node_label, name_z.ptr, &property, std.math.maxInt(usize), &ids, &count));
-    defer if (ids != null) c.lattice_free_node_ids(ids, count);
-    const out = try allocator.alloc(u64, count);
-    for (out, 0..) |*slot, index| slot.* = @intCast(ids[index]);
-    std.mem.sort(u64, out, {}, std.sort.asc(u64));
-    return out;
-}
-
 /// Keeps the ids of sorted `left` that sorted `right` also holds, in place,
 /// and returns how many remain.
 fn intersectSorted(left: []u64, right: []const u64) usize {
@@ -1505,17 +1948,15 @@ fn orderU64(context: u64, item: u64) std.math.Order {
 /// only writes the values it has; an existing one rewrites what changed.
 fn writeIndexedProperties(allocator: std.mem.Allocator, tx: *c.lattice_txn, node_id: u64, indexed: storage.IndexedValues, existed: bool) !void {
     for (storage.indexed_properties, indexed) |name, value| {
-        const name_z = try allocator.dupeZ(u8, name);
-        defer allocator.free(name_z);
         if (!existed) {
-            if (value) |present| try setNodeString(tx, node_id, name_z.ptr, present);
+            if (value) |present| try setNodeString(tx, node_id, name.ptr, present);
             continue;
         }
-        const current = try readNodeString(allocator, tx, node_id, name_z.ptr);
+        const current = try readNodeString(allocator, tx, node_id, name.ptr);
         defer if (current) |text| allocator.free(text);
         const wanted = value orelse "";
         if (std.mem.eql(u8, current orelse "", wanted)) continue;
-        try setNodeString(tx, node_id, name_z.ptr, wanted);
+        try setNodeString(tx, node_id, name.ptr, wanted);
     }
 }
 
@@ -1527,6 +1968,16 @@ fn setNodeString(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, value: []
 fn setEdgeString(tx: *c.lattice_txn, edge_id: c.lattice_edge_id, key: [*:0]const u8, value: []const u8) !void {
     var property = stringValue(value);
     try check(c.lattice_edge_set_property(tx, edge_id, key, &property));
+}
+
+fn readNodeInt(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8) !?i64 {
+    var value: c.lattice_value = std.mem.zeroes(c.lattice_value);
+    const rc = c.lattice_node_get_property(tx, @intCast(node_id), key, &value);
+    if (rc == c.LATTICE_ERROR_NOT_FOUND) return null;
+    try check(rc);
+    defer c.lattice_value_free(&value);
+    if (value.type != c.LATTICE_VALUE_INT) return null;
+    return value.data.int_val;
 }
 
 fn readNodeString(allocator: std.mem.Allocator, tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8) !?[]u8 {
@@ -1744,6 +2195,7 @@ fn putOwnedKey(allocator: std.mem.Allocator, set: *std.StringHashMap(void), key:
 fn freeIssues(allocator: std.mem.Allocator, issues: []const storage.VerificationIssue) void {
     for (issues) |issue| {
         if (issue.qid) |qid| allocator.free(qid);
+        if (issue.relatedQid) |qid| allocator.free(qid);
     }
 }
 
@@ -1764,7 +2216,9 @@ fn isInternalLabel(label: []const u8) bool {
 }
 
 fn isReservedLabel(label: []const u8) bool {
-    return std.mem.eql(u8, label, node_label) or std.mem.eql(u8, label, search_label);
+    return std.mem.eql(u8, label, node_label) or
+        std.mem.eql(u8, label, search_label) or
+        std.mem.eql(u8, label, meta_label);
 }
 
 fn isSearchableLabel(label: []const u8) bool {
@@ -1812,24 +2266,24 @@ fn appendStringArrayField(writer: *std.Io.Writer, value: ?std.json.Value) !void 
 }
 
 fn slotAllowedForLabel(label: []const u8, slot_key: []const u8) bool {
-    if (std.mem.eql(u8, label, "Fact")) return std.mem.eql(u8, slot_key, "project.package_manager") or
-        std.mem.eql(u8, slot_key, "project.repo_style") or
-        std.mem.eql(u8, slot_key, "project.constraint") or
-        std.mem.startsWith(u8, slot_key, "trip.") or
-        std.mem.startsWith(u8, slot_key, "workspace.") or
-        std.mem.startsWith(u8, slot_key, "temporal.") or
-        std.mem.startsWith(u8, slot_key, "counts.") or
-        std.mem.startsWith(u8, slot_key, "abstain.") or
-        std.mem.startsWith(u8, slot_key, "assistant.") or
-        std.mem.startsWith(u8, slot_key, "alias.") or
-        std.mem.startsWith(u8, slot_key, "scope.") or
-        std.mem.startsWith(u8, slot_key, "allergy.") or
-        std.mem.startsWith(u8, slot_key, "archive.") or
-        std.mem.startsWith(u8, slot_key, "release.");
-    if (std.mem.eql(u8, label, "Preference")) return std.mem.eql(u8, slot_key, "user.response_style") or
-        std.mem.startsWith(u8, slot_key, "pref.") or
-        std.mem.startsWith(u8, slot_key, "scope.");
-    if (std.mem.eql(u8, label, "Procedure")) return std.mem.eql(u8, slot_key, "project.test_command");
+    if (slot_key.len == 0) return false;
+    if (std.mem.eql(u8, label, "Fact")) {
+        return !std.mem.eql(u8, slot_key, "user.response_style") and
+            !std.mem.startsWith(u8, slot_key, "pref.") and
+            !std.mem.eql(u8, slot_key, "project.test_command") and
+            !std.mem.startsWith(u8, slot_key, "procedure.");
+    }
+    if (std.mem.eql(u8, label, "Preference")) {
+        return !std.mem.startsWith(u8, slot_key, "project.") and
+            !std.mem.startsWith(u8, slot_key, "procedure.");
+    }
+    if (std.mem.eql(u8, label, "Procedure")) {
+        return !std.mem.eql(u8, slot_key, "user.response_style") and
+            !std.mem.startsWith(u8, slot_key, "pref.") and
+            !std.mem.eql(u8, slot_key, "project.package_manager") and
+            !std.mem.eql(u8, slot_key, "project.repo_style") and
+            !std.mem.eql(u8, slot_key, "project.constraint");
+    }
     return false;
 }
 
@@ -3000,4 +3454,110 @@ test "memory.remember embeds its messages, chunks and extractions in one request
     try std.testing.expect(std.mem.indexOf(u8, forget_response, "\"error\"") == null);
     try expectVectorDropped(&state, &first_chunk_vector, first_chunk_node);
     try std.testing.expectEqual(@as(usize, 1), fake.requests());
+}
+
+test "lattice adapter commits and rolls back write transactions cleanly" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("transactions.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    try testPut(adapter, "q_msg_1", "Message", "{\"content\":\"baseline anchovy\",\"projectId\":\"alpha\"}");
+    try std.testing.expectEqual(@as(u64, 2), state.nextRuntimeId());
+
+    // Rollback discards created nodes, updated properties, edges, and runtime id advances.
+    {
+        const tx = try adapter.beginTransaction();
+        try testPut(adapter, "q_msg_1", "Message", "{\"content\":\"rolled back salmon\",\"projectId\":\"beta\"}");
+        try testPut(adapter, "q_msg_50", "Message", "{\"content\":\"ephemeral swordfish\",\"projectId\":\"beta\"}");
+        try testEdge(adapter, "q_edge_51", "q_msg_1", "q_msg_50", "NEXT", "{}");
+
+        // Uncommitted changes are visible inside the active transaction.
+        const in_tx = (try adapter.getNode(allocator, "q_msg_50")).?;
+        adapter.freeNode(allocator, in_tx);
+        try expectSearch(adapter, "swordfish", 5, &.{"q_msg_50"});
+        const beta_page = try adapter.findNodes(allocator, .{ .where = &.{.{ .name = "projectId", .value = "beta" }} });
+        defer adapter.freeNodePage(allocator, beta_page);
+        try std.testing.expectEqual(@as(usize, 2), beta_page.qids.len);
+
+        try adapter.rollbackTransaction(tx);
+    }
+
+    try std.testing.expectEqual(@as(?storage.Node, null), try adapter.getNode(allocator, "q_msg_50"));
+    try std.testing.expectEqual(@as(u64, 2), state.nextRuntimeId());
+    try expectSearch(adapter, "swordfish", 5, &.{});
+    try expectSearch(adapter, "anchovy", 5, &.{"q_msg_1"});
+    const alpha_page = try adapter.findNodes(allocator, .{ .where = &.{.{ .name = "projectId", .value = "alpha" }} });
+    defer adapter.freeNodePage(allocator, alpha_page);
+    try std.testing.expectEqual(@as(usize, 1), alpha_page.qids.len);
+
+    // Commit persists batched writes and `__QuipuMeta` counter across reopen.
+    {
+        const tx = try adapter.beginTransaction();
+        try testPut(adapter, "q_msg_10", "Message", "{\"content\":\"committed halibut\",\"projectId\":\"alpha\"}");
+        try testEdge(adapter, "q_edge_15", "q_msg_1", "q_msg_10", "NEXT", "{}");
+        try adapter.commitTransaction(tx);
+    }
+    state.deinit();
+
+    state = try store.open();
+    const reopened = state.adapter();
+    try std.testing.expectEqual(@as(u64, 16), state.nextRuntimeId());
+    try expectSearch(reopened, "halibut", 5, &.{"q_msg_10"});
+    const issues = try reopened.verify(allocator);
+    defer freeTestIssues(issues);
+    try std.testing.expectEqual(@as(usize, 0), issues.len);
+}
+
+test "lattice adapter deletes edges and ignores hashed runtime ids" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("delete-edge.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    try testPut(adapter, "q_sum_3", "Summary", "{\"text\":\"topic\"}");
+    try testPut(adapter, "q_msg_4", "Message", "{\"content\":\"one\"}");
+    try testPut(adapter, "q_msg_5", "Message", "{\"content\":\"two\"}");
+    // Hashed 16-digit all-decimal Wyhashes, leading-zero hashes, and multi-part chunk qids must not inflate nextRuntimeId.
+    try testPut(adapter, "q_asrt_9876543210123456", "Assertion", "{\"text\":\"hashed\"}");
+    try testPut(adapter, "q_card_0099", "MemoryCard", "{\"text\":\"leading zero\"}");
+    try testPut(adapter, "q_chunk_500_2", "Chunk", "{\"content\":\"chunk\"}");
+    try std.testing.expectEqual(@as(u64, 6), state.nextRuntimeId());
+
+    try testEdge(adapter, "q_edge_6", "q_sum_3", "q_msg_4", "EVIDENCED_BY", "{}");
+    try testEdge(adapter, "q_edge_7", "q_sum_3", "q_msg_5", "EVIDENCED_BY", "{}");
+    try adapter.deleteEdge("q_sum_3", "q_msg_4", "EVIDENCED_BY");
+    // Deleting a non-existent edge is a no-op.
+    try adapter.deleteEdge("q_sum_3", "q_msg_4", "EVIDENCED_BY");
+
+    const remaining = try adapter.findEdges(allocator, .{ .from_qid = "q_sum_3", .edge_type = "EVIDENCED_BY" });
+    defer adapter.freeEdges(allocator, remaining);
+    try std.testing.expectEqual(@as(usize, 1), remaining.len);
+    try std.testing.expectEqualStrings("q_msg_5", remaining[0].to_qid);
+}
+
+test "lattice adapter stems regular plurals without mangling invariable words" {
+    var store = try TestStore.init("plurals.lattice");
+    defer store.deinit();
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    try testPut(adapter, "q_msg_1", "Message", "{\"content\":\"archived memories in wooden boxes\"}");
+    try testPut(adapter, "q_msg_2", "Message", "{\"content\":\"brand new Paris status report\"}");
+    try testPut(adapter, "q_msg_3", "Message", "{\"content\":\"evening news bulletin\"}");
+
+    try expectSearch(adapter, "memory", 10, &.{"q_msg_1"});
+    try expectSearch(adapter, "memories", 10, &.{"q_msg_1"});
+    try expectSearch(adapter, "box", 10, &.{"q_msg_1"});
+    try expectSearch(adapter, "boxes", 10, &.{"q_msg_1"});
+    try expectSearch(adapter, "news", 10, &.{"q_msg_3"});
+    try expectSearch(adapter, "Paris", 10, &.{"q_msg_2"});
+    try expectSearch(adapter, "statuses", 10, &.{"q_msg_2"});
 }

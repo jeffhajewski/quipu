@@ -803,3 +803,36 @@ test "forgetting the last message that mentions an entity forgets the entity" {
     try std.testing.expect(hasIssue(issues, "entity_only_from_deleted_evidence", "q_entity_biscuit"));
 }
 
+test "forgetting verify flags transitive leaks through derived nodes and non-string tombstone fields" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.init(allocator);
+    defer harness.deinit(allocator);
+    const store = harness.adapter();
+    var scenario = Scenario.init(allocator, store);
+    defer scenario.deinit();
+
+    const remembered = try scenario.call("{{\"jsonrpc\":\"2.0\",\"id\":\"r\",\"method\":\"memory.remember\",\"params\":{{\"messages\":[{{\"role\":\"user\",\"content\":\"Secret launch codeword is ZIRCON-9821-OMEGA.\"}}],\"extract\":false}}}}", .{});
+    defer allocator.free(remembered);
+    const msg_qid = try firstMessageQid(allocator, remembered);
+    defer allocator.free(msg_qid);
+
+    // Forget the raw message first.
+    const forget_res = try scenario.call("{{\"jsonrpc\":\"2.0\",\"id\":\"f\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"selector\":{{\"qids\":[\"{s}\"]}}}}}}", .{msg_qid});
+    defer allocator.free(forget_res);
+
+    // Simulate an intermediate derived node AND a core block that both still hold the leaked text,
+    // referencing each other rather than any live raw evidence.
+    try putTestNode(store, "q_sum_leak", "Summary", "{\"text\":\"Secret launch codeword is ZIRCON-9821-OMEGA.\",\"deleted\":false}");
+    try putTestNode(store, "q_core_leak", "Core", "{\"blockKey\":\"notes\",\"text\":\"Secret launch codeword is ZIRCON-9821-OMEGA.\",\"deleted\":false}");
+    try putTestEdge(store, "q_edge_leak", "q_core_leak", "q_sum_leak", "COMPILED_FROM");
+
+    // Also simulate a tombstone retaining an unexpected numeric property.
+    try putTestNode(store, "q_msg_bad_tombstone", "Message", "{\"kind\":\"tombstone\",\"deleted\":true,\"state\":\"deleted\",\"secretPin\":9821}");
+
+    const issues = try forgetting.verify(allocator, store, .{ .leaks = true });
+    defer forgetting.freeIssues(allocator, issues);
+    try std.testing.expect(hasIssue(issues, "forgotten_text_leak", "q_core_leak"));
+    try std.testing.expect(hasIssue(issues, "forgotten_text_leak", "q_sum_leak"));
+    try std.testing.expect(hasIssue(issues, "tombstone_retains_text", "q_msg_bad_tombstone"));
+}
+

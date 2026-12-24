@@ -6,19 +6,27 @@ pub const metadata_qid = "q_schema_current";
 pub const initial_migration_qid = "q_migration_0001_initial";
 
 pub fn ensure(allocator: std.mem.Allocator, store: storage.Adapter) !void {
+    const tx = try store.beginTransaction();
+    errdefer store.rollbackTransaction(tx) catch {};
     try ensureMetadata(allocator, store);
     try ensureInitialMigration(allocator, store);
+    try store.commitTransaction(tx);
 }
 
 pub fn verify(allocator: std.mem.Allocator, store: storage.Adapter) ![]storage.VerificationIssue {
     var issues = std.ArrayList(storage.VerificationIssue).empty;
-    errdefer freeIssues(allocator, issues.items);
-    errdefer issues.deinit(allocator);
+    errdefer {
+        freeIssues(allocator, issues.items);
+        issues.deinit(allocator);
+    }
 
     if (try store.getNode(allocator, metadata_qid)) |node| {
         defer store.freeNode(allocator, node);
         if (!std.mem.eql(u8, node.label, "Schema")) {
             try appendIssue(allocator, &issues, "schema_metadata_label", "schema metadata node has the wrong label", metadata_qid);
+        }
+        if (try propertyBoolEquals(allocator, node.properties_json, "deleted", true)) {
+            try appendIssue(allocator, &issues, "schema_metadata_deleted", "schema metadata node is marked deleted", metadata_qid);
         }
         if (!try propertyIntegerEquals(allocator, node.properties_json, "schemaVersion", current_version)) {
             try appendIssue(allocator, &issues, "schema_version_mismatch", "schema metadata version does not match the runtime", metadata_qid);
@@ -35,6 +43,9 @@ pub fn verify(allocator: std.mem.Allocator, store: storage.Adapter) ![]storage.V
         if (!std.mem.eql(u8, node.label, "Migration")) {
             try appendIssue(allocator, &issues, "migration_label_invalid", "initial migration node has the wrong label", initial_migration_qid);
         }
+        if (try propertyBoolEquals(allocator, node.properties_json, "deleted", true)) {
+            try appendIssue(allocator, &issues, "migration_deleted", "initial migration node is marked deleted", initial_migration_qid);
+        }
         if (!try propertyStringEquals(allocator, node.properties_json, "status", "applied")) {
             try appendIssue(allocator, &issues, "migration_not_applied", "initial migration is not marked applied", initial_migration_qid);
         }
@@ -47,7 +58,11 @@ pub fn verify(allocator: std.mem.Allocator, store: storage.Adapter) ![]storage.V
 
 fn ensureMetadata(allocator: std.mem.Allocator, store: storage.Adapter) !void {
     if (try store.getNode(allocator, metadata_qid)) |node| {
-        store.freeNode(allocator, node);
+        defer store.freeNode(allocator, node);
+        if (!std.mem.eql(u8, node.label, "Schema")) return error.SchemaMetadataInvalid;
+        if (try propertyBoolEquals(allocator, node.properties_json, "deleted", true)) return error.SchemaMetadataInvalid;
+        const stored_version = (try readPropertyInteger(allocator, node.properties_json, "schemaVersion")) orelse return error.SchemaMetadataInvalid;
+        if (stored_version > current_version or stored_version < 1) return error.SchemaVersionMismatch;
         return;
     }
 
@@ -122,7 +137,10 @@ fn freeIssues(allocator: std.mem.Allocator, issues: []const storage.Verification
 }
 
 fn propertyStringEquals(allocator: std.mem.Allocator, properties_json: []const u8, key: []const u8, expected: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{});
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -135,8 +153,33 @@ fn propertyStringEquals(allocator: std.mem.Allocator, properties_json: []const u
     };
 }
 
+fn readPropertyInteger(allocator: std.mem.Allocator, properties_json: []const u8, key: []const u8) !?i64 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return null,
+    };
+    const value = object.get(key) orelse return null;
+    return switch (value) {
+        .integer => |integer| integer,
+        else => null,
+    };
+}
+
 fn propertyIntegerEquals(allocator: std.mem.Allocator, properties_json: []const u8, key: []const u8, expected: i64) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{});
+    const actual = (try readPropertyInteger(allocator, properties_json, key)) orelse return false;
+    return actual == expected;
+}
+
+fn propertyBoolEquals(allocator: std.mem.Allocator, properties_json: []const u8, key: []const u8, expected: bool) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -144,7 +187,7 @@ fn propertyIntegerEquals(allocator: std.mem.Allocator, properties_json: []const 
     };
     const value = object.get(key) orelse return false;
     return switch (value) {
-        .integer => |integer| integer == expected,
+        .bool => |flag| flag == expected,
         else => false,
     };
 }
@@ -191,4 +234,35 @@ test "schema verify reports missing metadata" {
     try std.testing.expectEqual(@as(usize, 2), issues.len);
     try std.testing.expectEqualStrings("schema_metadata_missing", issues[0].code);
     try std.testing.expectEqualStrings("migration_initial_missing", issues[1].code);
+}
+
+test "schema ensure rejects newer schema versions and verify flags deleted or malformed metadata" {
+    const in_memory = @import("in_memory_storage.zig");
+    var adapter_state = in_memory.InMemoryAdapter.init(std.testing.allocator);
+    defer adapter_state.deinit();
+    const adapter = adapter_state.adapter();
+
+    try adapter.putNode(.{
+        .qid = metadata_qid,
+        .label = "Schema",
+        .properties_json = "{\"kind\":\"schema_metadata\",\"schemaVersion\":99}",
+    });
+    try std.testing.expectError(error.SchemaVersionMismatch, ensure(std.testing.allocator, adapter));
+
+    try adapter.putNode(.{
+        .qid = metadata_qid,
+        .label = "Schema",
+        .properties_json = "{\"kind\":\"schema_metadata\",\"schemaVersion\":1,\"deleted\":true}",
+    });
+    try adapter.putNode(.{
+        .qid = initial_migration_qid,
+        .label = "Migration",
+        .properties_json = "{malformed",
+    });
+    const issues = try verify(std.testing.allocator, adapter);
+    defer {
+        freeIssues(std.testing.allocator, issues);
+        std.testing.allocator.free(issues);
+    }
+    try std.testing.expect(issues.len >= 2);
 }

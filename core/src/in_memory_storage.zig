@@ -42,6 +42,7 @@ const EdgeRecord = struct {
     to_qid: []u8,
     edge_type: []u8,
     properties_json: []u8,
+    deleted: bool = false,
 
     fn deinit(self: EdgeRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.qid);
@@ -85,8 +86,8 @@ pub const InMemoryAdapter = struct {
     edges_from: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
     edges_to: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
     streams: std.ArrayList(StreamRecord),
+    stream_sequences: std.StringHashMapUnmanaged(u64) = .empty,
     next_tx_id: u64 = 1,
-    next_sequence: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) InMemoryAdapter {
         return .{
@@ -119,6 +120,9 @@ pub const InMemoryAdapter = struct {
             entry.deinit(self.allocator);
         }
         self.streams.deinit(self.allocator);
+        var stream_key_it = self.stream_sequences.keyIterator();
+        while (stream_key_it.next()) |key| self.allocator.free(key.*);
+        self.stream_sequences.deinit(self.allocator);
     }
 
     fn deinitAdjacency(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(std.ArrayList(usize))) void {
@@ -156,10 +160,11 @@ pub const InMemoryAdapter = struct {
 
     fn putNode(context: *anyopaque, node: storage.Node) !void {
         const self = ctx(context);
-        const index = try buildIndex(self.allocator, node.label, node.properties_json);
-        errdefer index.deinit(self.allocator);
-        const indexed = try storage.indexedValues(self.allocator, node.properties_json);
-        errdefer storage.freeIndexedValues(self.allocator, indexed);
+        const parsed_plan = try parseNodePlan(self.allocator, node.label, node.properties_json);
+        errdefer {
+            parsed_plan.index.deinit(self.allocator);
+            storage.freeIndexedValues(self.allocator, parsed_plan.indexed);
+        }
         const owned_qid = try self.allocator.dupe(u8, node.qid);
         errdefer self.allocator.free(owned_qid);
         const owned_label = try self.allocator.dupe(u8, node.label);
@@ -171,8 +176,8 @@ pub const InMemoryAdapter = struct {
             .label = owned_label,
             .properties_json = owned_properties,
             .seq = 0,
-            .index = index,
-            .indexed = indexed,
+            .index = parsed_plan.index,
+            .indexed = parsed_plan.indexed,
         };
 
         if (self.recordFor(node.qid)) |existing| {
@@ -205,22 +210,38 @@ pub const InMemoryAdapter = struct {
 
     fn putEdge(context: *anyopaque, edge: storage.Edge) !void {
         const self = ctx(context);
+        const owned_qid = try self.allocator.dupe(u8, edge.qid);
+        var record_transferred = false;
+        errdefer if (!record_transferred) self.allocator.free(owned_qid);
+        const owned_from = try self.allocator.dupe(u8, edge.from_qid);
+        errdefer if (!record_transferred) self.allocator.free(owned_from);
+        const owned_to = try self.allocator.dupe(u8, edge.to_qid);
+        errdefer if (!record_transferred) self.allocator.free(owned_to);
+        const owned_type = try self.allocator.dupe(u8, edge.edge_type);
+        errdefer if (!record_transferred) self.allocator.free(owned_type);
+        const owned_props = try self.allocator.dupe(u8, edge.properties_json);
+        errdefer if (!record_transferred) self.allocator.free(owned_props);
+
         const new_record = EdgeRecord{
-            .qid = try self.allocator.dupe(u8, edge.qid),
-            .from_qid = try self.allocator.dupe(u8, edge.from_qid),
-            .to_qid = try self.allocator.dupe(u8, edge.to_qid),
-            .edge_type = try self.allocator.dupe(u8, edge.edge_type),
-            .properties_json = try self.allocator.dupe(u8, edge.properties_json),
+            .qid = owned_qid,
+            .from_qid = owned_from,
+            .to_qid = owned_to,
+            .edge_type = owned_type,
+            .properties_json = owned_props,
         };
+        record_transferred = true;
         errdefer new_record.deinit(self.allocator);
 
         if (self.edge_index.get(edge.qid)) |position| {
             const existing = &self.edges.items[position];
-            if (!std.mem.eql(u8, existing.from_qid, edge.from_qid) or !std.mem.eql(u8, existing.to_qid, edge.to_qid)) {
+            if (existing.deleted or !std.mem.eql(u8, existing.from_qid, edge.from_qid) or !std.mem.eql(u8, existing.to_qid, edge.to_qid)) {
                 try self.addAdjacency(&self.edges_from, edge.from_qid, position);
+                errdefer removeAdjacency(&self.edges_from, edge.from_qid, position);
                 try self.addAdjacency(&self.edges_to, edge.to_qid, position);
-                removeAdjacency(&self.edges_from, existing.from_qid, position);
-                removeAdjacency(&self.edges_to, existing.to_qid, position);
+                if (!existing.deleted) {
+                    removeAdjacency(&self.edges_from, existing.from_qid, position);
+                    removeAdjacency(&self.edges_to, existing.to_qid, position);
+                }
             }
             existing.deinit(self.allocator);
             existing.* = new_record;
@@ -237,6 +258,26 @@ pub const InMemoryAdapter = struct {
         errdefer removeAdjacency(&self.edges_from, edge.from_qid, position);
         try self.addAdjacency(&self.edges_to, edge.to_qid, position);
         self.edges.appendAssumeCapacity(new_record);
+    }
+
+    fn deleteEdge(context: *anyopaque, from_qid: []const u8, to_qid: []const u8, edge_type: []const u8) !void {
+        const self = ctx(context);
+        const list = self.edges_from.getPtr(from_qid) orelse return;
+        var idx: usize = 0;
+        while (idx < list.items.len) {
+            const pos = list.items[idx];
+            const edge = &self.edges.items[pos];
+            if (!edge.deleted and std.mem.eql(u8, edge.to_qid, to_qid) and std.mem.eql(u8, edge.edge_type, edge_type)) {
+                edge.deleted = true;
+                _ = list.orderedRemove(idx);
+                removeAdjacency(&self.edges_to, to_qid, pos);
+                if (self.edge_index.fetchRemove(edge.qid)) |kv| {
+                    self.allocator.free(kv.key);
+                }
+                continue;
+            }
+            idx += 1;
+        }
     }
 
     fn addAdjacency(self: *InMemoryAdapter, map: *std.StringHashMapUnmanaged(std.ArrayList(usize)), qid: []const u8, position: usize) !void {
@@ -280,6 +321,7 @@ pub const InMemoryAdapter = struct {
         const count = if (positions) |list| list.len else self.edges.items.len;
         for (0..count) |index| {
             const edge = self.edges.items[if (positions) |list| list[index] else index];
+            if (edge.deleted) continue;
             if (query.from_qid) |from_qid| {
                 if (!std.mem.eql(u8, edge.from_qid, from_qid)) continue;
             }
@@ -365,11 +407,9 @@ pub const InMemoryAdapter = struct {
             if (storage.indexedPropertyIndex(match.name)) |index| {
                 const value = candidate.indexed[index] orelse return false;
                 if (!std.mem.eql(u8, value, match.value)) return false;
-            } else if (!try storage.propertyStringEquals(allocator, candidate.properties_json, match.name, match.value)) {
-                return false;
             }
         }
-        return true;
+        return storage.matchesUnindexedJson(allocator, candidate.properties_json, query.where);
     }
 
     /// BM25 (k1=1.2, b=0.75) over each searchable node's index text.
@@ -497,14 +537,30 @@ pub const InMemoryAdapter = struct {
 
     fn appendStream(context: *anyopaque, stream: []const u8, payload_json: []const u8) !storage.StreamEntry {
         const self = ctx(context);
-        const sequence = self.next_sequence;
-        self.next_sequence += 1;
+        const owned_stream = try self.allocator.dupe(u8, stream);
+        var record_transferred = false;
+        errdefer if (!record_transferred) self.allocator.free(owned_stream);
+        const owned_payload = try self.allocator.dupe(u8, payload_json);
+        errdefer if (!record_transferred) self.allocator.free(owned_payload);
+
+        const seq_entry = try self.stream_sequences.getOrPut(self.allocator, stream);
+        if (!seq_entry.found_existing) {
+            seq_entry.key_ptr.* = self.allocator.dupe(u8, stream) catch |err| {
+                self.stream_sequences.removeByPtr(seq_entry.key_ptr);
+                return err;
+            };
+            seq_entry.value_ptr.* = 0;
+        }
+        const sequence = seq_entry.value_ptr.* + 1;
         const record = StreamRecord{
-            .stream = try self.allocator.dupe(u8, stream),
+            .stream = owned_stream,
             .sequence = sequence,
-            .payload_json = try self.allocator.dupe(u8, payload_json),
+            .payload_json = owned_payload,
         };
+        record_transferred = true;
+        errdefer record.deinit(self.allocator);
         try self.streams.append(self.allocator, record);
+        seq_entry.value_ptr.* = sequence;
         return .{
             .stream = record.stream,
             .sequence = record.sequence,
@@ -520,13 +576,25 @@ pub const InMemoryAdapter = struct {
         limit: usize,
     ) ![]storage.StreamEntry {
         const self = ctx(context);
+        if (limit == 0) return allocator.alloc(storage.StreamEntry, 0);
         var entries = std.ArrayList(storage.StreamEntry).empty;
+        errdefer {
+            for (entries.items) |entry| {
+                allocator.free(entry.stream);
+                allocator.free(entry.payload_json);
+            }
+            entries.deinit(allocator);
+        }
         for (self.streams.items) |entry| {
             if (std.mem.eql(u8, entry.stream, stream) and entry.sequence > after_sequence) {
+                const owned_stream = try allocator.dupe(u8, entry.stream);
+                errdefer allocator.free(owned_stream);
+                const owned_payload = try allocator.dupe(u8, entry.payload_json);
+                errdefer allocator.free(owned_payload);
                 try entries.append(allocator, .{
-                    .stream = try allocator.dupe(u8, entry.stream),
+                    .stream = owned_stream,
                     .sequence = entry.sequence,
-                    .payload_json = try allocator.dupe(u8, entry.payload_json),
+                    .payload_json = owned_payload,
                 });
                 if (entries.items.len >= limit) break;
             }
@@ -548,10 +616,13 @@ pub const InMemoryAdapter = struct {
     fn verify(context: *anyopaque, allocator: std.mem.Allocator) ![]storage.VerificationIssue {
         const self = ctx(context);
         var issues = std.ArrayList(storage.VerificationIssue).empty;
-        errdefer freeIssues(allocator, issues.items);
-        errdefer issues.deinit(allocator);
+        errdefer {
+            freeIssues(allocator, issues.items);
+            issues.deinit(allocator);
+        }
 
         for (self.edges.items) |edge| {
+            if (edge.deleted) continue;
             if (!self.nodes.contains(edge.from_qid)) {
                 try appendIssue(allocator, &issues, "missing_edge_source", "edge source node is missing", edge.qid);
             }
@@ -651,6 +722,7 @@ pub const InMemoryAdapter = struct {
     fn freeIssues(allocator: std.mem.Allocator, issues: []const storage.VerificationIssue) void {
         for (issues) |issue| {
             if (issue.qid) |qid| allocator.free(qid);
+            if (issue.relatedQid) |qid| allocator.free(qid);
         }
     }
 
@@ -659,24 +731,24 @@ pub const InMemoryAdapter = struct {
     }
 
     fn slotAllowedForLabel(label: []const u8, slot_key: []const u8) bool {
-        if (std.mem.eql(u8, label, "Fact")) return std.mem.eql(u8, slot_key, "project.package_manager") or
-            std.mem.eql(u8, slot_key, "project.repo_style") or
-            std.mem.eql(u8, slot_key, "project.constraint") or
-            std.mem.startsWith(u8, slot_key, "trip.") or
-            std.mem.startsWith(u8, slot_key, "workspace.") or
-            std.mem.startsWith(u8, slot_key, "temporal.") or
-            std.mem.startsWith(u8, slot_key, "counts.") or
-            std.mem.startsWith(u8, slot_key, "abstain.") or
-            std.mem.startsWith(u8, slot_key, "assistant.") or
-            std.mem.startsWith(u8, slot_key, "alias.") or
-            std.mem.startsWith(u8, slot_key, "scope.") or
-            std.mem.startsWith(u8, slot_key, "allergy.") or
-            std.mem.startsWith(u8, slot_key, "archive.") or
-            std.mem.startsWith(u8, slot_key, "release.");
-        if (std.mem.eql(u8, label, "Preference")) return std.mem.eql(u8, slot_key, "user.response_style") or
-            std.mem.startsWith(u8, slot_key, "pref.") or
-            std.mem.startsWith(u8, slot_key, "scope.");
-        if (std.mem.eql(u8, label, "Procedure")) return std.mem.eql(u8, slot_key, "project.test_command");
+        if (slot_key.len == 0) return false;
+        if (std.mem.eql(u8, label, "Fact")) {
+            return !std.mem.eql(u8, slot_key, "user.response_style") and
+                !std.mem.startsWith(u8, slot_key, "pref.") and
+                !std.mem.eql(u8, slot_key, "project.test_command") and
+                !std.mem.startsWith(u8, slot_key, "procedure.");
+        }
+        if (std.mem.eql(u8, label, "Preference")) {
+            return !std.mem.startsWith(u8, slot_key, "project.") and
+                !std.mem.startsWith(u8, slot_key, "procedure.");
+        }
+        if (std.mem.eql(u8, label, "Procedure")) {
+            return !std.mem.eql(u8, slot_key, "user.response_style") and
+                !std.mem.startsWith(u8, slot_key, "pref.") and
+                !std.mem.eql(u8, slot_key, "project.package_manager") and
+                !std.mem.eql(u8, slot_key, "project.repo_style") and
+                !std.mem.eql(u8, slot_key, "project.constraint");
+        }
         return false;
     }
 
@@ -718,6 +790,7 @@ pub const InMemoryAdapter = struct {
         .put_node = putNode,
         .get_node = getNode,
         .put_edge = putEdge,
+        .delete_edge = deleteEdge,
         .find_edges = findEdges,
         .find_nodes = findNodes,
         .full_text_search = fullTextSearch,
@@ -744,28 +817,69 @@ fn isExcludedSearchLabel(label: []const u8) bool {
     return false;
 }
 
-/// Index text is `searchText` ?? `content` ?? `text` ?? `name` from the
-/// properties JSON; nodes with `searchable:false` and excluded labels get none.
-fn buildIndex(allocator: std.mem.Allocator, label: []const u8, properties_json: []const u8) !IndexedText {
-    if (isExcludedSearchLabel(label)) return .{};
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch return .{};
+const ParsedNodePlan = struct {
+    index: IndexedText = .{},
+    indexed: storage.IndexedValues = @splat(null),
+};
+
+/// Single-pass parse of `properties_json` for both indexed equality fields and
+/// full-text BM25 terms, matching `LatticeAdapter.searchTextFor` semantics.
+fn parseNodePlan(allocator: std.mem.Allocator, label: []const u8, properties_json: []const u8) !ParsedNodePlan {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{},
+    };
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
         else => return .{},
     };
+    const indexed = try storage.indexedValuesFromObject(allocator, object);
+    errdefer storage.freeIndexedValues(allocator, indexed);
+    const index = try buildIndexFromObject(allocator, label, object);
+    return .{ .index = index, .indexed = indexed };
+}
+
+fn isBlankText(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
+fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object: std.json.ObjectMap) !IndexedText {
+    if (isExcludedSearchLabel(label)) return .{};
+    if (object.get("deleted")) |value| {
+        if (value == .bool and value.bool) return .{};
+    }
     if (object.get("searchable")) |value| {
-        switch (value) {
-            .bool => |searchable| if (!searchable) return .{},
-            else => {},
-        }
+        if (value == .bool and !value.bool) return .{};
     }
     const fields = [_][]const u8{ "searchText", "content", "text", "name" };
     for (fields) |field| {
         const value = object.get(field) orelse continue;
         switch (value) {
-            .string => |text| return tokenize(allocator, text),
+            .string => |text| {
+                if (isBlankText(text)) continue;
+                return tokenize(allocator, text);
+            },
             else => continue,
+        }
+    }
+    if (object.get("canonicalName")) |cn_val| {
+        if (cn_val == .string and !isBlankText(cn_val.string)) {
+            var writer: std.Io.Writer.Allocating = .init(allocator);
+            defer writer.deinit();
+            try writer.writer.writeAll(cn_val.string);
+            if (object.get("aliases")) |aliases_val| {
+                switch (aliases_val) {
+                    .array => |arr| for (arr.items) |item| {
+                        if (item == .string and !isBlankText(item.string)) {
+                            try writer.writer.print("\n{s}", .{item.string});
+                        }
+                    },
+                    .string => |s| if (!isBlankText(s)) try writer.writer.print("\n{s}", .{s}),
+                    else => {},
+                }
+            }
+            return tokenize(allocator, writer.written());
         }
     }
     return .{};
@@ -802,14 +916,19 @@ fn tokenize(allocator: std.mem.Allocator, text: []const u8) !IndexedText {
     return .{ .buffer = buffer, .terms = try terms.toOwnedSlice(allocator) };
 }
 
-/// Drops stopwords and folds simple plurals ("responses" -> "response").
-fn appendTerm(allocator: std.mem.Allocator, terms: *std.ArrayList([]const u8), token: []const u8) !void {
+/// Drops stopwords and folds regular plurals in place ("responses" -> "response",
+/// "memories" -> "memory", without corrupting "news", "paris", "status").
+fn appendTerm(allocator: std.mem.Allocator, terms: *std.ArrayList([]const u8), token: []u8) !void {
     if (isStopWord(token)) return;
-    var term = token;
-    if (term.len > 3 and term[term.len - 1] == 's' and term[term.len - 2] != 's') {
-        term = term[0 .. term.len - 1];
+    if (token.len <= 64) {
+        var norm_buf: [65]u8 = undefined;
+        const norm = storage.normalizeSearchTerm(token, &norm_buf);
+        if (isStopWord(norm)) return;
+        @memcpy(token[0..norm.len], norm);
+        try terms.append(allocator, token[0..norm.len]);
+        return;
     }
-    try terms.append(allocator, term);
+    try terms.append(allocator, token);
 }
 
 fn isTokenByte(byte: u8) bool {
@@ -1076,4 +1195,39 @@ fn freeVerificationIssues(allocator: std.mem.Allocator, issues: []const storage.
 fn freeTestHits(hits: []const storage.SearchHit) void {
     for (hits) |hit| std.testing.allocator.free(hit.qid);
     std.testing.allocator.free(hits);
+}
+
+test "in-memory adapter deletes edges, stems plurals, and sequences streams independently" {
+    const allocator = std.testing.allocator;
+    var adapter_state = InMemoryAdapter.init(allocator);
+    defer adapter_state.deinit();
+    const adapter = adapter_state.adapter();
+
+    try adapter.putNode(.{ .qid = "q_sum_1", .label = "Summary", .properties_json = "{\"text\":\"archived memories in boxes\"}" });
+    try adapter.putNode(.{ .qid = "q_msg_2", .label = "Message", .properties_json = "{\"content\":\"brand new Paris status\"}" });
+    try adapter.putNode(.{ .qid = "q_msg_3", .label = "Message", .properties_json = "{\"content\":\"evening news\"}" });
+
+    try adapter.putEdge(.{ .qid = "q_edge_1", .from_qid = "q_sum_1", .to_qid = "q_msg_2", .edge_type = "EVIDENCED_BY", .properties_json = "{}" });
+    try adapter.putEdge(.{ .qid = "q_edge_2", .from_qid = "q_sum_1", .to_qid = "q_msg_3", .edge_type = "EVIDENCED_BY", .properties_json = "{}" });
+    try adapter.deleteEdge("q_sum_1", "q_msg_2", "EVIDENCED_BY");
+
+    const edges = try adapter.findEdges(allocator, .{ .from_qid = "q_sum_1", .edge_type = "EVIDENCED_BY" });
+    defer adapter.freeEdges(allocator, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("q_msg_3", edges[0].to_qid);
+
+    for ([_][]const u8{ "memory", "box" }) |term| {
+        const hits = try adapter.fullTextSearch(allocator, .{ .text = term, .limit = 10 });
+        defer freeTestHits(hits);
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("q_sum_1", hits[0].qid);
+    }
+    const news_hits = try adapter.fullTextSearch(allocator, .{ .text = "news", .limit = 10 });
+    defer freeTestHits(news_hits);
+    try std.testing.expectEqual(@as(usize, 1), news_hits.len);
+    try std.testing.expectEqualStrings("q_msg_3", news_hits[0].qid);
+
+    try std.testing.expectEqual(@as(u64, 1), (try adapter.appendStream("s.a", "{}")).sequence);
+    try std.testing.expectEqual(@as(u64, 1), (try adapter.appendStream("s.b", "{}")).sequence);
+    try std.testing.expectEqual(@as(u64, 2), (try adapter.appendStream("s.a", "{}")).sequence);
 }

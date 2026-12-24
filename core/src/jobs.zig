@@ -38,8 +38,11 @@ const JobView = struct {
     job_type: []const u8,
     stream_name: []const u8,
     stream_sequence: u64,
+    status: []const u8,
     attempts: u32,
     max_attempts: u32,
+    started_at_ms: ?i64,
+    error_json: ?[]const u8,
     payload_hash: []const u8,
     payload_bytes: usize,
     payload_json: ?[]const u8,
@@ -52,8 +55,12 @@ pub fn materializeDefaultStreams(
 ) ![]MaterializeSummary {
     var summaries = std.ArrayList(MaterializeSummary).empty;
     errdefer summaries.deinit(allocator);
-    for (streams.materialized_streams) |spec| {
-        try summaries.append(allocator, try materializeStream(allocator, store, spec.name, spec.worker_kind, options));
+    for (streams.worker_streams) |spec| {
+        const summary = if (options.after_sequence == 0)
+            try catchUpStream(allocator, store, spec.name, spec.worker_kind, options.max_attempts)
+        else
+            try materializeStream(allocator, store, spec.name, spec.worker_kind, options);
+        try summaries.append(allocator, summary);
     }
     return summaries.toOwnedSlice(allocator);
 }
@@ -67,9 +74,148 @@ pub fn materializeNamedStreams(
     var summaries = std.ArrayList(MaterializeSummary).empty;
     errdefer summaries.deinit(allocator);
     for (names) |name| {
-        try summaries.append(allocator, try materializeStream(allocator, store, name, streams.workerKindForStream(name), options));
+        const worker_kind = streams.workerKindForStream(name);
+        const summary = if (options.after_sequence == 0 and options.limit == 1000)
+            try catchUpStream(allocator, store, name, worker_kind, options.max_attempts)
+        else
+            try materializeStream(allocator, store, name, worker_kind, options);
+        try summaries.append(allocator, summary);
     }
     return summaries.toOwnedSlice(allocator);
+}
+
+/// Materializes a single already-published stream entry into a `Job` node
+/// without re-reading the stream (safe inside an uncommitted write transaction).
+/// Returns true if the job node was created, false if it already existed.
+pub fn materializeEntry(
+    allocator: std.mem.Allocator,
+    store: storage.Adapter,
+    entry: storage.StreamEntry,
+    worker_kind: []const u8,
+    max_attempts: u32,
+) !bool {
+    const qid = try jobQid(allocator, entry.stream, entry.sequence, worker_kind);
+    defer allocator.free(qid);
+    if (try store.getNode(allocator, qid)) |node| {
+        store.freeNode(allocator, node);
+        return false;
+    }
+
+    const payload_hash = try payloadHash(allocator, entry.payload_json);
+    defer allocator.free(payload_hash);
+    const props = try stringifyAlloc(allocator, .{
+        .kind = "job",
+        .qtype = "job",
+        .jobType = worker_kind,
+        .streamName = entry.stream,
+        .streamSequence = entry.sequence,
+        .status = "pending",
+        .attempts = @as(u32, 0),
+        .maxAttempts = max_attempts,
+        .leaseOwner = @as(?[]const u8, null),
+        .leaseUntilMs = @as(?i64, null),
+        .startedAtMs = @as(?i64, null),
+        .completedAtMs = @as(?i64, null),
+        .errorJson = @as(?[]const u8, null),
+        .payloadHash = payload_hash,
+        .payloadBytes = entry.payload_json.len,
+        .payloadInlined = false,
+        .payloadJson = @as(?[]const u8, null),
+        .deleted = false,
+    });
+    defer allocator.free(props);
+    try store.putNode(.{
+        .qid = qid,
+        .label = "Job",
+        .properties_json = props,
+    });
+    return true;
+}
+
+/// Pages from the saved per-(stream, worker_kind) high-water cursor to the end
+/// of the stream so streams longer than 1,000 records never stall.
+pub fn catchUpStream(
+    allocator: std.mem.Allocator,
+    store: storage.Adapter,
+    stream: []const u8,
+    worker_kind: []const u8,
+    max_attempts: u32,
+) !MaterializeSummary {
+    const cursor_qid = try streamCursorQid(allocator, stream, worker_kind);
+    defer allocator.free(cursor_qid);
+    var cursor = try readStreamCursor(allocator, store, cursor_qid);
+
+    var total = MaterializeSummary{
+        .stream = stream,
+        .workerKind = worker_kind,
+        .readCount = 0,
+        .createdCount = 0,
+        .existingCount = 0,
+        .lastSequence = cursor,
+    };
+    const page_size: usize = 1000;
+    while (true) {
+        const page = try materializeStream(allocator, store, stream, worker_kind, .{
+            .after_sequence = cursor,
+            .limit = page_size,
+            .max_attempts = max_attempts,
+        });
+        total.readCount += page.readCount;
+        total.createdCount += page.createdCount;
+        total.existingCount += page.existingCount;
+        total.lastSequence = @max(total.lastSequence, page.lastSequence);
+        if (page.readCount == 0 or page.lastSequence <= cursor) break;
+        cursor = page.lastSequence;
+        try writeStreamCursor(allocator, store, cursor_qid, stream, worker_kind, cursor);
+        if (page.readCount < page_size) break;
+    }
+    return total;
+}
+
+fn streamCursorQid(allocator: std.mem.Allocator, stream: []const u8, worker_kind: []const u8) ![]u8 {
+    const key = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ stream, worker_kind });
+    defer allocator.free(key);
+    const hash = std.hash.Wyhash.hash(3, key);
+    return std.fmt.allocPrint(allocator, "q_idem_cursor_{x}", .{hash});
+}
+
+fn readStreamCursor(allocator: std.mem.Allocator, store: storage.Adapter, cursor_qid: []const u8) !u64 {
+    const node = (try store.getNode(allocator, cursor_qid)) orelse return 0;
+    defer store.freeNode(allocator, node);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, node.properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return 0,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return 0,
+    };
+    const seq = switch (object.get("lastSequence") orelse return 0) {
+        .integer => |i| std.math.cast(u64, i) orelse 0,
+        else => 0,
+    };
+    return seq;
+}
+
+fn writeStreamCursor(
+    allocator: std.mem.Allocator,
+    store: storage.Adapter,
+    cursor_qid: []const u8,
+    stream: []const u8,
+    worker_kind: []const u8,
+    last_sequence: u64,
+) !void {
+    const props = try stringifyAlloc(allocator, .{
+        .kind = "stream_cursor",
+        .streamName = stream,
+        .workerKind = worker_kind,
+        .lastSequence = last_sequence,
+        .searchable = false,
+        .deleted = false,
+    });
+    defer allocator.free(props);
+    try store.putNode(.{ .qid = cursor_qid, .label = "Idempotency", .properties_json = props });
 }
 
 pub fn materializeStream(
@@ -91,59 +237,17 @@ pub fn materializeStream(
         .lastSequence = options.after_sequence,
     };
 
+    const tx = try store.beginTransaction();
+    errdefer store.rollbackTransaction(tx) catch {};
     for (entries) |entry| {
         summary.lastSequence = @max(summary.lastSequence, entry.sequence);
-        const qid = try jobQid(allocator, entry.stream, entry.sequence, worker_kind);
-        defer allocator.free(qid);
-        if (try store.getNode(allocator, qid)) |node| {
-            store.freeNode(allocator, node);
+        if (try materializeEntry(allocator, store, entry, worker_kind, options.max_attempts)) {
+            summary.createdCount += 1;
+        } else {
             summary.existingCount += 1;
-            continue;
         }
-
-        const payload_hash = try payloadHash(allocator, entry.payload_json);
-        defer allocator.free(payload_hash);
-        const props = try stringifyAlloc(allocator, .{
-            .kind = "job",
-            .qtype = "job",
-            .jobType = worker_kind,
-            .worker_kind = worker_kind,
-            .streamName = entry.stream,
-            .stream_name = entry.stream,
-            .streamSequence = entry.sequence,
-            .stream_sequence = entry.sequence,
-            .status = "pending",
-            .attempts = @as(u32, 0),
-            .maxAttempts = options.max_attempts,
-            .max_attempts = options.max_attempts,
-            .leaseOwner = @as(?[]const u8, null),
-            .lease_owner = @as(?[]const u8, null),
-            .leaseUntilMs = @as(?i64, null),
-            .lease_until_ms = @as(?i64, null),
-            .startedAtMs = @as(?i64, null),
-            .started_at_ms = @as(?i64, null),
-            .completedAtMs = @as(?i64, null),
-            .completed_at_ms = @as(?i64, null),
-            .errorJson = @as(?[]const u8, null),
-            .error_json = @as(?[]const u8, null),
-            .payloadHash = payload_hash,
-            .payload_hash = payload_hash,
-            .payloadBytes = entry.payload_json.len,
-            .payload_bytes = entry.payload_json.len,
-            .payloadInlined = false,
-            .payload_inlined = false,
-            .payloadJson = @as(?[]const u8, null),
-            .payload_json = @as(?[]const u8, null),
-            .deleted = false,
-        });
-        defer allocator.free(props);
-        try store.putNode(.{
-            .qid = qid,
-            .label = "Job",
-            .properties_json = props,
-        });
-        summary.createdCount += 1;
     }
+    try store.commitTransaction(tx);
 
     return summary;
 }
@@ -156,28 +260,41 @@ pub fn jobQid(allocator: std.mem.Allocator, stream: []const u8, sequence: u64, w
 }
 
 /// Leases up to `options.limit` pending jobs of `options.worker_kind`, oldest
-/// first. The status index pages through pending jobs only, however many
-/// finished jobs the store holds.
+/// first. Both `status` and `jobType` are indexed, so leasing touches only
+/// matching pending jobs.
 pub fn leasePendingJobs(allocator: std.mem.Allocator, store: storage.Adapter, options: LeaseOptions) ![]LeaseResult {
     var leased = std.ArrayList(LeaseResult).empty;
     errdefer {
         freeLeaseResultItems(allocator, leased.items);
         leased.deinit(allocator);
     }
+    if (options.limit == 0) return leased.toOwnedSlice(allocator);
 
-    var pending = store.iterateNodes(allocator, .{ .label = "Job", .where = &.{.{ .name = "status", .value = "pending" }} });
+    const tx = try store.beginTransaction();
+    errdefer store.rollbackTransaction(tx) catch {};
+
+    const where = [_]storage.PropertyMatch{
+        .{ .name = "jobType", .value = options.worker_kind },
+        .{ .name = "status", .value = "pending" },
+    };
+    var pending = store.iterateNodes(allocator, .{ .label = "Job", .where = &where });
     defer pending.deinit();
     while (try pending.next()) |qid| {
         if (leased.items.len >= options.limit) break;
         const node = (try store.getNode(allocator, qid)) orelse continue;
         defer store.freeNode(allocator, node);
         if (!std.mem.eql(u8, node.label, "Job")) continue;
-        if (!try propertyEquals(allocator, node.properties_json, "status", "pending")) continue;
-        if (!try propertyEquals(allocator, node.properties_json, "jobType", options.worker_kind)) continue;
 
-        const view = try readJobView(allocator, node.properties_json);
+        const view = readJobView(allocator, node.properties_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
         defer freeJobView(allocator, view);
-        const lease_until = options.now_ms + options.ttl_ms;
+        if (!std.mem.eql(u8, view.status, "pending")) continue;
+        if (!std.mem.eql(u8, view.job_type, options.worker_kind)) continue;
+
+        const ttl = @max(options.ttl_ms, 1);
+        const lease_until = options.now_ms +| ttl;
         try writeJobState(allocator, store, node.qid, view, .{
             .status = "leased",
             .attempts = view.attempts,
@@ -185,17 +302,26 @@ pub fn leasePendingJobs(allocator: std.mem.Allocator, store: storage.Adapter, op
             .lease_until_ms = lease_until,
             .started_at_ms = options.now_ms,
             .completed_at_ms = null,
-            .error_json = null,
+            .error_json = view.error_json,
         });
+        const owned_qid = try allocator.dupe(u8, node.qid);
+        errdefer allocator.free(owned_qid);
+        const owned_kind = try allocator.dupe(u8, view.job_type);
+        errdefer allocator.free(owned_kind);
+        const owned_stream = try allocator.dupe(u8, view.stream_name);
+        errdefer allocator.free(owned_stream);
+        const owned_owner = try allocator.dupe(u8, options.owner);
+        errdefer allocator.free(owned_owner);
         try leased.append(allocator, .{
-            .qid = try allocator.dupe(u8, node.qid),
-            .workerKind = try allocator.dupe(u8, view.job_type),
-            .stream = try allocator.dupe(u8, view.stream_name),
+            .qid = owned_qid,
+            .workerKind = owned_kind,
+            .stream = owned_stream,
             .sequence = view.stream_sequence,
-            .leaseOwner = try allocator.dupe(u8, options.owner),
+            .leaseOwner = owned_owner,
             .leaseUntilMs = lease_until,
         });
     }
+    try store.commitTransaction(tx);
 
     return leased.toOwnedSlice(allocator);
 }
@@ -208,14 +334,17 @@ pub fn completeJob(allocator: std.mem.Allocator, store: storage.Adapter, qid: []
 pub fn completeJobWithResult(allocator: std.mem.Allocator, store: storage.Adapter, qid: []const u8, now_ms: i64, result_json: ?[]const u8) !void {
     const node = (try store.getNode(allocator, qid)) orelse return error.NotFound;
     defer store.freeNode(allocator, node);
+    if (!std.mem.eql(u8, node.label, "Job")) return error.InvalidJob;
     const view = try readJobView(allocator, node.properties_json);
     defer freeJobView(allocator, view);
+    if (std.mem.eql(u8, view.status, "succeeded")) return;
+    if (std.mem.eql(u8, view.status, "deadlettered")) return error.InvalidJob;
     try writeJobState(allocator, store, node.qid, view, .{
         .status = "succeeded",
         .attempts = view.attempts,
         .lease_owner = null,
         .lease_until_ms = null,
-        .started_at_ms = null,
+        .started_at_ms = view.started_at_ms,
         .completed_at_ms = now_ms,
         .error_json = null,
         .result_json = result_json,
@@ -225,17 +354,23 @@ pub fn completeJobWithResult(allocator: std.mem.Allocator, store: storage.Adapte
 pub fn failJob(allocator: std.mem.Allocator, store: storage.Adapter, qid: []const u8, error_json: []const u8, now_ms: i64) ![]const u8 {
     const node = (try store.getNode(allocator, qid)) orelse return error.NotFound;
     defer store.freeNode(allocator, node);
+    if (!std.mem.eql(u8, node.label, "Job")) return error.InvalidJob;
     const view = try readJobView(allocator, node.properties_json);
     defer freeJobView(allocator, view);
-    const attempts = view.attempts + 1;
+    if (std.mem.eql(u8, view.status, "succeeded")) return "succeeded";
+    if (std.mem.eql(u8, view.status, "deadlettered")) return "deadlettered";
+    const attempts = view.attempts +| 1;
     const deadletter = attempts >= view.max_attempts;
     const status: []const u8 = if (deadletter) "deadlettered" else "pending";
+
+    const tx = try store.beginTransaction();
+    errdefer store.rollbackTransaction(tx) catch {};
     try writeJobState(allocator, store, node.qid, view, .{
         .status = status,
         .attempts = attempts,
         .lease_owner = null,
         .lease_until_ms = null,
-        .started_at_ms = null,
+        .started_at_ms = if (deadletter) view.started_at_ms else null,
         .completed_at_ms = if (deadletter) now_ms else null,
         .error_json = error_json,
     });
@@ -251,6 +386,7 @@ pub fn failJob(allocator: std.mem.Allocator, store: storage.Adapter, qid: []cons
         defer allocator.free(payload);
         _ = try store.appendStream(streams.deadletter, payload);
     }
+    try store.commitTransaction(tx);
     return status;
 }
 
@@ -260,9 +396,13 @@ pub fn failJob(allocator: std.mem.Allocator, store: storage.Adapter, qid: []cons
 pub fn releaseLease(allocator: std.mem.Allocator, store: storage.Adapter, qid: []const u8) !void {
     const node = (try store.getNode(allocator, qid)) orelse return;
     defer store.freeNode(allocator, node);
-    if (!try propertyEquals(allocator, node.properties_json, "status", "leased")) return;
-    const view = try readJobView(allocator, node.properties_json);
+    if (!std.mem.eql(u8, node.label, "Job")) return;
+    const view = readJobView(allocator, node.properties_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     defer freeJobView(allocator, view);
+    if (!std.mem.eql(u8, view.status, "leased")) return;
     try writeJobState(allocator, store, node.qid, view, .{
         .status = "pending",
         .attempts = view.attempts,
@@ -270,7 +410,7 @@ pub fn releaseLease(allocator: std.mem.Allocator, store: storage.Adapter, qid: [
         .lease_until_ms = null,
         .started_at_ms = null,
         .completed_at_ms = null,
-        .error_json = null,
+        .error_json = view.error_json,
     });
 }
 
@@ -365,21 +505,74 @@ const JobStateUpdate = struct {
 };
 
 fn readJobView(allocator: std.mem.Allocator, properties_json: []const u8) !JobView {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidJob,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.InvalidJob,
+    };
+
+    const job_type_raw = objectString(object, "jobType") orelse return error.InvalidJob;
+    const stream_name_raw = objectString(object, "streamName") orelse return error.InvalidJob;
+    const status_raw = objectString(object, "status") orelse return error.InvalidJob;
+    const payload_hash_raw = objectString(object, "payloadHash") orelse return error.InvalidJob;
+
+    const stream_sequence = std.math.cast(u64, objectInt(object, "streamSequence") orelse return error.InvalidJob) orelse return error.InvalidJob;
+    const attempts = std.math.cast(u32, objectInt(object, "attempts") orelse return error.InvalidJob) orelse return error.InvalidJob;
+    const max_attempts = std.math.cast(u32, objectInt(object, "maxAttempts") orelse return error.InvalidJob) orelse return error.InvalidJob;
+    const payload_bytes = std.math.cast(usize, objectInt(object, "payloadBytes") orelse return error.InvalidJob) orelse return error.InvalidJob;
+    const started_at_ms = objectInt(object, "startedAtMs");
+
+    const job_type = try allocator.dupe(u8, job_type_raw);
+    errdefer allocator.free(job_type);
+    const stream_name = try allocator.dupe(u8, stream_name_raw);
+    errdefer allocator.free(stream_name);
+    const status = try allocator.dupe(u8, status_raw);
+    errdefer allocator.free(status);
+    const payload_hash = try allocator.dupe(u8, payload_hash_raw);
+    errdefer allocator.free(payload_hash);
+    const error_json = if (objectString(object, "errorJson")) |raw| try allocator.dupe(u8, raw) else null;
+    errdefer if (error_json) |v| allocator.free(v);
+    const payload_json = if (objectString(object, "payloadJson")) |raw| try allocator.dupe(u8, raw) else null;
+    errdefer if (payload_json) |v| allocator.free(v);
+
     return .{
-        .job_type = try readPropertyString(allocator, properties_json, "jobType"),
-        .stream_name = try readPropertyString(allocator, properties_json, "streamName"),
-        .stream_sequence = @intCast(try readPropertyInt(allocator, properties_json, "streamSequence")),
-        .attempts = @intCast(try readPropertyInt(allocator, properties_json, "attempts")),
-        .max_attempts = @intCast(try readPropertyInt(allocator, properties_json, "maxAttempts")),
-        .payload_hash = try readPropertyString(allocator, properties_json, "payloadHash"),
-        .payload_bytes = @intCast(try readPropertyInt(allocator, properties_json, "payloadBytes")),
-        .payload_json = try readOptionalPropertyString(allocator, properties_json, "payloadJson"),
+        .job_type = job_type,
+        .stream_name = stream_name,
+        .stream_sequence = stream_sequence,
+        .status = status,
+        .attempts = attempts,
+        .max_attempts = max_attempts,
+        .started_at_ms = started_at_ms,
+        .error_json = error_json,
+        .payload_hash = payload_hash,
+        .payload_bytes = payload_bytes,
+        .payload_json = payload_json,
+    };
+}
+
+fn objectString(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    return switch (object.get(key) orelse return null) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn objectInt(object: std.json.ObjectMap, key: []const u8) ?i64 {
+    return switch (object.get(key) orelse return null) {
+        .integer => |i| i,
+        else => null,
     };
 }
 
 fn freeJobView(allocator: std.mem.Allocator, view: JobView) void {
     allocator.free(view.job_type);
     allocator.free(view.stream_name);
+    allocator.free(view.status);
+    if (view.error_json) |err_json| allocator.free(err_json);
     allocator.free(view.payload_hash);
     if (view.payload_json) |payload_json| allocator.free(payload_json);
 }
@@ -389,35 +582,21 @@ fn writeJobState(allocator: std.mem.Allocator, store: storage.Adapter, qid: []co
         .kind = "job",
         .qtype = "job",
         .jobType = view.job_type,
-        .worker_kind = view.job_type,
         .streamName = view.stream_name,
-        .stream_name = view.stream_name,
         .streamSequence = view.stream_sequence,
-        .stream_sequence = view.stream_sequence,
         .status = update.status,
         .attempts = update.attempts,
         .maxAttempts = view.max_attempts,
-        .max_attempts = view.max_attempts,
         .leaseOwner = update.lease_owner,
-        .lease_owner = update.lease_owner,
         .leaseUntilMs = update.lease_until_ms,
-        .lease_until_ms = update.lease_until_ms,
         .startedAtMs = update.started_at_ms,
-        .started_at_ms = update.started_at_ms,
         .completedAtMs = update.completed_at_ms,
-        .completed_at_ms = update.completed_at_ms,
         .errorJson = update.error_json,
-        .error_json = update.error_json,
         .resultJson = update.result_json,
-        .result_json = update.result_json,
         .payloadHash = view.payload_hash,
-        .payload_hash = view.payload_hash,
         .payloadBytes = view.payload_bytes,
-        .payload_bytes = view.payload_bytes,
         .payloadInlined = view.payload_json != null,
-        .payload_inlined = view.payload_json != null,
         .payloadJson = view.payload_json,
-        .payload_json = view.payload_json,
         .deleted = false,
     });
     defer allocator.free(props);
@@ -594,4 +773,45 @@ fn expectJob(store: storage.Adapter, qid: []const u8, first: []const u8, second:
     errdefer std.debug.print("job {s}: {s}\n", .{ qid, node.properties_json });
     try std.testing.expect(std.mem.indexOf(u8, node.properties_json, first) != null);
     try std.testing.expect(std.mem.indexOf(u8, node.properties_json, second) != null);
+}
+
+test "materializeDefaultStreams catches up past 1000 entries and skips audit streams" {
+    const in_memory = @import("in_memory_storage.zig");
+    var adapter_state = in_memory.InMemoryAdapter.init(std.testing.allocator);
+    defer adapter_state.deinit();
+    const store = adapter_state.adapter();
+
+    for (0..1050) |i| {
+        var buf: [64]u8 = undefined;
+        const payload = try std.fmt.bufPrint(&buf, "{{\"turnQid\":\"q_turn_{d}\"}}", .{i + 1});
+        _ = try store.appendStream(streams.extract_requested, payload);
+    }
+    _ = try store.appendStream(streams.retrieval_logged, "{\"retrievalId\":\"q_retr_1\"}");
+    _ = try store.appendStream(streams.audit, "{\"method\":\"memory.remember\"}");
+
+    const first = try materializeDefaultStreams(std.testing.allocator, store, .{});
+    defer std.testing.allocator.free(first);
+    var first_created: usize = 0;
+    for (first) |s| first_created += s.createdCount;
+    try std.testing.expectEqual(@as(usize, 1050), first_created);
+
+    // Subsequent run uses the persisted cursor and re-reads 0 already-processed entries.
+    const second = try materializeDefaultStreams(std.testing.allocator, store, .{});
+    defer std.testing.allocator.free(second);
+    var second_read: usize = 0;
+    var second_created: usize = 0;
+    for (second) |s| {
+        second_read += s.readCount;
+        second_created += s.createdCount;
+    }
+    try std.testing.expectEqual(@as(usize, 0), second_read);
+    try std.testing.expectEqual(@as(usize, 0), second_created);
+
+    // Log streams were not turned into unconsumable pending jobs.
+    const log_page = try store.findNodes(std.testing.allocator, .{
+        .label = "Job",
+        .where = &.{.{ .name = "jobType", .value = "retrieval_log" }},
+    });
+    defer store.freeNodePage(std.testing.allocator, log_page);
+    try std.testing.expectEqual(@as(usize, 0), log_page.qids.len);
 }
