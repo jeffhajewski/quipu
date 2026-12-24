@@ -45,18 +45,27 @@ Acceptance:
 - Opening an old DB applies or rejects migrations deterministically.
 - Verification explains every invariant failure with qid/context.
 
-### 3. Packaging and Installation
+### 3. Packaging and Installation (Deferred Until Post-Dev Release Readiness)
 
-Status: source installer exists; release artifacts are not complete.
+Status: Quipu is currently in active dev-release development; source builds use
+Zig `0.16.0` and a local `liblattice 0.18.0` build. CI/CD release automation and
+package publishing are intentionally deferred until runtime, daemon, and memory
+quality milestones settle.
 
-Remaining:
+Tracked for release CI/CD setup:
 
-- Build signed/notarized release binaries for macOS, Linux, and Windows.
-- Publish npm package `@quipu/memory`.
-- Publish Python package `quipu-memory`.
-- Harden `scripts/install.sh` around checksums, versions, shell portability, and
-  upgrade behavior.
-- Add example apps for CLI, Node, Python, MCP hosts, and local model setups.
+- Add `.github/workflows/release.yml` to build and sign/notarize prebuilt
+  `quipu` binaries for macOS (arm64/x86_64), Linux (x86_64/aarch64), and
+  Windows, statically linking or bundling `liblattice 0.18.0` so end-users do
+  not need Zig `0.16.0`, `lattice.h`, or system `liblattice` installed.
+- Update `scripts/install.sh` (and add a Homebrew formula) to download
+  checksum-verified prebuilt release binaries by default, keeping source build
+  as a `--from-source` fallback.
+- Publish `@quipu/memory` and `@quipu/mcp` (removing `"private": true` in
+  `mcp/package.json`) to npm, and `quipu-memory` to PyPI, with automatic
+  prebuilt binary discovery/download when `quipu` is not already on `PATH`.
+- Add end-to-end release smoke tests verifying `npx @quipu/mcp`,
+  `pip install quipu-memory`, and `npm install @quipu/memory` on clean runners.
 
 Acceptance:
 

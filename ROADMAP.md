@@ -14,3 +14,4 @@ Quipu both plug-and-play and SOTA-quality.
 - M7: Eval harness
 - M8: MCP and public preview
 - M9: Publication-quality experiments
+- M10: Release CI/CD, prebuilt binaries (with bundled `liblattice`), and npm/PyPI package publishing (see `docs/implementation-plan.md` §3)
