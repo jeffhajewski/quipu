@@ -140,7 +140,7 @@ pub fn parseVerdict(allocator: std.mem.Allocator, reply: []const u8) !std.json.P
 
 fn parseObject(allocator: std.mem.Allocator, reply: []const u8) !std.json.Parsed(std.json.Value) {
     const text = fact_extraction.stripCodeFence(reply);
-    const options: std.json.ParseOptions = .{ .allocate = .alloc_always };
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, options) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
         const repaired = try fact_extraction.repairBackslashes(allocator, text);
@@ -275,6 +275,8 @@ fn valuesDiffer(old_fact: []const u8, new_fact: []const u8, old_value: []const u
 pub const Verdict = struct {
     same_thing: bool = false,
     replaced: bool = false,
+    earlier_thing: ?[]const u8 = null,
+    later_thing: ?[]const u8 = null,
     earlier_value: ?[]const u8 = null,
     later_value: ?[]const u8 = null,
 };
@@ -289,6 +291,8 @@ pub fn verdictOf(payload: std.json.Value) Verdict {
     return .{
         .same_thing = boolOf(object.get("sameThing")),
         .replaced = boolOf(object.get("replaced")),
+        .earlier_thing = valueOf(object.get("earlierThing")),
+        .later_thing = valueOf(object.get("laterThing")),
         .earlier_value = valueOf(object.get("earlierValue")),
         .later_value = valueOf(object.get("laterValue")),
     };
@@ -296,23 +300,26 @@ pub fn verdictOf(payload: std.json.Value) Verdict {
 
 /// Longest value, in words, that still reads as a value and not a sentence.
 const max_value_words = 6;
-/// Share of the surrounding words two non-numeric facts must have in common.
-const min_frame_overlap = 0.6;
+/// Share of the surrounding non-boilerplate words two non-numeric facts must
+/// have in common when `earlierThing` / `laterThing` are absent.
+const min_frame_overlap = 0.25;
 
 /// Whether `verdict` confirms that `new_fact` replaces `old_fact`. The model
 /// has to say the facts are about one thing and that the earlier value is
 /// gone, and name two short values that differ, each written in its own
 /// fact. Two values with digits in them (counts, amounts, times, dates) are
-/// then enough. Without digits the sentences around the values must also
-/// agree: "keeps old sneakers under the bed" against "keeps old sneakers in a
-/// shoe rack" passes, "wants to organize the coffee table" against "is
-/// considering buying a new coffee table" does not.
+/// then enough. Without digits either the surrounding non-boilerplate frame
+/// words overlap ("keeps old sneakers under the bed" -> "in a shoe rack") or
+/// `earlierThing` and `laterThing` name the same attribute/entity ("lives in
+/// Boston" -> "moved to Seattle"), while wishes, intentions, and one-off past
+/// events ("went to Paris" vs "went to Rome") are rejected.
 pub fn confirms(allocator: std.mem.Allocator, old_fact: []const u8, new_fact: []const u8, verdict: Verdict) !bool {
     if (!verdict.same_thing or !verdict.replaced) return false;
     const old_value = verdict.earlier_value orelse return false;
     const new_value = verdict.later_value orelse return false;
     if (wordCount(old_value) > max_value_words or wordCount(new_value) > max_value_words) return false;
     if (!valuesDiffer(old_fact, new_fact, old_value, new_value)) return false;
+    if (startsWithIntentionVerb(old_value) or startsWithIntentionVerb(new_value)) return false;
     if (hasDigit(old_value) and hasDigit(new_value)) return true;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -325,16 +332,57 @@ pub fn confirms(allocator: std.mem.Allocator, old_fact: []const u8, new_fact: []
         if (containsIgnoreCase(new_frame, word)) shared += 1;
     }
     const all = old_frame.len + new_frame.len - shared;
-    if (all == 0) return false;
-    return @as(f64, @floatFromInt(shared)) / @as(f64, @floatFromInt(all)) >= min_frame_overlap;
+    const overlap = if (all == 0) @as(f64, 0) else @as(f64, @floatFromInt(shared)) / @as(f64, @floatFromInt(all));
+    if (shared > 0 and overlap >= 0.6) return true;
+    if (hasOneOffPastVerb(old_frame) or hasOneOffPastVerb(new_frame)) return false;
+    if (shared > 0 and overlap >= min_frame_overlap) return true;
+
+    const earlier_thing = verdict.earlier_thing orelse return false;
+    const later_thing = verdict.later_thing orelse return false;
+    if (wordCount(earlier_thing) > max_value_words or wordCount(later_thing) > max_value_words) return false;
+    return thingsAgree(arena, earlier_thing, later_thing);
 }
 
 const stop_words = [_][]const u8{
-    "a",    "an",  "the",  "i",     "my",    "me",  "you",  "your", "do",   "did",  "does", "is",  "are",
-    "was",  "were", "of",  "to",    "in",    "on",  "at",   "for",  "with", "and",  "or",   "how", "what",
-    "when", "where", "which", "who", "many", "much", "have", "has", "had",  "be",   "been", "it",  "that",
-    "this", "from", "by",  "as",
+    "a",     "an",    "the",    "i",     "my",    "me",   "you",   "your",  "do",   "did",  "does", "is",   "are",
+    "was",   "were",  "of",     "to",    "in",    "on",   "at",    "for",   "with", "and",  "or",   "how",  "what",
+    "when",  "where", "which",  "who",   "many",  "much", "have",  "has",   "had",  "be",   "been", "it",   "that",
+    "this",  "from",  "by",     "as",    "user",  "users", "they", "them",  "their", "theirs", "he", "him", "his",
+    "she",   "her",   "hers",   "now",   "currently", "s",
 };
+
+const intention_prefixes = [_][]const u8{
+    "want ", "wants ", "wanted ", "considering ", "thinking of ", "thinking about ", "hoping ", "might ",
+};
+
+const one_off_past_verbs = [_][]const u8{
+    "went", "visited", "attended", "watched", "bought", "purchased", "ate", "cooked", "baked",
+};
+
+fn startsWithIntentionVerb(value: []const u8) bool {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    for (intention_prefixes) |prefix| {
+        if (trimmed.len >= prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return true;
+    }
+    return false;
+}
+
+fn hasOneOffPastVerb(frame: []const []const u8) bool {
+    for (frame) |word| {
+        if (containsIgnoreCase(&one_off_past_verbs, word)) return true;
+    }
+    return false;
+}
+
+fn thingsAgree(arena: std.mem.Allocator, earlier_thing: []const u8, later_thing: []const u8) !bool {
+    const left = try frameWords(arena, earlier_thing, "");
+    const right = try frameWords(arena, later_thing, "");
+    if (left.len == 0 or right.len == 0) return false;
+    for (left) |word| {
+        if (word.len >= 3 and containsIgnoreCase(right, word)) return true;
+    }
+    return false;
+}
 
 /// The distinct words of `fact` outside its first occurrence of `value`,
 /// without stop words. Words are runs of ASCII letters and digits.
@@ -399,7 +447,7 @@ fn containsWord(haystack: []const u8, needle: []const u8) bool {
 
 fn trimmedString(value: ?std.json.Value) []const u8 {
     return switch (value orelse return "") {
-        .string => |string| std.mem.trim(u8, string, " \t\r\n"),
+        .string, .number_string => |string| std.mem.trim(u8, string, " \t\r\n"),
         else => "",
     };
 }
@@ -414,8 +462,7 @@ fn boolOf(value: ?std.json.Value) bool {
 /// A value the verdict names: a non-blank string, or a number as written.
 fn valueOf(value: ?std.json.Value) ?[]const u8 {
     const text = switch (value orelse return null) {
-        .string => |string| std.mem.trim(u8, string, " \t\r\n"),
-        .number_string => |string| string,
+        .string, .number_string => |string| std.mem.trim(u8, string, " \t\r\n"),
         else => return null,
     };
     return if (text.len > 0) text else null;
@@ -425,8 +472,13 @@ fn valueOf(value: ?std.json.Value) ?[]const u8 {
 fn idField(value: ?std.json.Value, letter: u8, count: usize) ?usize {
     const number: i64 = switch (value orelse return null) {
         .integer => |integer| integer,
+        .number_string => |num_str| std.fmt.parseInt(i64, std.mem.trim(u8, num_str, " \t\r\n"), 10) catch return null,
         .string => |string| blk: {
             const text = std.mem.trim(u8, string, " \t\r\n");
+            if (text.len == 0) return null;
+            if (std.ascii.isDigit(text[0])) {
+                break :blk std.fmt.parseInt(i64, text, 10) catch return null;
+            }
             if (text.len < 2 or std.ascii.toUpper(text[0]) != letter) return null;
             break :blk std.fmt.parseInt(i64, text[1..], 10) catch return null;
         },
@@ -580,4 +632,41 @@ test "a reply without an updates list is malformed" {
     const proposals = try propose(testing.allocator, empty.value, &test_claims, &test_earlier);
     defer proposals.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), proposals.items.len);
+}
+
+test "numeric JSON literals and verb-shifted non-numeric state updates are confirmed while episodic events are not" {
+    // Unquoted JSON numbers in both propose and verdict payloads survive intact.
+    const numeric_prop = try proposeReply(
+        \\{"updates":[{"new":0,"old":0,"oldValue":1250,"newValue":1300}]}
+    );
+    defer numeric_prop.parsed.deinit();
+    defer numeric_prop.proposals.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), numeric_prop.proposals.items.len);
+    try testing.expectEqualStrings("1250", numeric_prop.proposals.items[0].old_value);
+    try testing.expectEqualStrings("1300", numeric_prop.proposals.items[0].new_value);
+
+    try testing.expect(try confirmsReply(
+        "The user has 1250 followers on Instagram now.",
+        "The user thinks they are close to 1300 followers on Instagram.",
+        \\{"earlierThing":"Instagram followers","laterThing":"Instagram followers","sameThing":true,"earlierValue":1250,"laterValue":1300,"replaced":true}
+    ));
+
+    // Verb-shifted location / employer changes confirm when earlierThing and laterThing agree.
+    try testing.expect(try confirmsReply(
+        "The user lives in Boston.",
+        "The user moved to Seattle last month.",
+        \\{"earlierThing":"city of residence","laterThing":"current city of residence","sameThing":true,"earlierValue":"Boston","laterValue":"Seattle","replaced":true}
+    ));
+    try testing.expect(try confirmsReply(
+        "The user works as an engineer at Acme.",
+        "The user joined Globex as a staff engineer.",
+        \\{"earlierThing":"user's employer","laterThing":"employer","sameThing":true,"earlierValue":"Acme","laterValue":"Globex","replaced":true}
+    ));
+
+    // Episodic one-off past events are never confirmed even if the model mistakenly sets sameThing=true.
+    try testing.expect(!try confirmsReply(
+        "The user visited Paris in May.",
+        "The user visited Rome in June.",
+        \\{"earlierThing":"trip destination","laterThing":"trip destination","sameThing":true,"earlierValue":"Paris","laterValue":"Rome","replaced":true}
+    ));
 }

@@ -1662,6 +1662,7 @@ pub const Runtime = struct {
             evidence_budget -| threads.trace.tokens,
             &threads,
             (evidence_budget *| summaries.session_summary_percent) / 100,
+            query,
         );
         try results.adopt(&facts.items);
         try results.adopt(&owned_pattern.items);
@@ -1874,6 +1875,7 @@ pub const Runtime = struct {
             evidence_budget -| threads.trace.tokens,
             &threads,
             (evidence_budget *| summaries.session_summary_percent) / 100,
+            query,
         );
         try results.adopt(&facts.items);
         try results.adopt(&owned_pattern.items);
@@ -4059,8 +4061,10 @@ pub const Runtime = struct {
             if (candidate.score < nearest * summaries.relevance_floor or candidate.score < summaries.relevance_min) break;
             if (candidate.topic) |topic_index| {
                 const topic = topics.items[topic_index];
+                const items_line = try summaries.formatItemsLine(arena, topic.items);
+                const items_tokens = if (items_line) |line| estimatePromptTokens(line) + 2 else 0;
                 var members = std.ArrayList(u32).empty;
-                const heading_tokens = estimatePromptTokens(topic.text) + 8;
+                const heading_tokens = estimatePromptTokens(topic.text) + 8 + items_tokens;
                 var cost = heading_tokens;
                 for (topic.children) |index| {
                     if (claims.items[index].shown) continue;
@@ -4088,7 +4092,7 @@ pub const Runtime = struct {
                     heading = try std.fmt.allocPrint(arena, "{s} ({d} of its {d} facts)", .{ topic.text, fits, whole });
                 }
                 for (members.items) |index| claims.items[index].shown = true;
-                try blocks.append(arena, .{ .heading = heading, .topic = topic_index, .score = candidate.score, .members = members.items });
+                try blocks.append(arena, .{ .heading = heading, .topic = topic_index, .score = candidate.score, .members = members.items, .between = items_line });
                 used += cost;
                 found.trace.shown += 1;
             } else {
@@ -4113,8 +4117,10 @@ pub const Runtime = struct {
                 // A topic is one item: its summary node, evidenced by the
                 // messages of the facts shown under it.
                 const topic = topics.items[topic_index];
-                const lines = try arena.alloc([]const u8, block.members.len);
-                for (block.members, lines) |index, *line| line.* = claims.items[index].rendered.?;
+                const extra: usize = if (block.between != null) 1 else 0;
+                const lines = try arena.alloc([]const u8, block.members.len + extra);
+                if (block.between) |ledger| lines[0] = ledger;
+                for (block.members, lines[extra..]) |index, *line| line.* = claims.items[index].rendered.?;
                 try appendThreadItem(allocator, &found.items, .{
                     .qid = topic.qid,
                     .type = "summary",
@@ -6647,6 +6653,7 @@ pub const Runtime = struct {
             .text = work.text,
             .title = named.title,
             .summary = named.summary,
+            .items = if (work.kind == .topic and named.items.len >= 2) named.items else null,
             // The model found nothing to name; kept so it is not asked again.
             .declined = declined,
             .sourceKey = work.source_key,
@@ -7674,13 +7681,20 @@ fn runSummaryWork(work: *SummaryWork, io: ?std.Io, endpoint: providers.ProviderE
             return;
         };
         work.replies += 1;
-        work.named = summaries.parseNamed(arena, reply) catch |err| {
+        var parsed_named = summaries.parseNamed(arena, reply) catch |err| {
             if (err == error.OutOfMemory) {
                 work.failure = err;
                 return;
             }
             continue;
         };
+        if (work.kind == .topic and parsed_named.items.len > 0) {
+            parsed_named.items = summaries.groundItems(arena, parsed_named.items, work.content) catch |err| {
+                work.failure = err;
+                return;
+            };
+        }
+        work.named = parsed_named;
         return;
     }
     work.malformed = true;
@@ -8581,10 +8595,46 @@ const OwnedItems = struct {
     }
 
     fn applyTokenBudget(self: *OwnedItems, budget: usize) usize {
+        return self.applyTokenBudgetForQuery(budget, "");
+    }
+
+    fn applyTokenBudgetForQuery(self: *OwnedItems, budget: usize, query: []const u8) usize {
+        const cap_non_speaker = self.shouldCapNonSpeakerRaw(budget, query);
+        const assistant_cap = (budget *| 35) / 100;
+        var deferred = std.ArrayList(MessageResult).empty;
+        defer deferred.deinit(self.allocator);
+
         var dropped: usize = 0;
         var used: usize = 0;
+        var assistant_used: usize = 0;
         var write_index: usize = 0;
         for (self.items.items) |item| {
+            const item_tokens = estimateItemTokens(item);
+            const non_speaker_raw = if (item.raw_source) |src| !isSpeakerRole(src.role orelse "user") else false;
+            if (cap_non_speaker and non_speaker_raw and assistant_used + item_tokens > assistant_cap) {
+                if (used + item_tokens <= budget) {
+                    deferred.append(self.allocator, item) catch {
+                        self.freeItem(item);
+                        dropped += 1;
+                    };
+                    continue;
+                }
+                self.freeItem(item);
+                dropped += 1;
+                continue;
+            }
+            if (used + item_tokens > budget) {
+                self.freeItem(item);
+                dropped += 1;
+                continue;
+            }
+            used += item_tokens;
+            if (non_speaker_raw) assistant_used += item_tokens;
+            self.items.items[write_index] = item;
+            write_index += 1;
+        }
+        // Backfill any leftover budget after speaker items have been packed.
+        for (deferred.items) |item| {
             const item_tokens = estimateItemTokens(item);
             if (used + item_tokens > budget) {
                 self.freeItem(item);
@@ -8599,22 +8649,57 @@ const OwnedItems = struct {
         return dropped;
     }
 
+    fn shouldCapNonSpeakerRaw(self: *const OwnedItems, budget: usize, query: []const u8) bool {
+        if (budget < 1200 or queryTargetsAssistant(query)) return false;
+        var total: usize = 0;
+        var has_speaker = false;
+        var has_non_speaker = false;
+        for (self.items.items) |item| {
+            total += estimateItemTokens(item);
+            if (item.raw_source) |src| {
+                if (isSpeakerRole(src.role orelse "user")) {
+                    has_speaker = true;
+                } else {
+                    has_non_speaker = true;
+                }
+            }
+        }
+        return has_speaker and has_non_speaker and total > budget;
+    }
+
     /// `applyTokenBudget` for a context whose session headers carry the
     /// session's summary: the first item kept from a session pays for it.
     /// The summaries may take `summary_limit` tokens between them, in the
     /// order the sessions are reached; a session past that is headed by its
     /// title alone, and `threads.session_titles` then says so.
-    fn applySessionTokenBudget(self: *OwnedItems, budget: usize, threads: *ThreadItems, summary_limit: usize) !usize {
+    fn applySessionTokenBudget(self: *OwnedItems, budget: usize, threads: *ThreadItems, summary_limit: usize, query: []const u8) !usize {
         const titles = &threads.session_titles;
-        if (titles.count() == 0) return self.applyTokenBudget(budget);
+        if (titles.count() == 0) return self.applyTokenBudgetForQuery(budget, query);
+        const cap_non_speaker = self.shouldCapNonSpeakerRaw(budget, query);
+        const assistant_cap = (budget *| 35) / 100;
+        var deferred = std.ArrayList(MessageResult).empty;
+        defer deferred.deinit(self.allocator);
+
         var charged: std.StringHashMapUnmanaged(void) = .empty;
         defer charged.deinit(self.allocator);
         var dropped: usize = 0;
         var used: usize = 0;
+        var assistant_used: usize = 0;
         var summaries_used: usize = 0;
         var write_index: usize = 0;
         for (self.items.items) |item| {
-            var item_tokens = estimateItemTokens(item);
+            const base_tokens = estimateItemTokens(item);
+            const non_speaker_raw = if (item.raw_source) |src| !isSpeakerRole(src.role orelse "user") else false;
+            if (cap_non_speaker and non_speaker_raw and assistant_used + base_tokens > assistant_cap) {
+                if (used + base_tokens <= budget) {
+                    try deferred.append(self.allocator, item);
+                    continue;
+                }
+                self.freeItem(item);
+                dropped += 1;
+                continue;
+            }
+            var item_tokens = base_tokens;
             var session: ?[]const u8 = null;
             var heading: []const u8 = "";
             var summary_tokens: usize = 0;
@@ -8640,6 +8725,42 @@ const OwnedItems = struct {
                 continue;
             }
             // The key belongs to an item that is kept.
+            if (session) |session_qid| {
+                try charged.put(self.allocator, session_qid, {});
+                titles.getPtr(session_qid).?.* = heading;
+                summaries_used += summary_tokens;
+            }
+            used += item_tokens;
+            if (non_speaker_raw) assistant_used += base_tokens;
+            self.items.items[write_index] = item;
+            write_index += 1;
+        }
+        for (deferred.items) |item| {
+            var item_tokens = estimateItemTokens(item);
+            var session: ?[]const u8 = null;
+            var heading: []const u8 = "";
+            var summary_tokens: usize = 0;
+            if (item.raw_source) |source| {
+                if (source.session_qid) |session_qid| {
+                    if (!charged.contains(session_qid)) {
+                        if (titles.get(session_qid)) |title| {
+                            session = session_qid;
+                            heading = title;
+                            summary_tokens = estimatePromptTokens(title) + 2;
+                            if (summaries_used + summary_tokens > summary_limit) {
+                                heading = threads.session_names.get(session_qid) orelse "";
+                                summary_tokens = 0;
+                            }
+                            item_tokens += estimatePromptTokens(heading) + 2;
+                        }
+                    }
+                }
+            }
+            if (used + item_tokens > budget) {
+                self.freeItem(item);
+                dropped += 1;
+                continue;
+            }
             if (session) |session_qid| {
                 try charged.put(self.allocator, session_qid, {});
                 titles.getPtr(session_qid).?.* = heading;
@@ -8812,6 +8933,7 @@ const ShownSummary = struct {
     vector: []const i8,
     vector_model: ?[]const u8 = null,
     members: []const []const u8 = &.{},
+    items: []const []const u8 = &.{},
     session_qid: ?[]const u8 = null,
     first_said: ?[]const u8 = null,
     last_said: ?[]const u8 = null,
@@ -8849,6 +8971,12 @@ fn parseShownSummary(arena: std.mem.Allocator, node: storage.Node) !?ShownSummar
     if (arrayValue(props.get("members"))) |wire| {
         for (wire.items) |member| try members.append(arena, stringValue(member) orelse return null);
     }
+    var topic_items = std.ArrayList([]const u8).empty;
+    if (arrayValue(props.get("items"))) |wire| {
+        for (wire.items) |item_val| {
+            if (stringValue(item_val)) |s| try topic_items.append(arena, s);
+        }
+    }
     return .{
         .qid = node.qid,
         .kind = kind,
@@ -8857,6 +8985,7 @@ fn parseShownSummary(arena: std.mem.Allocator, node: storage.Node) !?ShownSummar
         .vector = vector,
         .vector_model = optionalStringField(&props, "vectorModel"),
         .members = members.items,
+        .items = topic_items.items,
         .session_qid = optionalStringField(&props, "sessionQid"),
         .first_said = optionalStringField(&props, "firstSaid"),
         .last_said = optionalStringField(&props, "lastSaid"),
@@ -9107,6 +9236,34 @@ fn isSpeakerRole(role: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(role, other)) return false;
     }
     return true;
+}
+
+/// True when `query` asks about what the assistant previously said, suggested,
+/// listed, or recommended, so assistant replies should not be budget-capped.
+fn queryTargetsAssistant(query: []const u8) bool {
+    const cues = [_][]const u8{
+        "assistant",
+        "you recommend",
+        "you suggest",
+        "your suggestion",
+        "your recommendation",
+        "you told",
+        "you said",
+        "you mention",
+        "you gave",
+        "you list",
+        "you share",
+        "you wrote",
+        "recipe you",
+        "list you",
+        "advice you",
+        "tips you",
+        "did you ",
+    };
+    for (cues) |cue| {
+        if (std.ascii.indexOfIgnoreCase(query, cue) != null) return true;
+    }
+    return false;
 }
 
 /// Which nodes may become retrieval items, and how they are rendered.
@@ -16565,4 +16722,73 @@ test "runtime core append, core block scopes, inspect flags, and date-only valid
     try std.testing.expect(!ins_props.contains("content"));
     try std.testing.expectEqual(@as(usize, 0), ins_res.get("provenance").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 0), ins_res.get("dependents").?.array.items.len);
+}
+
+test "topic summary item ledgers render grounded multi-session counts and budget packing prevents assistant bloat" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var store = PatternTestStore.init(harness.adapter());
+
+    const LedgerModel = struct {
+        fn respond(_: ?*anyopaque, alloc: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+            if (std.mem.startsWith(u8, turn.system_prompt, summaries.session_prompt)) {
+                return alloc.dupe(u8, "{\"title\":\"Camping gear chat\",\"summary\":\"Discussed camping gear.\"}");
+            }
+            if (std.mem.startsWith(u8, turn.system_prompt, summaries.topic_prompt)) {
+                return alloc.dupe(
+                    u8,
+                    "{\"title\":\"Camping gear purchases\",\"summary\":\"Bought a tent and a stove.\",\"items\":[\"REI tent ($280)\",\"REI tent ($280)\",\"Jetboil stove ($115)\",\"Invented kayak ($999)\"]}",
+                );
+            }
+            if (std.mem.indexOf(u8, turn.user_content, "REI tent") != null) {
+                return alloc.dupe(u8, "{\"assertions\":[{\"text\":\"The user bought backpacking camping gear: an REI tent for $280.\",\"messageIndex\":0,\"quote\":\"I bought backpacking camping gear: an REI tent for $280\"}]}");
+            }
+            if (std.mem.indexOf(u8, turn.user_content, "Jetboil stove") != null) {
+                return alloc.dupe(u8, "{\"assertions\":[{\"text\":\"The user bought backpacking camping gear: a Jetboil stove for $115.\",\"messageIndex\":0,\"quote\":\"I bought backpacking camping gear: a Jetboil stove for $115\"}]}");
+            }
+            return alloc.dupe(u8, "{\"assertions\":[]}");
+        }
+    };
+    var runtime = Runtime.initWithOptions(store.adapter(), harness.health(), .{
+        .extract_provider = .{
+            .kind = .callback,
+            .name = "ledger-test",
+            .model = "ledger-model",
+            .callback = .{ .context = null, .respond = LedgerModel.respond },
+        },
+    });
+    defer runtime.deinit();
+
+    const long_assistant = "Camping gear checklist filler prose for backpacking trips. " ** 75;
+    for ([_][2][]const u8{
+        .{ "s1", "I bought backpacking camping gear: an REI tent for $280." },
+        .{ "s2", "I bought backpacking camping gear: a Jetboil stove for $115." },
+    }, 1..) |pair, day| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"memory.remember\",\"params\":{{\"scope\":{{\"userId\":\"camper\"}},\"sessionId\":\"{s}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\",\"createdAt\":\"2023-05-0{d}T10:00:00Z\"}},{{\"role\":\"assistant\",\"content\":\"{s}\",\"createdAt\":\"2023-05-0{d}T10:00:05Z\"}}]}}}}",
+            .{ day, pair[0], pair[1], day, long_assistant, day },
+        );
+        defer allocator.free(req);
+        allocator.free(try runtime.dispatch(allocator, req));
+    }
+    _ = try runtime.runExtractJobs(allocator, "test", 10, 1);
+    const summary_run = try runtime.runSummaryJobs(allocator, "test", 20);
+    try std.testing.expectEqual(@as(usize, 1), summary_run.counts.topicsWritten);
+
+    // Retrieve at a budget where both long assistant replies would overflow if uncapped.
+    const ret = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"memory.retrieve\",\"params\":{\"query\":\"How much did I spend on backpacking camping gear purchases?\",\"scope\":{\"userId\":\"camper\"},\"mode\":\"fts\",\"budgetTokens\":2400,\"time\":{\"validAt\":\"2023-05-30T12:00:00Z\"},\"options\":{\"logRetrieval\":false,\"logAudit\":false}}}",
+    );
+    defer allocator.free(ret);
+    const prompt = try resultStringField(allocator, ret, "prompt");
+    defer allocator.free(prompt);
+
+    // Grounded 2-item ledger appears in <threads>, ungrounded kayak ($999) was dropped, and both user turns survived assistant bloat.
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Distinct items in thread (2): 1) REI tent ($280); 2) Jetboil stove ($115)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "999") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "user: I bought backpacking camping gear: an REI tent for $280.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "user: I bought backpacking camping gear: a Jetboil stove for $115.") != null);
 }
