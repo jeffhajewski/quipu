@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const daemon = @import("daemon.zig");
 const in_memory_storage = @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
@@ -29,6 +30,8 @@ const RuntimeConfig = struct {
     command_index: usize = 1,
     config_path: ?[]const u8 = null,
     db_path: ?[]const u8 = null,
+    socket_path: ?[]const u8 = null,
+    http_listen: ?[]const u8 = null,
     page_size: ?u32 = null,
     vector_dimensions: ?u16 = null,
     llm_provider: ?[]const u8 = null,
@@ -211,12 +214,52 @@ pub fn main(init: std.process.Init) !void {
         try ensureParentDir(init.io, path);
     }
 
+    const socket_path = daemon.resolveSocketPath(
+        init.arena.allocator(),
+        init.io,
+        config.socket_path,
+        init.environ_map.get("QUIPU_SOCKET_PATH"),
+        config.db_path,
+    ) catch |err| {
+        if (err == error.NameTooLong) {
+            try printStartupError(init.io, "Unix socket path exceeds 100-byte limit; pass a shorter --socket path");
+            std.process.exit(1);
+        }
+        return err;
+    };
+
+    const http_address: ?std.Io.net.IpAddress = if (config.http_listen orelse init.environ_map.get("QUIPU_HTTP_LISTEN")) |raw_http|
+        daemon.parseHttpAddress(raw_http) catch {
+            try printStartupError(init.io, "invalid --http address; expected [HOST:]PORT such as 127.0.0.1:7336");
+            std.process.exit(1);
+        }
+    else
+        null;
+
+    if (args.len > config.command_index and std.mem.eql(u8, args[config.command_index], "stop")) {
+        try runStopCommand(init.io, allocator, socket_path);
+        return;
+    }
+
+    if (socket_path) |sp| {
+        if (commandCanProxyViaDaemon(args, config.command_index) and daemon.isDaemonAlive(allocator, init.io, sp)) {
+            if (try tryRunViaDaemon(init.io, allocator, args, config.command_index, sp)) return;
+        }
+    }
+
     if (build_options.enable_lattice and config.db_path != null) {
         const lattice_options = try latticeOptionsFromConfig(init.io, init.environ_map, config, file_config);
         var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
         runtime_options.background_workers = backgroundWorkersFromConfig(args, config, init.environ_map);
         runtime_options.consolidate_updates = consolidateFromConfig(config, init.environ_map);
-        var adapter_state = try lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, lattice_options);
+        var adapter_state = lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, lattice_options) catch |err| {
+            if (err == error.DatabaseLocked and socket_path != null and commandCanProxyViaDaemon(args, config.command_index)) {
+                if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
+                    if (try tryRunViaDaemon(init.io, allocator, args, config.command_index, socket_path.?)) return;
+                }
+            }
+            return err;
+        };
         defer adapter_state.deinit();
         try schema.ensure(allocator, adapter_state.adapter());
         var health = protocol.Health.default();
@@ -224,7 +267,7 @@ pub fn main(init: std.process.Init) !void {
         health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
         var runtime = runtime_mod.Runtime.initWithNextIdAndOptions(adapter_state.adapter(), health, adapter_state.nextRuntimeId(), runtime_options);
         defer runtime.deinit();
-        try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter());
+        try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter(), socket_path, http_address);
         return;
     }
 
@@ -235,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
     runtime_options.consolidate_updates = consolidateFromConfig(config, init.environ_map);
     var runtime = runtime_mod.Runtime.initWithOptions(adapter_state.adapter(), protocol.Health.default(), runtime_options);
     defer runtime.deinit();
-    try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter());
+    try runCommand(init.io, allocator, args, config.command_index, &runtime, adapter_state.adapter(), socket_path, http_address);
 }
 
 fn printStartupError(io: std.Io, message: []const u8) !void {
@@ -253,6 +296,24 @@ fn parseRuntimeConfig(args: []const [:0]const u8) RuntimeConfig {
         if (std.mem.eql(u8, arg, "--db")) {
             if (config.command_index + 1 < args.len) {
                 config.db_path = args[config.command_index + 1];
+                config.command_index += 2;
+                continue;
+            }
+            config.command_index += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--socket")) {
+            if (config.command_index + 1 < args.len) {
+                config.socket_path = args[config.command_index + 1];
+                config.command_index += 2;
+                continue;
+            }
+            config.command_index += 1;
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--http")) {
+            if (config.command_index + 1 < args.len) {
+                config.http_listen = args[config.command_index + 1];
                 config.command_index += 2;
                 continue;
             }
@@ -1155,6 +1216,8 @@ fn runCommand(
     command_index: usize,
     runtime: *runtime_mod.Runtime,
     store: storage.Adapter,
+    socket_path: ?[]const u8,
+    http_address: ?std.Io.net.IpAddress,
 ) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -1625,169 +1688,230 @@ fn runCommand(
         return;
     }
 
-    if (args.len > command_index and (std.mem.eql(u8, args[command_index], "serve-stdio") or std.mem.eql(u8, args[command_index], "serve"))) {
-        if (runtime.backgroundEnabled()) return serveWithBackground(io, allocator, runtime, stdout);
-        return serveInline(io, allocator, runtime, stdout);
+    if (args.len > command_index and std.mem.eql(u8, args[command_index], "serve-stdio")) {
+        return daemon.serve(io, allocator, runtime, stdout, .{
+            .socket_path = socket_path,
+            .socket_required = false,
+            .http_address = http_address,
+            .enable_stdio = true,
+        });
     }
 
-    try stdout.print("quipu core scaffold\nusage: quipu [--config PATH] [--db PATH] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve\n", .{});
-}
-
-/// What the serve loop waits on: the next request, or word that background
-/// work is ready to be written.
-const ServeEvent = union(enum) {
-    /// One request line, trimmed and not empty; the receiver frees it.
-    line: []u8,
-    /// A line over the size limit. The stream cannot be resynchronised.
-    oversized,
-    eof,
-    failed: anyerror,
-    /// The provider calls of the background batch have all returned.
-    work_done,
-};
-
-const ServeQueue = std.Io.Queue(ServeEvent);
-
-const max_request_line_bytes = 1024 * 1024;
-
-/// Reads the next request line, skipping blank ones.
-fn readServeLine(allocator: std.mem.Allocator, reader: *std.Io.Reader) ServeEvent {
-    while (true) {
-        var line_writer: std.Io.Writer.Allocating = .init(allocator);
-        defer line_writer.deinit();
-        _ = reader.streamDelimiterLimit(&line_writer.writer, '\n', .limited(max_request_line_bytes)) catch |err| switch (err) {
-            error.StreamTooLong => return .oversized,
-            else => |e| return .{ .failed = e },
-        };
-        const saw_delimiter = blk: {
-            const next = reader.peekByte() catch |err| switch (err) {
-                error.EndOfStream => break :blk false,
-                else => |e| return .{ .failed = e },
-            };
-            if (next != '\n') break :blk false;
-            _ = reader.takeByte() catch |err| return .{ .failed = err };
-            break :blk true;
-        };
-        const raw = line_writer.written();
-        if (raw.len == 0 and !saw_delimiter) return .eof;
-        const request = std.mem.trim(u8, raw, " \t\r");
-        if (request.len == 0) continue;
-        return .{ .line = allocator.dupe(u8, request) catch |err| return .{ .failed = err } };
+    if (args.len > command_index and std.mem.eql(u8, args[command_index], "serve")) {
+        if (socket_path != null or http_address != null) {
+            return daemon.serve(io, allocator, runtime, null, .{
+                .socket_path = socket_path,
+                .socket_required = socket_path != null,
+                .http_address = http_address,
+                .enable_stdio = false,
+            });
+        }
+        return daemon.serve(io, allocator, runtime, stdout, .{
+            .enable_stdio = true,
+        });
     }
+
+    try stdout.print("quipu core scaffold\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n", .{});
 }
 
-fn respondToRequest(allocator: std.mem.Allocator, runtime: *runtime_mod.Runtime, stdout: *std.Io.Writer, request: []const u8) !void {
-    const response = try runtime.dispatch(allocator, request);
+fn commandCanProxyViaDaemon(args: []const [:0]const u8, command_index: usize) bool {
+    if (args.len <= command_index) return false;
+    const command = args[command_index];
+    return std.mem.eql(u8, command, "serve-stdio") or
+        std.mem.eql(u8, command, "rpc-stdin") or
+        std.mem.eql(u8, command, "health") or
+        std.mem.eql(u8, command, "status") or
+        std.mem.eql(u8, command, "remember") or
+        std.mem.eql(u8, command, "retrieve") or
+        std.mem.eql(u8, command, "answer") or
+        std.mem.eql(u8, command, "inspect") or
+        std.mem.eql(u8, command, "forget") or
+        std.mem.eql(u8, command, "feedback") or
+        std.mem.eql(u8, command, "consolidate") or
+        std.mem.eql(u8, command, "compile-core");
+}
+
+fn tryRunViaDaemon(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    args: []const [:0]const u8,
+    command_index: usize,
+    socket_path: []const u8,
+) !bool {
+    if (args.len <= command_index) return false;
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    const command = args[command_index];
+    if (std.mem.eql(u8, command, "serve-stdio")) {
+        try daemon.proxyStdio(io, allocator, socket_path, stdout);
+        return true;
+    }
+    if (std.mem.eql(u8, command, "rpc-stdin")) {
+        var stdin_buffer: [4096]u8 = undefined;
+        var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_buffer);
+        const request = try stdin_file_reader.interface.allocRemaining(allocator, .limited(daemon.max_request_line_bytes));
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "health") or std.mem.eql(u8, command, "status")) {
+        const req = if (std.mem.eql(u8, command, "health"))
+            "{\"jsonrpc\":\"2.0\",\"id\":\"cli_health\",\"method\":\"system.health\",\"params\":{}}"
+        else
+            "{\"jsonrpc\":\"2.0\",\"id\":\"cli_status\",\"method\":\"system.health\",\"params\":{}}";
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, req);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "remember")) {
+        const request = buildRememberRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid remember arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "retrieve")) {
+        const request = buildRetrieveRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid retrieve arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "answer")) {
+        const request = buildAnswerRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid answer arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "inspect")) {
+        const request = buildInspectRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid inspect arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "forget")) {
+        const request = buildForgetRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid forget arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "feedback")) {
+        const request = buildFeedbackRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid feedback arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "consolidate")) {
+        const request = buildConsolidateRequest(allocator, args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid consolidate arguments");
+            return true;
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "compile-core")) {
+        const parsed = parseConsolidateArgs(args[command_index + 1 ..]) catch {
+            try printCliError(stdout, allocator, "invalid compile-core arguments");
+            return true;
+        };
+        if (parsed.scope.project_id == null and parsed.scope.user_id == null) {
+            try printCliError(stdout, allocator, "compile-core requires --project ID and/or --user ID");
+            return true;
+        }
+        const project_response = if (parsed.scope.project_id) |project_id| blk: {
+            const req = try stringifyAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = "cli_compile_project_core",
+                .method = "memory.core.consolidate",
+                .params = .{ .blockKey = "project_context", .scope = .{ .projectId = project_id }, .limit = parsed.limit },
+            });
+            defer allocator.free(req);
+            break :blk try daemon.sendOneRequest(allocator, io, socket_path, req);
+        } else null;
+        defer if (project_response) |resp| allocator.free(resp);
+
+        const user_response = if (parsed.scope.user_id) |user_id| blk: {
+            const req = try stringifyAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = "cli_compile_user_core",
+                .method = "memory.core.consolidate",
+                .params = .{ .blockKey = "user_context", .scope = .{ .userId = user_id }, .limit = parsed.limit },
+            });
+            defer allocator.free(req);
+            break :blk try daemon.sendOneRequest(allocator, io, socket_path, req);
+        } else null;
+        defer if (user_response) |resp| allocator.free(resp);
+
+        const response = try stringifyAlloc(allocator, .{
+            .status = "ok",
+            .projectRawJson = project_response,
+            .userRawJson = user_response,
+        });
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    return false;
+}
+
+fn runStopCommand(io: std.Io, allocator: std.mem.Allocator, socket_path: ?[]const u8) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    const sp = socket_path orelse {
+        try printCliError(stdout, allocator, "stop requires --db or --socket");
+        return;
+    };
+    const response = daemon.requestShutdown(allocator, io, sp) catch {
+        const not_running = try stringifyAlloc(allocator, .{
+            .status = "not_running",
+            .socketPath = sp,
+        });
+        defer allocator.free(not_running);
+        try stdout.print("{s}\n", .{not_running});
+        return;
+    };
     defer allocator.free(response);
     try stdout.print("{s}\n", .{response});
-    try stdout.flush();
-}
-
-const oversized_request = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"system.invalid\",\"params\":{}}";
-
-/// Serves requests one at a time; long-term jobs run only when a request
-/// asks for them.
-fn serveInline(io: std.Io, allocator: std.mem.Allocator, runtime: *runtime_mod.Runtime, stdout: *std.Io.Writer) !void {
-    var stdin_buffer: [4096]u8 = undefined;
-    var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_buffer);
-    while (true) {
-        switch (readServeLine(allocator, &stdin_file_reader.interface)) {
-            .line => |line| {
-                defer allocator.free(line);
-                try respondToRequest(allocator, runtime, stdout, line);
-            },
-            .oversized => return respondToRequest(allocator, runtime, stdout, oversized_request),
-            .eof => return,
-            .failed => |err| return err,
-            .work_done => unreachable,
-        }
-    }
-}
-
-/// The stdin half of `serveWithBackground`, on its own thread: hands each
-/// request line to the serve loop and stops at the end of input.
-fn readServeLines(io: std.Io, allocator: std.mem.Allocator, queue: *ServeQueue) void {
-    var stdin_buffer: [4096]u8 = undefined;
-    var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_buffer);
-    while (true) {
-        const event = readServeLine(allocator, &stdin_file_reader.interface);
-        queue.putOne(io, event) catch {
-            if (event == .line) allocator.free(event.line);
-            return;
-        };
-        if (event != .line) return;
-    }
-}
-
-const ServeWake = struct {
-    io: std.Io,
-    queue: *ServeQueue,
-
-    /// Called from a worker thread. Never waits: a full queue means the
-    /// serve loop has events to handle and will look at the batch anyway.
-    fn wake(context: *anyopaque) void {
-        const self: *ServeWake = @ptrCast(@alignCast(context));
-        _ = self.queue.putUncancelable(self.io, &.{.work_done}, 0) catch {};
-    }
-};
-
-/// Serves requests while long-term jobs run between them. Provider calls
-/// happen on other threads; this thread keeps every storage read and write,
-/// so a request never sees a half-written batch. At the end of input the
-/// batch in flight is cancelled and its jobs stay pending for the next run.
-fn serveWithBackground(io: std.Io, allocator: std.mem.Allocator, runtime: *runtime_mod.Runtime, stdout: *std.Io.Writer) !void {
-    var queue_buffer: [16]ServeEvent = undefined;
-    var queue: ServeQueue = .init(&queue_buffer);
-    var reader = io.concurrent(readServeLines, .{ io, allocator, &queue }) catch
-        return serveInline(io, allocator, runtime, stdout);
-    defer {
-        queue.close(io);
-        reader.cancel(io);
-        var left: [16]ServeEvent = undefined;
-        const count = queue.getUncancelable(io, &left, 0) catch 0;
-        for (left[0..count]) |event| if (event == .line) allocator.free(event.line);
-    }
-    var wake = ServeWake{ .io = io, .queue = &queue };
-    runtime.background_notify = .{ .context = &wake, .wake = ServeWake.wake };
-    defer {
-        runtime.cancelBackgroundWork();
-        runtime.background_notify = null;
-    }
-
-    // Jobs an earlier run left pending start before the first request.
-    advanceBackground(io, allocator, runtime);
-    while (true) {
-        const event = queue.getOne(io) catch return;
-        switch (event) {
-            .line => |line| {
-                defer allocator.free(line);
-                try respondToRequest(allocator, runtime, stdout, line);
-            },
-            .oversized => return respondToRequest(allocator, runtime, stdout, oversized_request),
-            .eof => return,
-            .failed => |err| return err,
-            .work_done => {},
-        }
-        advanceBackground(io, allocator, runtime);
-    }
-}
-
-/// Writes a finished batch and starts the next one. A failure here is the
-/// worker's, not a request's: it is reported on stderr and the daemon keeps
-/// serving.
-fn advanceBackground(io: std.Io, allocator: std.mem.Allocator, runtime: *runtime_mod.Runtime) void {
-    if (runtime.backgroundReady()) {
-        _ = runtime.finishBackgroundWork(allocator) catch |err| reportBackgroundError(io, "finishing", err);
-    }
-    _ = runtime.startBackgroundWork(allocator) catch |err| reportBackgroundError(io, "starting", err);
-}
-
-fn reportBackgroundError(io: std.Io, step: []const u8, err: anyerror) void {
-    var stderr_buffer: [256]u8 = undefined;
-    var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
-    const stderr = &stderr_file_writer.interface;
-    stderr.print("quipu: background work failed while {s} a batch: {s}\n", .{ step, @errorName(err) }) catch {};
-    stderr.flush() catch {};
 }
 
 fn commandUsesDefaultDb(args: []const [:0]const u8, command_index: usize) bool {
@@ -1797,7 +1921,10 @@ fn commandUsesDefaultDb(args: []const [:0]const u8, command_index: usize) bool {
         std.mem.eql(u8, command, "quickstart") or
         std.mem.eql(u8, command, "serve") or
         std.mem.eql(u8, command, "serve-stdio") or
+        std.mem.eql(u8, command, "stop") or
         std.mem.eql(u8, command, "status") or
+        std.mem.eql(u8, command, "health") or
+        std.mem.eql(u8, command, "rpc-stdin") or
         std.mem.eql(u8, command, "remember") or
         std.mem.eql(u8, command, "retrieve") or
         std.mem.eql(u8, command, "answer") or
