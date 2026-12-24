@@ -4,6 +4,29 @@ pub const ProtocolError = error{
     InvalidRequest,
 };
 
+pub const RpcId = union(enum) {
+    null,
+    string: []const u8,
+    integer: i64,
+
+    pub fn fromJson(value: ?std.json.Value) RpcId {
+        const present = value orelse return .null;
+        return switch (present) {
+            .string => |s| .{ .string = s },
+            .integer => |i| .{ .integer = i },
+            else => .null,
+        };
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        switch (self) {
+            .null => try jw.write(null),
+            .string => |s| try jw.write(s),
+            .integer => |i| try jw.write(i),
+        }
+    }
+};
+
 pub const StorageHealth = struct {
     backend: []const u8 = "memory",
     durable: bool = false,
@@ -31,16 +54,16 @@ pub const Health = struct {
 
 pub fn dispatch(allocator: std.mem.Allocator, request_json: []const u8, health: Health) ![]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, request_json, .{}) catch {
-        return errorResponse(allocator, null, "invalid_request", "request body must be valid JSON");
+        return errorResponse(allocator, .null, "invalid_request", "request body must be valid JSON");
     };
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
         .object => |object| object,
-        else => return errorResponse(allocator, null, "invalid_request", "request must be a JSON object"),
+        else => return errorResponse(allocator, .null, "invalid_request", "request must be a JSON object"),
     };
 
-    const id = jsonRpcId(root.get("id"));
+    const id = RpcId.fromJson(root.get("id"));
     const jsonrpc = stringValue(root.get("jsonrpc")) orelse {
         return errorResponse(allocator, id, "invalid_request", "jsonrpc is required");
     };
@@ -58,7 +81,7 @@ pub fn dispatch(allocator: std.mem.Allocator, request_json: []const u8, health: 
     return errorResponse(allocator, id, "not_found", "unsupported method");
 }
 
-fn healthResponse(allocator: std.mem.Allocator, id: ?[]const u8, health: Health) ![]u8 {
+fn healthResponse(allocator: std.mem.Allocator, id: RpcId, health: Health) ![]u8 {
     const response = .{
         .jsonrpc = "2.0",
         .id = id,
@@ -79,7 +102,7 @@ fn healthResponse(allocator: std.mem.Allocator, id: ?[]const u8, health: Health)
     return stringifyAlloc(allocator, response);
 }
 
-fn errorResponse(allocator: std.mem.Allocator, id: ?[]const u8, code: []const u8, message: []const u8) ![]u8 {
+fn errorResponse(allocator: std.mem.Allocator, id: RpcId, code: []const u8, message: []const u8) ![]u8 {
     const response = .{
         .jsonrpc = "2.0",
         .id = id,
@@ -100,14 +123,6 @@ fn stringifyAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
 }
 
 fn stringValue(value: ?std.json.Value) ?[]const u8 {
-    const present = value orelse return null;
-    return switch (present) {
-        .string => |string| string,
-        else => null,
-    };
-}
-
-fn jsonRpcId(value: ?std.json.Value) ?[]const u8 {
     const present = value orelse return null;
     return switch (present) {
         .string => |string| string,
@@ -136,4 +151,22 @@ test "returns JSON-RPC error for unsupported method" {
     defer std.testing.allocator.free(response);
 
     try std.testing.expect(std.mem.indexOf(u8, response, "\"code\":\"not_found\"") != null);
+}
+
+test "preserves integer and null JSON-RPC request ids" {
+    const int_resp = try dispatch(
+        std.testing.allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"system.health\",\"params\":{}}",
+        Health.default(),
+    );
+    defer std.testing.allocator.free(int_resp);
+    try std.testing.expect(std.mem.indexOf(u8, int_resp, "\"id\":42") != null);
+
+    const null_resp = try dispatch(
+        std.testing.allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"unknown\",\"params\":{}}",
+        Health.default(),
+    );
+    defer std.testing.allocator.free(null_resp);
+    try std.testing.expect(std.mem.indexOf(u8, null_resp, "\"id\":null") != null);
 }
