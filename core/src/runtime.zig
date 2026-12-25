@@ -1461,7 +1461,7 @@ pub const Runtime = struct {
             null;
         defer if (episode_qid) |qid| allocator.free(qid);
 
-        const tool_call_count = try self.writeToolCalls(allocator, params, scope, turn_qid);
+        const tool_call_count = try self.writeToolCalls(allocator, params, scope, turn_qid, first_message_created_at);
         const observation_count = try self.writeObservations(allocator, params, scope, turn_qid);
 
         var queued_jobs = std.ArrayList([]const u8).empty;
@@ -4737,7 +4737,14 @@ pub const Runtime = struct {
         return episode_qid;
     }
 
-    fn writeToolCalls(self: *Runtime, allocator: std.mem.Allocator, params: *const ObjectMap, scope: Scope, turn_qid: []const u8) !usize {
+    fn writeToolCalls(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        params: *const ObjectMap,
+        scope: Scope,
+        turn_qid: []const u8,
+        default_created_at: ?[]const u8,
+    ) !usize {
         const calls = arrayValue(params.get("toolCalls")) orelse return 0;
         var written: usize = 0;
         for (calls.items) |call_value| {
@@ -4753,6 +4760,7 @@ pub const Runtime = struct {
                 .outputJson = stringField(&call, "outputJson") orelse "{}",
                 .status = stringField(&call, "status") orelse "success",
                 .errorText = stringField(&call, "errorText"),
+                .createdAt = stringField(&call, "createdAt") orelse default_created_at,
                 .tenantId = scope.tenant_id,
                 .userId = scope.user_id,
                 .agentId = scope.agent_id,
@@ -8716,10 +8724,14 @@ pub const Runtime = struct {
 
         // 1. Cross-Scope Analogical `Mechanism` Search (~35% of budget),
         // strictly enforcing `privacyClass` across sibling project scopes!
+        // Only activate failure-mechanism analogy lookup when the query itself
+        // describes a failure, oscillation, race, or anomaly (`has_failure_cue`
+        // or composite failure topology) so pure architecture/proposal critiques
+        // keep their full budget for cross-cluster constraint bridging.
         const analogy_cap = (budget *| 38) / 100;
         var analogy_count: usize = 0;
-        {
-            const query_sig = try cognition.extractStructuralSignature(arena, query);
+        const query_sig = try cognition.extractStructuralSignature(arena, query);
+        if (query_sig.has_failure_cue or query_sig.composite_tags.len > 0) {
             var query_vec_stored: [patterns.dims]i8 = undefined;
             var query_vec_dims: usize = 0;
             var query_vec_norm: f32 = 0;
@@ -8799,7 +8811,8 @@ pub const Runtime = struct {
                         } else |_| {}
                     }
                 }
-                if (score < 0.35) continue;
+                if (score < 0.45) continue;
+                if (cross_project) score += 0.25;
 
                 var ev = std.ArrayList([]const u8).empty;
                 if (arrayValue(props.get("evidenceQids"))) |arr| {
@@ -8874,8 +8887,11 @@ pub const Runtime = struct {
                     try analogy_buf.writer.print("\n- [{s}] (analogous mechanism) {s}", .{ m_item.qid, m_item.text });
                 }
 
-                // Pack concrete supporting raw episodes (`evidenceQids`) alongside the Mechanism!
+                // Pack concrete supporting raw episodes (`evidenceQids`) alongside the Mechanism
+                // (capped at 4 raw items per Mechanism so multiple distinct Mechanisms can fit).
+                var packed_ev_for_mech: usize = 0;
                 for (mc.evidence_qids) |ev_qid| {
+                    if (packed_ev_for_mech >= 4) break;
                     if (supp.items.containsQid(ev_qid)) continue;
                     const ev_node = (try self.store.getNode(allocator, ev_qid)) orelse continue;
                     defer self.store.freeNode(allocator, ev_node);
@@ -8896,6 +8912,7 @@ pub const Runtime = struct {
                         continue;
                     }
                     analogy_used += ev_toks;
+                    packed_ev_for_mech += 1;
                     try analogy_buf.writer.print("\n  * Source episode [{s}]: {s}", .{ ev_item.qid, ev_item.text });
                 }
             }
@@ -8928,23 +8945,34 @@ pub const Runtime = struct {
         }
 
         // 3. Cross-Cluster MMR / Structural Bridging (~45% budget + unused spillover!):
-        // Ensure scoped high-salience constraint memories across ALL sessions in `scope`
+        // When the query pitches/evaluates a design, proposal, or constraint collision,
+        // ensure scoped high-salience constraint memories across ALL sessions in `scope`
         // enter the candidate pool even when they share few surface nouns with `query`.
         removeDuplicateItems(results, &supp.items);
-        try self.augmentWithScopedConstraintCandidates(
-            allocator,
-            arena,
-            query,
-            scope,
-            valid_at,
-            event_window,
-            include_evidence,
-            include_debug,
-            results,
-        );
+        const proposal_query = isProposalOrConstraintQuery(query);
+        if (proposal_query) {
+            try self.augmentWithScopedConstraintCandidates(
+                allocator,
+                arena,
+                query,
+                scope,
+                valid_at,
+                event_window,
+                include_evidence,
+                include_debug,
+                results,
+            );
+        }
 
-        // Reserve ~70 tokens of prompt formatting headroom so `tokenEstimate <= budgetTokens`.
-        const mmr_budget = (budget -| supp.tokens_used) -| 70;
+        // Account for BOTH `leading_prompt` and `supp.items` rendered in `promptFromContext`
+        // so final `tokenEstimate <= budgetTokens` strictly holds.
+        var supp_context_tokens: usize = 0;
+        for (supp.items.items.items) |sit| {
+            supp_context_tokens += estimateItemTokens(sit) + 12;
+        }
+        const pre_mmr_lead_tokens = estimatePromptTokens(analogy_buf.written()) +
+            estimatePromptTokens(constraint_buf.written());
+        const mmr_budget = (budget -| (pre_mmr_lead_tokens + supp_context_tokens)) -| 140;
         if (results.items.items.len > 0 and mmr_budget > 0) {
             const query_toks = try cognition.contentTokenSet(arena, query);
             var mmr_cands = try arena.alloc(cognition.MmrCandidate, results.items.items.len);
@@ -8962,30 +8990,37 @@ pub const Runtime = struct {
                 const item_toks = try cognition.contentTokenSet(arena, it.text);
                 const lex_sim = cognition.jaccardSortedSets(query_toks, item_toks);
                 const sess_key: ?[]const u8 = if (it.raw_source) |rs| (rs.session_id orelse rs.session_qid) else null;
+                const base_score: f32 = if (proposal_query)
+                    0.35 * norm_rel + 0.20 * lex_sim + 1.05 * c_sal
+                else
+                    0.55 * norm_rel + 0.40 * lex_sim + 0.08 * c_sal;
 
                 mmr_cands[idx] = .{
                     .index = idx,
                     .session_key = sess_key,
                     .text = it.text,
-                    .base_score = 0.45 * norm_rel + 0.25 * lex_sim + 0.85 * c_sal,
+                    .base_score = base_score,
                     .tokens = estimateItemTokens(it) + 8,
                 };
             }
 
             const selected_indices = try cognition.selectCrossClusterMmr(arena, mmr_cands, mmr_budget);
             if (selected_indices.len > 0) {
-                var keep_qids = try arena.alloc([]const u8, selected_indices.len);
-                for (selected_indices, 0..) |sel_idx, pos| {
-                    keep_qids[pos] = results.items.items[sel_idx].qid;
-                    if (constraint_scores[sel_idx] >= 0.35) {
-                        if (!has_constraints_section) {
-                            try constraint_buf.writer.writeAll("\n## Constraints & Boundary Conditions");
-                            has_constraints_section = true;
+                if (proposal_query and !has_constraints_section) {
+                    var listed_constraints: usize = 0;
+                    for (selected_indices) |sel_idx| {
+                        if (listed_constraints >= 3) break;
+                        if (constraint_scores[sel_idx] >= 0.35) {
+                            if (!has_constraints_section) {
+                                try constraint_buf.writer.writeAll("\n## Constraints & Boundary Conditions");
+                                has_constraints_section = true;
+                            }
+                            try constraint_buf.writer.print(
+                                "\n- [{s}] (constraint) {s}",
+                                .{ results.items.items[sel_idx].qid, results.items.items[sel_idx].text },
+                            );
+                            listed_constraints += 1;
                         }
-                        try constraint_buf.writer.print(
-                            "\n- [{s}] (constraint) {s}",
-                            .{ results.items.items[sel_idx].qid, results.items.items[sel_idx].text },
-                        );
                     }
                 }
                 // Reorder `results` in MMR selection order and free unselected items.
@@ -9000,8 +9035,25 @@ pub const Runtime = struct {
             if (analogy_count > 0) try lead.writer.writeAll(analogy_buf.written());
             if (has_constraints_section) try lead.writer.writeAll(constraint_buf.written());
             supp.leading_prompt = try lead.toOwnedSlice();
-            supp.tokens_used = estimatePromptTokens(supp.leading_prompt.?) + 24;
+            supp.tokens_used = estimatePromptTokens(supp.leading_prompt.?) + supp_context_tokens + 40;
+        } else {
+            supp.tokens_used = supp_context_tokens;
         }
+    }
+
+    fn isProposalOrConstraintQuery(query: []const u8) bool {
+        const cues = [_][]const u8{
+            "propos",      "pitch",       "architect",   "design",
+            "stress-test", "stress test", "collide",     "collision",
+            "constraint",  "tradeoff",    "trade-off",   "should we",
+            "let's",       "lets ",       "plan",        "pipeline",
+            "invariant",   "policy",      "violat",      "critique",
+            "evaluate",
+        };
+        for (cues) |cue| {
+            if (std.ascii.indexOfIgnoreCase(query, cue) != null) return true;
+        }
+        return false;
     }
 
     fn augmentWithScopedConstraintCandidates(
@@ -11744,6 +11796,7 @@ fn isRawInspectProperty(key: []const u8) bool {
 fn eventTimestampFromObject(label: []const u8, props: *const ObjectMap) ?[]const u8 {
     if (std.mem.eql(u8, label, "Message") or std.mem.eql(u8, label, "Chunk") or
         std.mem.eql(u8, label, "Assertion") or std.mem.eql(u8, label, "Observation") or
+        std.mem.eql(u8, label, "ToolCall") or
         std.mem.eql(u8, label, "Mechanism") or std.mem.eql(u8, label, "Hypothesis"))
     {
         return optionalStringField(props, "createdAt");

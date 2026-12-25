@@ -388,7 +388,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasWordPrefix(tokens, &.{
         "advanc",     "increment", "cursor",   "watermark", "offset",
         "pointer",    "stepper",   "checkpoint", "dequeue", "consum",
-        "handoff",    "progress",  "bookmark", "seq",
+        "handoff",    "progress",  "bookmark", "seq",       "horizon",
     }) or containsPhraseIgnoreCase(text, "indexed forward") or
         containsPhraseIgnoreCase(text, "moves forward") or
         containsPhraseIgnoreCase(text, "stepped ahead") or
@@ -397,7 +397,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
         mask |= CausalOp.advance_state.bit();
     }
 
-    if (hasExactWord(tokens, &.{ "before", "early", "premature", "prematurely", "optimistic", "optimistically", "eager", "eagerly" }) or
+    if (hasExactWord(tokens, &.{ "before", "early", "premature", "prematurely", "optimistic", "optimistically", "eager", "eagerly", "preceding" }) or
         containsPhraseIgnoreCase(text, "prior to") or
         containsPhraseIgnoreCase(text, "ahead of") or
         containsPhraseIgnoreCase(text, "without waiting") or
@@ -410,7 +410,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasWordPrefix(tokens, &.{
         "ack",        "confirm",   "validat",  "verif",     "idempoten",
         "settl",      "flush",     "persist",  "quorum",    "receipt",
-        "downstream", "complet",   "sink",
+        "downstream", "complet",   "sink",     "latch",
     })) {
         mask |= CausalOp.verify_ack.bit();
     }
@@ -427,8 +427,10 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasWordPrefix(tokens, &.{
         "doubl",      "duplicat",  "overcharg", "overdos",  "overdispens",
         "glitch",     "corrupt",   "drift",     "mismatch", "diverg",
-        "reexecut",   "twice",     "amplif",    "skip",     "drop",
-    }) or containsPhraseIgnoreCase(text, "re-run") or
+        "reexecut",   "twice",     "amplif",    "skip",     "reemitt",
+    }) or hasExactWord(tokens, &.{ "drop", "dropped", "drops" }) or
+        containsPhraseIgnoreCase(text, "re-run") or
+        containsPhraseIgnoreCase(text, "re-emitt") or
         containsPhraseIgnoreCase(text, "re-execut") or
         containsPhraseIgnoreCase(text, "over-charg") or
         containsPhraseIgnoreCase(text, "over-dispens") or
@@ -442,12 +444,17 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
         "idempoten",
     }) or containsPhraseIgnoreCase(text, "two-phase") or
         containsPhraseIgnoreCase(text, "two phase") or
+        containsPhraseIgnoreCase(text, "two-stage") or
+        containsPhraseIgnoreCase(text, "two_stage") or
         containsPhraseIgnoreCase(text, "2pc") or
         containsPhraseIgnoreCase(text, "only after") or
         containsPhraseIgnoreCase(text, "hold until") or
+        containsPhraseIgnoreCase(text, "pinned until") or
+        containsPhraseIgnoreCase(text, "stays pinned") or
         containsPhraseIgnoreCase(text, "holding a") or
         containsPhraseIgnoreCase(text, "defer") or
         containsPhraseIgnoreCase(text, "commit after") or
+        containsPhraseIgnoreCase(text, "strictly upon") or
         containsPhraseIgnoreCase(text, "until ack") or
         containsPhraseIgnoreCase(text, "until confirm") or
         containsPhraseIgnoreCase(text, "until sensor"))
@@ -476,16 +483,19 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasWordPrefix(tokens, &.{
         "delay",      "lag",       "lagged",    "lagging",   "window",
         "sampl",      "telemetry", "feedback",  "periodic",  "interval",
-    }) or (hasExactWord(tokens, &.{"stale"}) and hasWordPrefix(tokens, &.{ "metric", "sensor", "signal", "reading", "sample", "feedback" })))
+    }) or hasExactWord(tokens, &.{"late"}) or
+        containsPhraseIgnoreCase(text, "round-trip") or
+        (hasExactWord(tokens, &.{"stale"}) and hasWordPrefix(tokens, &.{ "metric", "sensor", "signal", "reading", "sample", "feedback" })))
     {
         mask |= CausalOp.feedback_delay.bit();
     }
 
-    if (hasWordPrefix(tokens, &.{
+    if ((hasWordPrefix(tokens, &.{
         "oscillat",   "thrash",    "flapping",  "flap",      "overshoot",
         "undershoot", "hunting",   "bounc",     "instabil",  "unstabl",
-        "ringing",    "swing",
-    }) or containsPhraseIgnoreCase(text, "ping-pong"))
+        "ringing",
+    }) or (hasExactWord(tokens, &.{ "swing", "swings", "swung" }) and !containsPhraseIgnoreCase(text, "swinging-bucket")) or
+        containsPhraseIgnoreCase(text, "ping-pong")))
     {
         mask |= CausalOp.oscillation.bit();
     }
@@ -585,7 +595,10 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasOp(mask, .retry_timeout) and (hasOp(mask, .duplicate_drift) or hasOp(mask, .advance_state))) {
         try addTemplate(arena, &composite, &patterns_buf, &summary_buf, "retry_amplification_duplicate_effect");
     }
-    if (hasOp(mask, .two_phase_hold) and (hasOp(mask, .verify_ack) or hasOp(mask, .advance_state))) {
+    if (hasOp(mask, .two_phase_hold) and
+        (hasOp(mask, .before_gate) or hasOp(mask, .retry_timeout) or containsPhraseIgnoreCase(text, "two-phase") or containsPhraseIgnoreCase(text, "two phase") or containsPhraseIgnoreCase(text, "two-stage") or containsPhraseIgnoreCase(text, "two_stage")) and
+        (hasOp(mask, .verify_ack) or hasOp(mask, .advance_state)))
+    {
         try addTemplate(arena, &composite, &patterns_buf, &summary_buf, "two_phase_commit_ack_gate");
     }
     if (hasOp(mask, .oscillation) and (hasOp(mask, .feedback_delay) or hasOp(mask, .damping_hold) or hasOp(mask, .retry_timeout))) {
@@ -600,7 +613,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     if (hasOp(mask, .release_drop) and hasOp(mask, .two_phase_hold) and hasOp(mask, .verify_ack)) {
         try addTemplate(arena, &composite, &patterns_buf, &summary_buf, "scoped_lifetime_barrier_sync");
     }
-    if (hasOp(mask, .capacity_exhaust) and (hasOp(mask, .retry_timeout) or hasOp(mask, .concurrent_race) or hasOp(mask, .duplicate_drift))) {
+    if (hasOp(mask, .capacity_exhaust) and (hasOp(mask, .retry_timeout) or hasOp(mask, .concurrent_race))) {
         try addTemplate(arena, &composite, &patterns_buf, &summary_buf, "bounded_capacity_exhaustion_under_retry");
     }
     if (hasOp(mask, .capacity_exhaust) and (containsPhraseIgnoreCase(text, "bulkhead") or
@@ -726,23 +739,33 @@ pub fn scoreAnalogicalMatch(
 
     if (matched_composite == 0 and shared_ops < 2) return 0;
 
-    // 3. Structural intervention bonus: reward mechanisms that also carry a
-    // known structural fix/gate topology for the matched failure mode.
+    // 3. Structural intervention bonus + specificity penalty against noisy
+    // multi-tag grab-bag mechanisms carrying unrelated failure templates.
     var has_intervention = false;
+    var unmatched_failure_tags: usize = 0;
     for (mech_tags) |m_tag| {
+        var is_int = false;
+        var is_tpl = false;
         for (topology_templates) |tpl| {
-            if (tpl.is_intervention and std.mem.eql(u8, m_tag, tpl.tag)) {
-                has_intervention = true;
+            if (std.mem.eql(u8, m_tag, tpl.tag)) {
+                is_tpl = true;
+                is_int = tpl.is_intervention;
                 break;
             }
         }
+        if (is_int) {
+            has_intervention = true;
+        } else if (is_tpl and !sliceContains(query_sig.composite_tags, m_tag)) {
+            unmatched_failure_tags += 1;
+        }
     }
     const intervention_bonus: f32 = if (has_intervention) 0.15 else 0.0;
+    const noise_penalty: f32 = @min(0.36, @as(f32, @floatFromInt(unmatched_failure_tags)) * 0.14);
 
     if (query_sig.composite_tags.len > 0) {
-        return std.math.clamp(0.55 * composite_score + 0.30 * op_coverage + intervention_bonus, 0.0, 1.0);
+        return std.math.clamp(0.55 * composite_score + 0.30 * op_coverage + intervention_bonus - noise_penalty, 0.0, 1.0);
     }
-    return std.math.clamp(0.75 * op_coverage + intervention_bonus, 0.0, 1.0);
+    return std.math.clamp(0.75 * op_coverage + intervention_bonus - noise_penalty, 0.0, 1.0);
 }
 
 fn isUnresolvedOpenHypothesisOnly(text: []const u8) bool {
@@ -764,9 +787,67 @@ fn extractMechanisms(arena: std.mem.Allocator, turns: []const TurnEpisode) ![]In
     var out = std.ArrayList(InducedMechanism).empty;
     if (turns.len == 0) return out.toOwnedSlice(arena);
 
-    // Group turns by session (when session_qid or session_id is present) so
-    // multi-turn failure -> diagnosis -> fix arcs unify into one Mechanism
-    // citing all contributing raw items across the session.
+    // Pre-scan per-turn causal signatures so multi-session failure -> fix arcs
+    // (e.g. session N diagnoses a failure and session N+1 applies the verified
+    // fix) unify into one validated Mechanism, while unresolved failures and
+    // routine zero-failure chores are excluded.
+    const TurnScan = struct {
+        sig: StructuralSignature,
+        has_tool_error: bool = false,
+        has_tool_success: bool = false,
+        has_fix_obs: bool = false,
+        has_resolution_cue: bool = false,
+    };
+    var scans = try arena.alloc(TurnScan, turns.len);
+    for (turns, 0..) |t, idx| {
+        var tbuf = std.ArrayList(u8).empty;
+        var has_err = false;
+        var has_succ = false;
+        var has_fobs = false;
+        for (t.items) |it| {
+            if (it.kind == .tool_call) {
+                if (it.status) |st| {
+                    if (std.ascii.eqlIgnoreCase(st, "error") or std.ascii.eqlIgnoreCase(st, "failed")) has_err = true;
+                    if (std.ascii.eqlIgnoreCase(st, "success") or std.ascii.eqlIgnoreCase(st, "ok")) has_succ = true;
+                }
+            }
+            if (it.kind == .observation) {
+                if (it.obs_type) |ot| {
+                    if (containsPhraseIgnoreCase(ot, "fix") or containsPhraseIgnoreCase(ot, "resolv")) has_fobs = true;
+                }
+            }
+            if (tbuf.items.len > 0) try tbuf.append(arena, '\n');
+            try tbuf.appendSlice(arena, it.text);
+        }
+        const tsig = try extractStructuralSignature(arena, tbuf.items);
+        var has_intervention_tpl = false;
+        for (tsig.composite_tags) |ctag| {
+            for (topology_templates) |tpl| {
+                if (tpl.is_intervention and std.mem.eql(u8, tpl.tag, ctag)) {
+                    has_intervention_tpl = true;
+                    break;
+                }
+            }
+        }
+        const has_res = has_fobs or
+            (has_intervention_tpl and !has_err) or
+            containsPhraseIgnoreCase(tbuf.items, "fixed") or
+            containsPhraseIgnoreCase(tbuf.items, "resolved") or
+            containsPhraseIgnoreCase(tbuf.items, "mitigated") or
+            containsPhraseIgnoreCase(tbuf.items, "stabilized") or
+            containsPhraseIgnoreCase(tbuf.items, "deployed") or
+            containsPhraseIgnoreCase(tbuf.items, "applied") or
+            containsPhraseIgnoreCase(tbuf.items, "vanished") or
+            containsPhraseIgnoreCase(tbuf.items, "eliminated");
+        scans[idx] = .{
+            .sig = tsig,
+            .has_tool_error = has_err,
+            .has_tool_success = has_succ,
+            .has_fix_obs = has_fobs,
+            .has_resolution_cue = has_res,
+        };
+    }
+
     var claimed_turns = try arena.alloc(bool, turns.len);
     @memset(claimed_turns, false);
 
@@ -776,31 +857,73 @@ fn extractMechanisms(arena: std.mem.Allocator, turns: []const TurnEpisode) ![]In
 
         var group_indices = std.ArrayList(usize).empty;
         try group_indices.append(arena, i);
+        claimed_turns[i] = true;
+
+        var group_mask: u16 = scans[i].sig.op_mask;
+        var group_has_err_only = (scans[i].has_tool_error or scans[i].sig.has_failure_cue) and !scans[i].has_resolution_cue;
+
         if (sess_key) |sk| {
             if (sk.len > 0) {
                 for (turns[i + 1 ..], i + 1..) |later, j| {
+                    if (claimed_turns[j]) continue;
                     const later_key = later.session_id orelse later.session_qid orelse continue;
                     if (std.mem.eql(u8, sk, later_key)) {
                         try group_indices.append(arena, j);
                         claimed_turns[j] = true;
+                        group_mask |= scans[j].sig.op_mask;
+                        if (scans[j].has_resolution_cue) group_has_err_only = false;
                     }
                 }
             }
         }
-        claimed_turns[i] = true;
+
+        // If this session diagnosed a failure without resolving it yet, look ahead
+        // up to 4 turns in the same scope for its paired verified fix session!
+        if (group_has_err_only and group_mask != 0) {
+            const lookahead_end = @min(turns.len, i + 5);
+            for (i + 1..lookahead_end) |j| {
+                if (claimed_turns[j]) continue;
+                if (!scans[j].has_resolution_cue or scans[j].has_tool_error) continue;
+                var has_explicit_fix = scans[j].has_fix_obs;
+                if (!has_explicit_fix) {
+                    for (scans[j].sig.composite_tags) |ctag| {
+                        for (topology_templates) |tpl| {
+                            if (tpl.is_intervention and std.mem.eql(u8, tpl.tag, ctag)) {
+                                has_explicit_fix = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!has_explicit_fix) continue;
+                if ((scans[j].sig.op_mask & group_mask) != 0) {
+                    try group_indices.append(arena, j);
+                    claimed_turns[j] = true;
+                    group_mask |= scans[j].sig.op_mask;
+                    break;
+                }
+            }
+        }
 
         var combined = std.ArrayList(u8).empty;
         var evidence = std.ArrayList([]const u8).empty;
         var exemplifies = std.ArrayList([]const u8).empty;
         var privacy: PrivacyClass = .public;
         var has_any_item = false;
-        var has_tool_error_or_fix = false;
+        var has_tool_error = false;
+        var has_tool_success = false;
+        var has_fix_obs = false;
+        var has_resolution_cue = false;
         var created_at: ?[]const u8 = null;
 
         for (group_indices.items) |idx| {
             const t = turns[idx];
             privacy = PrivacyClass.strictest(privacy, t.privacy_class);
             if (created_at == null) created_at = t.timestamp;
+            if (scans[idx].has_tool_error) has_tool_error = true;
+            if (scans[idx].has_tool_success) has_tool_success = true;
+            if (scans[idx].has_fix_obs) has_fix_obs = true;
+            if (scans[idx].has_resolution_cue) has_resolution_cue = true;
             var turn_contributed = false;
 
             for (t.items) |item| {
@@ -808,20 +931,6 @@ fn extractMechanisms(arena: std.mem.Allocator, turns: []const TurnEpisode) ![]In
                 has_any_item = true;
                 privacy = PrivacyClass.strictest(privacy, item.privacy_class);
                 if (created_at == null) created_at = item.timestamp;
-                if (item.kind == .tool_call) {
-                    if (item.status) |st| {
-                        if (std.ascii.eqlIgnoreCase(st, "error") or std.ascii.eqlIgnoreCase(st, "failed")) {
-                            has_tool_error_or_fix = true;
-                        }
-                    }
-                }
-                if (item.kind == .observation) {
-                    if (item.obs_type) |ot| {
-                        if (containsPhraseIgnoreCase(ot, "fix") or containsPhraseIgnoreCase(ot, "resolv")) {
-                            has_tool_error_or_fix = true;
-                        }
-                    }
-                }
                 if (combined.items.len > 0) try combined.append(arena, '\n');
                 try combined.appendSlice(arena, item.text);
                 try appendUniqueStr(arena, &evidence, item.qid);
@@ -849,9 +958,23 @@ fn extractMechanisms(arena: std.mem.Allocator, turns: []const TurnEpisode) ![]In
         if (isUnresolvedOpenHypothesisOnly(text_slice)) continue;
 
         const sig = try extractStructuralSignature(arena, text_slice);
-        const qualifies = sig.composite_tags.len > 0 and
-            (sig.has_failure_cue or has_tool_error_or_fix) and
-            (sig.has_causal_or_fix_cue or has_tool_error_or_fix or @popCount(sig.op_mask) >= 4);
+        var has_failure_tpl = false;
+        var has_intervention_tpl = false;
+        for (sig.composite_tags) |ctag| {
+            for (topology_templates) |tpl| {
+                if (std.mem.eql(u8, tpl.tag, ctag)) {
+                    if (tpl.is_intervention) has_intervention_tpl = true else has_failure_tpl = true;
+                }
+            }
+        }
+        // A transferable Mechanism requires BOTH a real failure/anomaly topology
+        // AND a verified resolution/intervention (never an unsolved bug report
+        // with only `status == "error"`, and never a routine zero-failure chore).
+        const has_real_failure = has_failure_tpl or has_tool_error or sig.has_failure_cue;
+        const has_verified_resolution = has_fix_obs or
+            (has_resolution_cue and (!has_tool_error or has_tool_success)) or
+            (has_intervention_tpl and (!has_tool_error or has_tool_success));
+        const qualifies = sig.composite_tags.len > 0 and has_real_failure and has_verified_resolution;
         if (!qualifies) continue;
 
         const display_text = try std.fmt.allocPrint(
@@ -1470,13 +1593,26 @@ fn normalizeOutcomeValueMode(arena: std.mem.Allocator, raw: []const u8, allow_ca
         }
     }
 
-    if (allow_categorical and words.len <= 4) {
+    if (allow_categorical and words.len <= 5) {
+        // Check if this is a single contiguous symbolic outcome code (e.g.
+        // `CRYSTAL_LATTICE_STABLE`, `FIBRIL_PRECIP_COLLAPSE_91`, `CRC_EPOCH_TEAR_77`,
+        // `quorum_commit`): preserve the exact normalized identifier!
+        const is_single_code_token = std.mem.indexOfAny(u8, trimmed, " \t") == null and
+            (std.mem.indexOfScalar(u8, trimmed, '_') != null or std.mem.indexOfScalar(u8, trimmed, '-') != null) and
+            words.len >= 2;
+        if (is_single_code_token) {
+            var cat = std.ArrayList(u8).empty;
+            for (words, 0..) |w, idx| {
+                if (idx > 0) try cat.append(arena, '_');
+                try cat.appendSlice(arena, w);
+            }
+            if (cat.items.len >= 2 and cat.items.len <= 56) return try cat.toOwnedSlice(arena);
+        }
         // Check if this is a clean categorical value vs generic pass/fail.
         if (words.len == 1) {
             if (isBinaryOkWord(words[0])) return "ok";
             if (isBinaryFaultWord(words[0])) return "fault";
         }
-        // Check multi-word categorical identifier like `quorum_commit`, `strict_reject`, `degraded_fallback`.
         var all_pass = false;
         var all_fail = false;
         for (words) |w| {
@@ -1558,7 +1694,8 @@ fn extractFactorsFromJsonObject(
             std.ascii.eqlIgnoreCase(raw_key, "result") or
             std.ascii.eqlIgnoreCase(raw_key, "status") or
             std.ascii.eqlIgnoreCase(raw_key, "verdict") or
-            std.ascii.eqlIgnoreCase(raw_key, "behavior"))
+            std.ascii.eqlIgnoreCase(raw_key, "behavior") or
+            std.ascii.eqlIgnoreCase(raw_key, "morphology"))
         {
             if (val == .string) {
                 if (try normalizeOutcomeValue(arena, val.string)) |norm_out| {
@@ -1680,7 +1817,9 @@ fn appendFactorListPhrase(
             skip = 5;
         }
         const piece = std.mem.trim(u8, phrase[cursor..next_split], " \t\r\n");
-        if (piece.len > 0) {
+        // Skip `key=value` tokens here (`key=false` / `key=none` were already
+        // classified with exact polarity in Step 1).
+        if (piece.len > 0 and std.mem.indexOfScalar(u8, piece, '=') == null) {
             if (try normalizeFactorName(arena, piece)) |nf| {
                 try appendUniqueStr(arena, target, nf);
             }
@@ -1723,6 +1862,8 @@ fn extractFactorsAndOutcomeFromText(
                         std.ascii.eqlIgnoreCase(v, "off") or
                         std.ascii.eqlIgnoreCase(v, "disabled") or
                         std.ascii.eqlIgnoreCase(v, "inactive") or
+                        std.ascii.eqlIgnoreCase(v, "no") or
+                        std.ascii.eqlIgnoreCase(v, "none") or
                         std.ascii.eqlIgnoreCase(v, "0"))
                     {
                         try appendUniqueStr(arena, negated, nk);
@@ -1745,10 +1886,12 @@ fn extractFactorsAndOutcomeFromText(
     // 2. Explicit arrow or outcome label (`-> fault`, `=> quorum_commit`, `outcome: ok`, `result: failed`)
     const arrow_markers = [_][]const u8{
         "=>",            "->",            "outcome:",      "result:",
-        "status:",       "verdict:",      "routed to ",    "routes to ",
-        "switched to ",  "defaults to ",  "returned ",     "returns ",
-        "yielded ",      "yields ",       "commits via ",  "uses ",
-        "enforces ",     "operates in ",
+        "status:",       "verdict:",      "returned ",     "returns ",
+        "produced ",     "produces ",     "triggered ",    "triggers ",
+        "exhibited ",    "exhibits ",     "achieved ",     "achieves ",
+        "yielded ",      "yields ",       "routed to ",    "routes to ",
+        "switched to ",  "defaults to ",  "commits via ",  "enforces ",
+        "operates in ",
     };
     for (arrow_markers) |marker| {
         if (std.ascii.indexOfIgnoreCase(text, marker)) |pos| {
@@ -1765,6 +1908,7 @@ fn extractFactorsAndOutcomeFromText(
                 rhs;
             if (try normalizeOutcomeValue(arena, clean_rhs)) |no| {
                 outcome_out.* = no;
+                break;
             }
         }
     }
@@ -2260,6 +2404,29 @@ fn evaluateAntecedent(
         null,
     )) orelse return false;
 
+    // For 1-factor single-regime rules, reject trivial background status rules
+    // (`outcome == "ok"` or `"fault"`) that merely track high-base-rate routine
+    // background turns or have zero observed contrast where `~A => ~Y`.
+    if (!is_conjunctive_pair and antecedent.len == 1) {
+        const generic_binary = std.mem.eql(u8, dominant, "ok") or std.mem.eql(u8, dominant, "fault");
+        if (generic_binary) {
+            var total_dominant: usize = 0;
+            for (episodes) |ep| {
+                if (std.mem.eql(u8, ep.outcome, dominant)) total_dominant += 1;
+            }
+            if (episodes.len >= 10 and total_dominant * 10 >= episodes.len * 7) return false;
+            if (built.boundary_exceptions.len == 0) {
+                var non_a_contrasts: usize = 0;
+                for (episodes) |ep| {
+                    if (!episodeHasFactor(ep, antecedent[0]) and !std.mem.eql(u8, ep.outcome, dominant)) {
+                        non_a_contrasts += 1;
+                    }
+                }
+                if (non_a_contrasts < 2) return false;
+            }
+        }
+    }
+
     try rules_out.append(arena, built);
     return true;
 }
@@ -2672,6 +2839,8 @@ const constraint_keywords = [_][]const u8{
     "isolation",     "speculative",   "violat",        "deadline",
     "budget",        "quota",         "threshold",     "bound",
     "constraint",    "guarantee",     "policy",        "uncompacted",
+    "directive",     "covenant",      "revocation",    "purge",
+    "unpurgeable",   "immutable",     "enclave",       "blinded",
 };
 
 /// Scores architectural/operational constraint density in `[0.0, 1.0]`.
@@ -2703,7 +2872,8 @@ pub fn constraintSalienceScore(arena: std.mem.Allocator, text: []const u8) !f32 
         }
     }
     const num_bonus: f32 = if (has_number) 0.15 else 0.0;
-    const raw = @as(f32, @floatFromInt(matched_distinct)) * 0.22 + @as(f32, @floatFromInt(hits)) * 0.04 + num_bonus;
+    const density_bonus: f32 = if (matched_distinct >= 3) 0.16 else 0.0;
+    const raw = @as(f32, @floatFromInt(matched_distinct)) * 0.22 + @as(f32, @floatFromInt(hits)) * 0.04 + num_bonus + density_bonus;
     return std.math.clamp(raw, 0.0, 1.0);
 }
 
@@ -2781,7 +2951,7 @@ pub fn selectCrossClusterMmr(
             else
                 false;
             const sim = if (same_session) 1.0 else jaccardSortedSets(token_sets[i], token_sets[j]);
-            if (same_session or sim >= 0.26) {
+            if (same_session or sim >= 0.20) {
                 const ri = findRoot(parent, i);
                 const rj = findRoot(parent, j);
                 if (ri != rj) parent[ri] = rj;

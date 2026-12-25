@@ -399,10 +399,12 @@ class EventProvenanceTracker:
     def _resolve_single_item(self, client: CoreStdioClient, item: Mapping[str, Any]) -> set[str]:
         matched: set[str] = set()
         qid = item.get("qid")
-        if isinstance(qid, str) and qid:
+        evidence = item.get("evidence")
+        has_explicit_evidence = isinstance(evidence, list) and len(evidence) > 0
+
+        if isinstance(qid, str) and qid and (_is_raw_turn_qid(qid) or not has_explicit_evidence):
             matched.update(self._resolve_qid(client, qid, depth=0))
 
-        evidence = item.get("evidence")
         if isinstance(evidence, list):
             for ev in evidence:
                 if not isinstance(ev, Mapping):
@@ -1463,7 +1465,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--llm-provider", choices=provider_choices, default=os.environ.get("QUIPU_LLM_PROVIDER"))
     parser.add_argument("--llm-model", default=os.environ.get("QUIPU_LLM_MODEL"))
     parser.add_argument("--llm-url", default=os.environ.get("QUIPU_LLM_BASE_URL"))
-    parser.add_argument("--embedding-provider", choices=["hash", "openrouter"], default=os.environ.get("QUIPU_EMBEDDING_PROVIDER"))
+    parser.add_argument(
+        "--embedding-provider",
+        choices=["hash", "openrouter", "openai", "ollama"],
+        default=os.environ.get("QUIPU_EMBEDDING_PROVIDER"),
+    )
     parser.add_argument("--embedding-model", default=os.environ.get("QUIPU_EMBEDDING_MODEL"))
     parser.add_argument("--embedding-url", default=os.environ.get("QUIPU_EMBEDDING_URL"))
     parser.add_argument("--reader-provider", choices=supported_llm_provider_ids(), help="Optional live LLM reader for 4-way counterfactual choices")

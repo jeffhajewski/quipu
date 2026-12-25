@@ -457,6 +457,21 @@ class CognitionEndToEndIntegrationTests(unittest.TestCase):
         self.assertEqual(b0_tracks["causal_abstraction"]["meanPrimaryScore"], 1.0)
         self.assertEqual(b0_tracks["belief_revision"]["meanPrimaryScore"], 1.0)
 
+        # B3_quipu_cognitive solves all 5 cognitive tracks within the 1,500-token budget.
+        b3_metrics = baselines[BASELINE_B3]["metrics"]
+        self.assertEqual(b3_metrics["meanPrimaryScore"], 1.0)
+        self.assertEqual(b3_metrics["primaryPassRate"], 1.0)
+        self.assertLessEqual(b3_metrics["meanTokensUsed"], 1500)
+        b3_tracks = baselines[BASELINE_B3]["byTrack"]
+        for track_name in (
+            "causal_abstraction",
+            "analogical_transfer",
+            "continuation_prospective",
+            "belief_revision",
+            "expansive_synthesis",
+        ):
+            self.assertEqual(b3_tracks[track_name]["meanPrimaryScore"], 1.0, f"B3 missed {track_name}")
+
         md = render_cognition_markdown(report)
         self.assertIn("QuipuCog-v1 Benchmark Report", md)
         self.assertIn("`B3_quipu_cognitive`", md)
