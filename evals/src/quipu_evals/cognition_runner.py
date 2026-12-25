@@ -404,12 +404,14 @@ class EventProvenanceTracker:
             self._pending_span_start = None
 
     def _close_pending_span(self, next_seq_exclusive: int) -> None:
-        if self._pending_span_start is None:
-            return
-        start_seq, ev_id = self._pending_span_start
-        if next_seq_exclusive > start_seq:
-            self._raw_seq_spans.append((start_seq, next_seq_exclusive, ev_id))
-        self._pending_span_start = None
+        if self._pending_span_start is not None:
+            start_seq, ev_id = self._pending_span_start
+            if next_seq_exclusive > start_seq:
+                self._raw_seq_spans.append((start_seq, next_seq_exclusive, ev_id))
+            self._pending_span_start = None
+        for idx, (s_seq, e_seq, e_id) in enumerate(self._raw_seq_spans):
+            if s_seq < next_seq_exclusive < e_seq:
+                self._raw_seq_spans[idx] = (s_seq, next_seq_exclusive, e_id)
 
     def forget_qids_for_events(self, event_ids: Sequence[str]) -> list[str]:
         qids: list[str] = []

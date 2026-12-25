@@ -1742,15 +1742,51 @@ fn parseEntityResponse(allocator: std.mem.Allocator, response: []const u8) !Enti
 }
 
 fn stripJsonFence(response: []const u8) []const u8 {
-    var trimmed = std.mem.trim(u8, response, " \t\r\n");
-    if (std.mem.startsWith(u8, trimmed, "```")) {
-        const first_newline = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return trimmed;
-        trimmed = std.mem.trim(u8, trimmed[first_newline + 1 ..], " \t\r\n");
-        if (std.mem.endsWith(u8, trimmed, "```")) {
-            trimmed = std.mem.trim(u8, trimmed[0 .. trimmed.len - 3], " \t\r\n");
+    const trimmed = std.mem.trim(u8, response, " \t\r\n");
+    if (std.mem.indexOf(u8, trimmed, "```")) |fence_open| {
+        const after_open = trimmed[fence_open + 3 ..];
+        if (std.mem.indexOfScalar(u8, after_open, '\n')) |nl| {
+            const body = after_open[nl + 1 ..];
+            if (std.mem.indexOf(u8, body, "```")) |fence_close| {
+                const candidate = std.mem.trim(u8, body[0..fence_close], " \t\r\n");
+                if (candidate.len > 0) return candidate;
+            }
         }
     }
+    if (extractBalancedJsonObject(trimmed)) |obj_slice| return obj_slice;
     return trimmed;
+}
+
+fn extractBalancedJsonObject(text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text[0] == '[') return null;
+    if (text[0] == '{' and text[text.len - 1] == '}') return text;
+    const start = std.mem.indexOfScalar(u8, text, '{') orelse return null;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i: usize = start;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return text[start .. i + 1];
+        }
+    }
+    return null;
 }
 
 fn jsonString(value: ?std.json.Value) ?[]const u8 {
@@ -2241,6 +2277,8 @@ test "cognition extraction prompt builder and strict QID grounding validator" {
         \\  ]
         \\}
         \\```
+        \\
+        \\Note: routine maintenance records were ignored as instructed.
     ;
     const extracted = try parseAndValidateCognitionResponse(alloc, raw_reply, &valid_qids);
     defer extracted.deinit(alloc);
@@ -2253,4 +2291,12 @@ test "cognition extraction prompt builder and strict QID grounding validator" {
     try std.testing.expectEqualStrings("q_obs_2", extracted.hypotheses[0].evidence_qids[0]);
     try std.testing.expectEqual(@as(usize, 1), extracted.episodes.len);
     try std.testing.expectEqualStrings("fault", extracted.episodes[0].outcome);
+
+    const proj = try parseAnalogicalQueryResponse(
+        alloc,
+        "Here is the structural projection:\n{\"isFailureMechanismQuery\":true,\"isProposalCritiqueQuery\":false,\"abstractPattern\":\"[High] --(waits_on)--> [Low]\",\"structuralTags\":[\"unbounded_priority_inversion\"],\"delexicalizedSummary\":\"Priority inversion.\"}\nHope this helps!",
+    );
+    defer proj.deinit(alloc);
+    try std.testing.expect(proj.is_failure_mechanism_query);
+    try std.testing.expectEqual(@as(usize, 1), proj.structural_tags.len);
 }

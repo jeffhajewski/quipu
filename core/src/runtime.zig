@@ -1050,23 +1050,44 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "params must be an object");
         };
 
+        return self.dispatchMethod(allocator, id, method, &params) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const err_name = @errorName(err);
+            const code = if (std.mem.indexOf(u8, err_name, "Provider") != null or
+                std.mem.indexOf(u8, err_name, "Embedding") != null)
+                "provider_error"
+            else
+                "storage_error";
+            var msg_buf: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "{s} failed: {s}", .{ method, err_name }) catch err_name;
+            return errorResponse(allocator, id, code, msg);
+        };
+    }
+
+    fn dispatchMethod(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: protocol.RpcId,
+        method: []const u8,
+        params: *const ObjectMap,
+    ) ![]u8 {
         if (std.mem.eql(u8, method, "system.health")) return self.systemHealth(allocator, id);
-        if (std.mem.eql(u8, method, "memory.remember")) return self.memoryRemember(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.search")) return self.memorySearch(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.retrieve")) return self.memoryRetrieve(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.answer")) return self.memoryAnswer(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.inspect")) return self.memoryInspect(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.forget")) return self.memoryForget(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.feedback")) return self.memoryFeedback(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.entityResolve.run")) return self.memoryEntityResolveRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.extract.run")) return self.memoryExtractRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.consolidate.run")) return self.memoryConsolidateRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.patterns.run")) return self.memoryPatternsRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.summaries.run")) return self.memorySummariesRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.cognition.run")) return self.memoryCognitionRun(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.core.get")) return self.memoryCoreGet(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.core.update")) return self.memoryCoreUpdate(allocator, id, &params);
-        if (std.mem.eql(u8, method, "memory.core.consolidate")) return self.memoryCoreConsolidate(allocator, id, &params);
+        if (std.mem.eql(u8, method, "memory.remember")) return self.memoryRemember(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.search")) return self.memorySearch(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.retrieve")) return self.memoryRetrieve(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.answer")) return self.memoryAnswer(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.inspect")) return self.memoryInspect(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.forget")) return self.memoryForget(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.feedback")) return self.memoryFeedback(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.entityResolve.run")) return self.memoryEntityResolveRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.extract.run")) return self.memoryExtractRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.consolidate.run")) return self.memoryConsolidateRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.patterns.run")) return self.memoryPatternsRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.summaries.run")) return self.memorySummariesRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.cognition.run")) return self.memoryCognitionRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.core.get")) return self.memoryCoreGet(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.core.update")) return self.memoryCoreUpdate(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.core.consolidate")) return self.memoryCoreConsolidate(allocator, id, params);
 
         return errorResponse(allocator, id, "not_found", "unsupported method");
     }

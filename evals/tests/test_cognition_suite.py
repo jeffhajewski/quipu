@@ -984,6 +984,49 @@ class CognitionEndToEndIntegrationTests(unittest.TestCase):
         self.assertIn("QuipuCog-v1 Benchmark Report", md)
         self.assertIn("`B3_quipu_cognitive`", md)
 
+    def test_provenance_tracker_clamps_non_ingest_span_before_next_ingest(self) -> None:
+        from quipu_evals.cognition_runner import EventProvenanceTracker
+        from quipu_evals.cognition_scenarios import CognitionEvent, CognitionMessage
+
+        tracker = EventProvenanceTracker()
+        ev1 = CognitionEvent(
+            event_id="ev_before_sleep",
+            time="2026-01-13T12:00:00Z",
+            session_id="s1",
+            scope={"projectId": "p1"},
+            privacy_class="normal",
+            messages=(CognitionMessage(role="user", content="Before sleep routine batch check."),),
+            tool_calls=(),
+            observations=(),
+        )
+        tracker.record_remembered_event(
+            ev1,
+            {"turnQid": "q_turn_100", "sessionQid": "q_sess_99", "messageQids": ["q_msg_101"]},
+        )
+        # Sleep step closes open span with conservative +64 cap (100..164), but sleep creates few seq IDs.
+        tracker.mark_non_ingest_boundary()
+        ev2 = CognitionEvent(
+            event_id="ev_after_sleep",
+            time="2026-01-18T17:00:00Z",
+            session_id="s2",
+            scope={"projectId": "p1"},
+            privacy_class="normal",
+            messages=(CognitionMessage(role="user", content="After sleep historical regime batch."),),
+            tool_calls=(),
+            observations=(),
+        )
+        tracker.record_remembered_event(
+            ev2,
+            {"turnQid": "q_turn_135", "sessionQid": "q_sess_134", "messageQids": ["q_msg_136"]},
+        )
+        tracker.mark_non_ingest_boundary()
+
+        qid_map = tracker.resolve_items_qid_map(
+            None,  # type: ignore[arg-type]
+            [{"qid": "q_obs_140", "text": "Observation inside ev_after_sleep"}],
+        )
+        self.assertEqual(qid_map["q_obs_140"], ["ev_after_sleep"])
+
 
 if __name__ == "__main__":
     unittest.main()

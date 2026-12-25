@@ -606,12 +606,42 @@ fn ownedUnique(allocator: std.mem.Allocator, question: []const u8, spans: []cons
 }
 
 fn stripJsonFence(reply: []const u8) []const u8 {
-    var trimmed = std.mem.trim(u8, reply, " \t\r\n");
-    if (std.mem.startsWith(u8, trimmed, "```")) {
-        const first_newline = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return trimmed;
-        trimmed = std.mem.trim(u8, trimmed[first_newline + 1 ..], " \t\r\n");
-        if (std.mem.endsWith(u8, trimmed, "```")) {
-            trimmed = std.mem.trim(u8, trimmed[0 .. trimmed.len - 3], " \t\r\n");
+    const trimmed = std.mem.trim(u8, reply, " \t\r\n");
+    if (std.mem.indexOf(u8, trimmed, "```")) |fence_open| {
+        const after_open = trimmed[fence_open + 3 ..];
+        if (std.mem.indexOfScalar(u8, after_open, '\n')) |nl| {
+            const body = after_open[nl + 1 ..];
+            if (std.mem.indexOf(u8, body, "```")) |fence_close| {
+                const candidate = std.mem.trim(u8, body[0..fence_close], " \t\r\n");
+                if (candidate.len > 0) return candidate;
+            }
+        }
+    }
+    const start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return trimmed;
+    if (trimmed.len > 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') return trimmed;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i: usize = start;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return trimmed[start .. i + 1];
         }
     }
     return trimmed;
