@@ -27,6 +27,7 @@ the eval harness call them, they have no schema, and no SDK wraps them.
 | `memory.consolidate.run` | runs pending `consolidate` jobs | [Operational methods](#operational-methods) |
 | `memory.summaries.run` | runs pending `summary` jobs | [Operational methods](#operational-methods) |
 | `memory.patterns.run` | runs pending `pattern` jobs | [Operational methods](#operational-methods) |
+| `memory.cognition.run` | runs higher-order cognitive induction (`auto`, `llm_only`, or `deterministic`) | [Operational methods](#operational-methods) |
 | `memory.entityResolve.run` | runs pending `entity_resolve` jobs | [Operational methods](#operational-methods) |
 
 The dispatcher's error responses carry one of three string codes:
@@ -58,6 +59,7 @@ Every result has `leasedCount`, `succeededCount`, `failedCount` and
 | `memory.consolidate.run` | `claims`, `earlier`, `updatesWritten` |
 | `memory.summaries.run` | `scopes` |
 | `memory.patterns.run` | `scopes` |
+| `memory.cognition.run` | `mode`, `scopesProcessed`, `mechanismsWritten`, `hypothesesWritten`, `prospectiveLinksWritten`, `rulesWritten`, `rulesSuperseded`, `retiredCount` |
 | `memory.entityResolve.run` | `materializedCount` |
 
 The extract, consolidate and summary runners answer `provider_error` when no

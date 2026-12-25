@@ -680,6 +680,11 @@ pub const RuntimeOptions = struct {
     /// claims. The job looks for earlier statements a claim replaces, using
     /// the extract provider.
     consolidate_updates: bool = false,
+    /// Cognitive sleep/retrieval mode: `.auto` prefers open-vocabulary LLM
+    /// extraction when an LLM provider is configured and falls back to
+    /// deterministic heuristics offline; `.llm_only` strictly disables all
+    /// deterministic heuristics; `.deterministic` runs only offline heuristics.
+    cognition_mode: cognition.CognitionMode = .auto,
 };
 
 /// Called from a worker thread when the last provider call of a background
@@ -819,7 +824,10 @@ pub const Runtime = struct {
             if (try self.startBackgroundPatterns(allocator, io)) return true;
             if (self.cognition_dirty) {
                 self.cognition_dirty = false;
-                _ = self.runCognitionJobsInternal(allocator, null, false) catch {};
+                const bg_mode: cognition.CognitionMode = if (self.options.cognition_mode == .llm_only) .llm_only else .deterministic;
+                if (bg_mode == .deterministic) {
+                    _ = self.runCognitionJobsWithMode(allocator, null, .deterministic) catch {};
+                }
             }
             self.background_dirty = false;
             return false;
@@ -2197,13 +2205,37 @@ pub const Runtime = struct {
                 return errorResponse(allocator, id, "invalid_request", "limit must be positive");
             }
         }
+        const effective_mode: cognition.CognitionMode = if (optionalStringField(params, "mode")) |raw_mode|
+            (cognition.CognitionMode.parse(raw_mode) orelse {
+                return errorResponse(allocator, id, "invalid_request", "mode must be auto, llm_only, or deterministic");
+            })
+        else
+            self.options.cognition_mode;
+
+        if (effective_mode == .llm_only and !extractProviderUsable(self.patternProvider())) {
+            return errorResponse(allocator, id, "provider_error", "memory.cognition.run in llm_only mode requires an active LLM provider");
+        }
+
         const has_scope = params.get("scope") != null and params.get("scope").? != .null;
         const filter_scope: ?Scope = if (has_scope) parseScope(params) else null;
-        const result = try self.runCognitionJobs(allocator, filter_scope);
+        const result = self.runCognitionJobsWithMode(allocator, filter_scope, effective_mode) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.ProviderUnavailable,
+            error.MissingProviderApiKey,
+            error.ProviderUnauthorized,
+            error.ProviderRequestFailed,
+            error.ProviderClientError,
+            error.ProviderTimeout,
+            error.InvalidProviderConfig,
+            error.InvalidProviderResponse,
+            => return errorResponse(allocator, id, "provider_error", @errorName(err)),
+            else => return err,
+        };
         const response = .{
             .jsonrpc = "2.0",
             .id = id,
             .result = .{
+                .mode = effective_mode.asString(),
                 .scopesProcessed = result.scopesProcessed,
                 .mechanismsWritten = result.mechanismsWritten,
                 .hypothesesWritten = result.hypothesesWritten,
@@ -2217,14 +2249,14 @@ pub const Runtime = struct {
     }
 
     pub fn runCognitionJobs(self: *Runtime, allocator: std.mem.Allocator, filter_scope: ?Scope) !CognitionRunResult {
-        return self.runCognitionJobsInternal(allocator, filter_scope, true);
+        return self.runCognitionJobsWithMode(allocator, filter_scope, self.options.cognition_mode);
     }
 
-    fn runCognitionJobsInternal(
+    pub fn runCognitionJobsWithMode(
         self: *Runtime,
         allocator: std.mem.Allocator,
         filter_scope: ?Scope,
-        allow_llm: bool,
+        mode: cognition.CognitionMode,
     ) !CognitionRunResult {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -2259,7 +2291,7 @@ pub const Runtime = struct {
 
         var total = CognitionRunResult{};
         for (scopes.values()) |sc| {
-            const part = try self.runScopeCognition(allocator, sc, allow_llm);
+            const part = try self.runScopeCognition(allocator, sc, mode);
             total.scopesProcessed += 1;
             total.mechanismsWritten += part.mechanismsWritten;
             total.hypothesesWritten += part.hypothesesWritten;
@@ -2275,19 +2307,38 @@ pub const Runtime = struct {
         self: *Runtime,
         allocator: std.mem.Allocator,
         exact_scope: Scope,
-        allow_llm: bool,
+        mode: cognition.CognitionMode,
     ) !CognitionRunResult {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
         const turns = try self.loadExactScopeTurnEpisodes(arena, exact_scope);
-        var analysis = try cognition.analyzeScope(arena, turns);
-
-        // Optional grounded LLM augmentation when `.http` or `.callback` provider is active.
         const endpoint = self.patternProvider();
-        if (allow_llm and extractProviderUsable(endpoint) and turns.len > 0) {
-            self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis) catch {};
+        var analysis: cognition.ScopeAnalysis = .{};
+
+        switch (mode) {
+            .deterministic => {
+                analysis = try cognition.analyzeScope(arena, turns);
+            },
+            .llm_only => {
+                if (!extractProviderUsable(endpoint)) return error.ProviderUnavailable;
+                if (turns.len > 0) {
+                    try self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, true);
+                }
+            },
+            .auto => {
+                // LLM-primary when a provider is configured: open-vocabulary LLM
+                // perception feeds the symbolic solver first, falling back to
+                // deterministic heuristics only offline or on provider failure.
+                if (extractProviderUsable(endpoint) and turns.len > 0) {
+                    if (self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, false)) |_| {} else |_| {
+                        analysis = try cognition.analyzeScope(arena, turns);
+                    }
+                } else {
+                    analysis = try cognition.analyzeScope(arena, turns);
+                }
+            },
         }
 
         var kept_qids = forgetting.QidList.init(arena);
@@ -2410,6 +2461,7 @@ pub const Runtime = struct {
                 const props = try stringifyAlloc(arena, .{
                     .kind = "causal_rule",
                     .qtype = "causal_rule",
+                    .ruleKind = rule.rule_kind,
                     .state = rule.state,
                     .validFrom = rule.valid_from,
                     .validTo = rule.valid_to,
@@ -2715,45 +2767,76 @@ pub const Runtime = struct {
         endpoint: providers.ProviderEndpoint,
         turns: []const cognition.TurnEpisode,
         analysis: *cognition.ScopeAnalysis,
+        pure_llm: bool,
     ) !void {
-        var flat_items = std.ArrayList(providers.CognitionTurnItem).empty;
         var item_priv = std.StringHashMap(cognition.PrivacyClass).init(arena);
         var item_turn = std.StringHashMap([]const u8).init(arena);
         var item_turn_seq = std.StringHashMap(usize).init(arena);
         var item_ts = std.StringHashMap(?[]const u8).init(arena);
 
-        const start_turn = if (turns.len > 40) turns.len - 40 else 0;
-        for (turns[start_turn..]) |turn| {
+        for (turns) |turn| {
             for (turn.items) |it| {
-                const kind_str = switch (it.kind) {
-                    .message => "message",
-                    .tool_call => "tool_call",
-                    .observation => "observation",
-                };
-                try flat_items.append(arena, .{
-                    .qid = it.qid,
-                    .kind = kind_str,
-                    .timestamp = it.timestamp orelse turn.timestamp,
-                    .text = it.text,
-                });
                 try item_priv.put(it.qid, cognition.PrivacyClass.strictest(turn.privacy_class, it.privacy_class));
                 try item_turn.put(it.qid, turn.episode_qid orelse turn.turn_qid);
                 try item_turn_seq.put(it.qid, turn.seq);
                 try item_ts.put(it.qid, it.timestamp orelse turn.timestamp);
             }
         }
-        if (flat_items.items.len == 0) return;
+        if (turns.len == 0) return;
 
-        const extracted = try providers.extractCognition(arena, self.options.io, endpoint, flat_items.items);
+        // Chunk across ALL chronological turns in windows of up to 48 turns
+        // (with 4-turn overlap) so >40-turn scopes never lose early sessions.
+        var all_mechs = std.ArrayList(providers.LlmMechanism).empty;
+        var all_hyps = std.ArrayList(providers.LlmHypothesis).empty;
+        var all_eps = std.ArrayList(providers.LlmFactorEpisode).empty;
+        var all_invs = std.ArrayList(providers.LlmInvariant).empty;
 
-        // Merge LLM Mechanisms (enriching with deterministic operator signature so
-        // analogical query scoring shares canonical primitive operator bits).
+        const window_turns: usize = 48;
+        const step_turns: usize = 44;
+        var win_start: usize = 0;
+        while (win_start < turns.len) {
+            const win_end = @min(turns.len, win_start + window_turns);
+            var flat_items = std.ArrayList(providers.CognitionTurnItem).empty;
+            for (turns[win_start..win_end]) |turn| {
+                for (turn.items) |it| {
+                    const kind_str = switch (it.kind) {
+                        .message => "message",
+                        .tool_call => "tool_call",
+                        .observation => "observation",
+                    };
+                    try flat_items.append(arena, .{
+                        .qid = it.qid,
+                        .kind = kind_str,
+                        .timestamp = it.timestamp orelse turn.timestamp,
+                        .text = it.text,
+                    });
+                }
+            }
+            if (flat_items.items.len > 0) {
+                const part = try providers.extractCognition(arena, self.options.io, endpoint, flat_items.items);
+                try all_mechs.appendSlice(arena, part.mechanisms);
+                try all_hyps.appendSlice(arena, part.hypotheses);
+                try all_eps.appendSlice(arena, part.episodes);
+                try all_invs.appendSlice(arena, part.invariants);
+            }
+            if (win_end >= turns.len) break;
+            win_start += step_turns;
+        }
+
+        const extracted = providers.LlmCognitionExtraction{
+            .mechanisms = all_mechs.items,
+            .hypotheses = all_hyps.items,
+            .episodes = all_eps.items,
+            .invariants = all_invs.items,
+        };
+
+        // 1. Merge LLM Mechanisms. In `pure_llm` mode, never inject hardcoded
+        // 15-template tags or `CausalOp` bitmasks (`op_mask = 0`).
         if (extracted.mechanisms.len > 0) {
             var mechs = std.ArrayList(cognition.InducedMechanism).empty;
             try mechs.appendSlice(arena, analysis.mechanisms);
             for (extracted.mechanisms) |lm| {
                 if (mechs.items.len > 0) {
-                    // Skip if deterministic pass already covered the exact evidence set.
                     var already = false;
                     for (mechs.items) |em| {
                         for (lm.evidence_qids) |lq| {
@@ -2766,10 +2849,16 @@ pub const Runtime = struct {
                     }
                     if (already) continue;
                 }
-                const sig = try cognition.extractStructuralSignature(arena, lm.summary);
+                const sig: cognition.StructuralSignature = if (pure_llm)
+                    .{}
+                else
+                    try cognition.extractStructuralSignature(arena, lm.summary);
+
                 var tags = std.ArrayList([]const u8).empty;
                 for (lm.structural_tags) |t| if (!stringListContains(tags.items, t)) try tags.append(arena, t);
-                for (sig.composite_tags) |t| if (!stringListContains(tags.items, t)) try tags.append(arena, t);
+                if (!pure_llm) {
+                    for (sig.composite_tags) |t| if (!stringListContains(tags.items, t)) try tags.append(arena, t);
+                }
 
                 var ev = std.ArrayList([]const u8).empty;
                 var ex = std.ArrayList([]const u8).empty;
@@ -2781,13 +2870,25 @@ pub const Runtime = struct {
                     if (item_turn.get(q)) |tq| if (!stringListContains(ex.items, tq)) try ex.append(arena, tq);
                     if (created == null) created = item_ts.get(q) orelse null;
                 }
-                const search_txt = try std.fmt.allocPrint(arena, "{s} {s}", .{ lm.search_text, sig.search_text });
+                var search_buf = std.ArrayList(u8).empty;
+                try search_buf.appendSlice(arena, lm.abstract_pattern);
+                try search_buf.append(arena, ' ');
+                for (tags.items) |t| {
+                    try search_buf.appendSlice(arena, t);
+                    try search_buf.append(arena, ' ');
+                }
+                try search_buf.appendSlice(arena, lm.search_text);
+                if (!pure_llm and sig.search_text.len > 0) {
+                    try search_buf.append(arena, ' ');
+                    try search_buf.appendSlice(arena, sig.search_text);
+                }
+
                 try mechs.append(arena, .{
                     .abstract_pattern = lm.abstract_pattern,
                     .structural_tags = try tags.toOwnedSlice(arena),
-                    .op_mask = sig.op_mask,
+                    .op_mask = if (pure_llm) 0 else sig.op_mask,
                     .text = lm.summary,
-                    .search_text = search_txt,
+                    .search_text = try search_buf.toOwnedSlice(arena),
                     .privacy_class = priv,
                     .created_at = created,
                     .evidence_qids = try ev.toOwnedSlice(arena),
@@ -2797,8 +2898,8 @@ pub const Runtime = struct {
             analysis.mechanisms = try mechs.toOwnedSlice(arena);
         }
 
-        // Merge LLM Hypotheses (including reverse prospective wakeup matching
-        // against later turns when the LLM identified an open hypothesis).
+        // 2. Merge LLM Hypotheses + reverse prospective wakeup matching (lexical
+        // wakeTriggers + quantized vector semantic similarity against later turns).
         if (extracted.hypotheses.len > 0) {
             var hyps = std.ArrayList(cognition.InducedHypothesis).empty;
             try hyps.appendSlice(arena, analysis.hypotheses);
@@ -2807,15 +2908,10 @@ pub const Runtime = struct {
                 const hstate: cognition.HypothesisState = if (is_open) .open else .falsified;
                 var already = false;
                 for (hyps.items) |eh| {
-                    if (eh.state == hstate) {
-                        for (lh.evidence_qids) |lq| {
-                            if (stringListContains(eh.evidence_qids, lq)) {
-                                already = true;
-                                break;
-                            }
-                        }
+                    if (eh.state == hstate and std.mem.eql(u8, eh.text, lh.text)) {
+                        already = true;
+                        break;
                     }
-                    if (already) break;
                 }
                 if (already) continue;
 
@@ -2832,7 +2928,7 @@ pub const Runtime = struct {
                     }
                 }
                 for (lh.evidence_qids) |q| {
-                    try ev.append(arena, q);
+                    if (!stringListContains(ev.items, q)) try ev.append(arena, q);
                     if (item_priv.get(q)) |p| priv = cognition.PrivacyClass.strictest(priv, p);
                     if (item_turn_seq.get(q)) |s| max_tseq = @max(max_tseq, s);
                     if (created == null) created = item_ts.get(q) orelse null;
@@ -2885,9 +2981,10 @@ pub const Runtime = struct {
             analysis.hypotheses = try hyps.toOwnedSlice(arena);
         }
 
-        // If deterministic causal rule extraction found no rules (e.g. purely
-        // unstructured conversational trials), run the exact mathematical solver
-        // over the LLM-extracted factor episodes!
+        // 3. Run the domain-agnostic mathematical contrastive solver over LLM episodes.
+        var combined_rules = std.ArrayList(cognition.InducedCausalRule).empty;
+        try combined_rules.appendSlice(arena, analysis.rules);
+
         if (analysis.rules.len == 0 and extracted.episodes.len >= 3) {
             var llm_eps = std.ArrayList(cognition.OutcomeEpisode).empty;
             for (extracted.episodes, 0..) |le, idx| {
@@ -2910,7 +3007,7 @@ pub const Runtime = struct {
                 var ts: ?[]const u8 = le.timestamp;
                 var ev = std.ArrayList([]const u8).empty;
                 for (le.evidence_qids) |q| {
-                    try ev.append(arena, q);
+                    if (!stringListContains(ev.items, q)) try ev.append(arena, q);
                     if (item_priv.get(q)) |p| priv = cognition.PrivacyClass.strictest(priv, p);
                     if (item_turn_seq.get(q)) |s| tseq = s;
                     if (ts == null) ts = item_ts.get(q) orelse null;
@@ -2926,8 +3023,70 @@ pub const Runtime = struct {
                     .evidence_qids = try ev.toOwnedSlice(arena),
                 });
             }
-            analysis.rules = try cognition.induceCausalRules(arena, llm_eps.items);
+            std.sort.insertion(cognition.OutcomeEpisode, llm_eps.items, {}, struct {
+                fn before(_: void, l: cognition.OutcomeEpisode, r: cognition.OutcomeEpisode) bool {
+                    if (l.timestamp != null and r.timestamp != null) {
+                        const cmp = std.mem.order(u8, l.timestamp.?, r.timestamp.?);
+                        if (cmp != .eq) return cmp == .lt;
+                    }
+                    return l.turn_seq < r.turn_seq;
+                }
+            }.before);
+            const solved = try cognition.induceCausalRules(arena, llm_eps.items);
+            try combined_rules.appendSlice(arena, solved);
         }
+
+        // 4. Persist LLM-extracted hard operational/architectural Invariants as
+        // `CausalRule` nodes (`rule_kind = "invariant"`) with full `EVIDENCED_BY`
+        // forgetting closure and bitemporal `valid_from` provenance.
+        for (extracted.invariants) |inv| {
+            var ev = std.ArrayList([]const u8).empty;
+            var priv: cognition.PrivacyClass = .normal;
+            var valid_from: ?[]const u8 = null;
+            for (inv.evidence_qids) |q| {
+                if (!stringListContains(ev.items, q)) try ev.append(arena, q);
+                if (item_priv.get(q)) |p| priv = cognition.PrivacyClass.strictest(priv, p);
+                if (item_ts.get(q)) |maybe_ts| {
+                    if (maybe_ts) |ts| {
+                        if (valid_from == null or std.mem.order(u8, ts, valid_from.?) == .lt) {
+                            valid_from = ts;
+                        }
+                    }
+                }
+            }
+            if (ev.items.len == 0) continue;
+            var dup_inv = false;
+            for (combined_rules.items) |existing_r| {
+                if (std.mem.eql(u8, existing_r.rule_kind, "invariant") and
+                    std.mem.eql(u8, existing_r.text, inv.text))
+                {
+                    dup_inv = true;
+                    break;
+                }
+            }
+            if (dup_inv) continue;
+
+            const rule_key = try std.fmt.allocPrint(arena, "invariant:{s}", .{inv.text});
+            const formatted_txt = try std.fmt.allocPrint(arena, "Operational invariant: {s}", .{inv.text});
+            try combined_rules.append(arena, .{
+                .rule_key = rule_key,
+                .rule_kind = "invariant",
+                .antecedent_factors = &.{},
+                .outcome = "invariant",
+                .state = "current",
+                .valid_from = valid_from,
+                .valid_to = null,
+                .base_text = formatted_txt,
+                .text = formatted_txt,
+                .search_text = inv.text,
+                .support_count = ev.items.len,
+                .contrast_count = 0,
+                .evidence_qids = try ev.toOwnedSlice(arena),
+                .privacy_class = priv,
+            });
+        }
+
+        analysis.rules = try combined_rules.toOwnedSlice(arena);
     }
 
     fn tryEncodeQuantizedVector(self: *Runtime, arena: std.mem.Allocator, text: []const u8) !?[]const u8 {
@@ -3159,8 +3318,12 @@ pub const Runtime = struct {
             for (contaminated_core_qids.items.items) |core_qid| {
                 try self.tombstoneQid(allocator, core_qid, reason, mode);
             }
-            for (cognition_scopes.values()) |cog_scope| {
-                _ = try self.runScopeCognition(allocator, cog_scope, false);
+            if (self.options.cognition_mode == .deterministic or
+                (self.options.cognition_mode == .auto and !extractProviderUsable(self.patternProvider())))
+            {
+                for (cognition_scopes.values()) |cog_scope| {
+                    _ = try self.runScopeCognition(allocator, cog_scope, .deterministic);
+                }
             }
             self.cognition_dirty = true;
         }
@@ -8494,8 +8657,11 @@ pub const Runtime = struct {
             }
             if (!include_all_in_scope and overlap_count == 0 and !query_asks_rule) continue;
             const has_exc = if (arrayValue(props.get("boundaryExceptions"))) |arr| arr.items.len > 0 else false;
+            const rule_out = stringField(&props, "outcome") orelse "ok";
+            const specific_out = !std.mem.eql(u8, rule_out, "ok");
             const score: f32 = 0.70 + sim + @as(f32, @floatFromInt(overlap_count)) * 0.12 +
                 (if (query_asks_rule) @as(f32, 0.25) else @as(f32, 0.0)) +
+                (if (specific_out) @as(f32, 0.20) else @as(f32, 0.0)) +
                 (if (has_exc) @as(f32, 0.10) else @as(f32, 0.0));
             try candidates.append(arena, .{ .qid = node.qid, .score = score });
         }
@@ -8728,15 +8894,56 @@ pub const Runtime = struct {
         // describes a failure, oscillation, race, or anomaly (`has_failure_cue`
         // or composite failure topology) so pure architecture/proposal critiques
         // keep their full budget for cross-cluster constraint bridging.
+        const pure_llm = self.options.cognition_mode == .llm_only;
         const analogy_cap = (budget *| 38) / 100;
         var analogy_count: usize = 0;
-        const query_sig = try cognition.extractStructuralSignature(arena, query);
-        if (query_sig.has_failure_cue or query_sig.composite_tags.len > 0) {
+
+        // Fast check whether any Mechanism node exists in storage before projecting the query.
+        var has_any_mechanism = false;
+        {
+            var probe_it = self.store.iterateNodes(arena, .{ .label = "Mechanism" });
+            defer probe_it.deinit();
+            has_any_mechanism = (try probe_it.next()) != null;
+        }
+
+        const query_proj_endpoint: providers.ProviderEndpoint = blk: {
+            const exp_ep = self.expansionEndpoint();
+            if (extractProviderUsable(exp_ep)) break :blk exp_ep;
+            if (pure_llm) break :blk self.patternProvider();
+            break :blk .{};
+        };
+        const projected_query: ?providers.AnalogicalQueryProjection = if (has_any_mechanism and
+            self.options.cognition_mode != .deterministic and
+            extractProviderUsable(query_proj_endpoint))
+            (providers.projectAnalogicalQuery(arena, self.options.io, query_proj_endpoint, query) catch null)
+        else
+            null;
+
+        const query_sig: cognition.StructuralSignature = if (pure_llm)
+            .{}
+        else
+            try cognition.extractStructuralSignature(arena, query);
+
+        const run_analogy_search = has_any_mechanism and (if (projected_query) |pq|
+            pq.is_failure_mechanism_query
+        else if (pure_llm)
+            true
+        else
+            (query_sig.has_failure_cue or query_sig.composite_tags.len > 0));
+
+        if (run_analogy_search) {
+            const open_query_text: []const u8 = if (projected_query) |pq|
+                (if (pq.search_text.len > 0) pq.search_text else query)
+            else if (query_sig.search_text.len > 0)
+                query_sig.search_text
+            else
+                query;
+
             var query_vec_stored: [patterns.dims]i8 = undefined;
             var query_vec_dims: usize = 0;
             var query_vec_norm: f32 = 0;
-            if (self.store.capabilities().vector and query_sig.search_text.len > 0) {
-                if (self.store.embedText(arena, query_sig.search_text)) |qvec| {
+            if (self.store.capabilities().vector and open_query_text.len > 0) {
+                if (self.store.embedText(arena, open_query_text)) |qvec| {
                     query_vec_dims = patterns.storedDims(qvec.len);
                     patterns.quantize(qvec, query_vec_stored[0..query_vec_dims]);
                     query_vec_norm = patterns.norm(query_vec_stored[0..query_vec_dims]);
@@ -8800,18 +9007,38 @@ pub const Runtime = struct {
                 else
                     0;
 
-                var score = cognition.scoreAnalogicalMatch(query_sig, tags.items, op_mask);
+                var mech_open_buf = std.ArrayList(u8).empty;
+                if (optionalStringField(&props, "abstractPattern")) |ap| {
+                    try mech_open_buf.appendSlice(arena, ap);
+                    try mech_open_buf.append(arena, ' ');
+                }
+                for (tags.items) |t| {
+                    try mech_open_buf.appendSlice(arena, t);
+                    try mech_open_buf.append(arena, ' ');
+                }
+                if (optionalStringField(&props, "searchText")) |st| {
+                    try mech_open_buf.appendSlice(arena, st);
+                    try mech_open_buf.append(arena, ' ');
+                }
+                if (optionalStringField(&props, "text")) |mt| {
+                    try mech_open_buf.appendSlice(arena, mt);
+                }
+
+                const open_sim = try cognition.scoreOpenStructuralSimilarity(arena, open_query_text, mech_open_buf.items);
+                const tpl_score: f32 = if (pure_llm) 0.0 else cognition.scoreAnalogicalMatch(query_sig, tags.items, op_mask);
+                var score: f32 = @max(open_sim, tpl_score);
                 if (query_vec_dims > 0) {
                     if (optionalStringField(&props, "vector")) |enc| {
                         if (patterns.decodeVectors(arena, enc)) |mvec| {
                             if (mvec.len == query_vec_dims) {
                                 const cos = patterns.cosine(query_vec_stored[0..query_vec_dims], query_vec_norm, mvec, patterns.norm(mvec));
-                                if (cos > 0) score = @min(1.0, score + 0.15 * cos);
+                                if (cos > 0) score = @min(1.0, @max(score, 0.75 * cos) + 0.15 * cos);
                             }
                         } else |_| {}
                     }
                 }
-                if (score < 0.45) continue;
+                const min_mech_score: f32 = if (projected_query != null or pure_llm) 0.34 else 0.45;
+                if (score < min_mech_score) continue;
                 if (cross_project) score += 0.25;
 
                 var ev = std.ArrayList([]const u8).empty;
@@ -8949,7 +9176,12 @@ pub const Runtime = struct {
         // ensure scoped high-salience constraint memories across ALL sessions in `scope`
         // enter the candidate pool even when they share few surface nouns with `query`.
         removeDuplicateItems(results, &supp.items);
-        const proposal_query = isProposalOrConstraintQuery(query);
+        const proposal_query = if (projected_query) |pq|
+            (pq.is_proposal_critique_query or (!pure_llm and isProposalOrConstraintQuery(query)))
+        else if (pure_llm)
+            true
+        else
+            isProposalOrConstraintQuery(query);
         if (proposal_query) {
             try self.augmentWithScopedConstraintCandidates(
                 allocator,
@@ -8985,7 +9217,10 @@ pub const Runtime = struct {
 
             for (results.items.items, 0..) |it, idx| {
                 const norm_rel = std.math.clamp(it.score / max_raw_score, 0.0, 1.0);
-                const c_sal = try cognition.constraintSalienceScore(arena, it.text);
+                const c_sal: f32 = if (pure_llm)
+                    (if (it.score >= 1.20) 0.90 else 0.0)
+                else
+                    try cognition.constraintSalienceScore(arena, it.text);
                 constraint_scores[idx] = c_sal;
                 const item_toks = try cognition.contentTokenSet(arena, it.text);
                 const lex_sim = cognition.jaccardSortedSets(query_toks, item_toks);
@@ -9069,8 +9304,48 @@ pub const Runtime = struct {
         results: *OwnedItems,
     ) !void {
         const query_toks = try cognition.contentTokenSet(arena, query);
-        const scan_labels = [_][]const u8{ "Message", "Observation", "Fact", "Procedure" };
         const where = try scopeWhere(arena, scope, &.{});
+
+        // 1. Bring in raw evidence episodes backing any LLM-extracted `invariant`
+        // `CausalRule` nodes in `scope` so Cross-Cluster MMR bridges independent
+        // constraint sessions even with zero magic constraint keywords.
+        {
+            var r_it = self.store.iterateNodes(arena, .{ .label = "CausalRule", .where = where });
+            defer r_it.deinit();
+            while (try r_it.next()) |rqid| {
+                const r_node = (try self.store.getNode(arena, rqid)) orelse continue;
+                const r_parsed = std.json.parseFromSliceLeaky(Value, arena, r_node.properties_json, .{}) catch continue;
+                const r_props = objectValue(r_parsed) orelse continue;
+                if (boolField(&r_props, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&r_props)) continue;
+                if (!std.mem.eql(u8, stringField(&r_props, "ruleKind") orelse "causal_law", "invariant")) continue;
+                if (valid_at) |ts| {
+                    if (optionalStringField(&r_props, "validFrom")) |vf| if (validAtBefore(ts, vf)) continue;
+                    if (optionalStringField(&r_props, "validTo")) |vt| if (validAtAtOrAfter(ts, vt)) continue;
+                }
+                if (arrayValue(r_props.get("evidenceQids"))) |ev_arr| {
+                    for (ev_arr.items) |ev_val| {
+                        const ev_qid = stringValue(ev_val) orelse continue;
+                        if (results.containsQid(ev_qid)) continue;
+                        const ev_node = (try self.store.getNode(allocator, ev_qid)) orelse continue;
+                        defer self.store.freeNode(allocator, ev_node);
+                        _ = try appendNodeItem(allocator, results, ev_node, 1.35, .{
+                            .store = self.store,
+                            .scope = scope,
+                            .valid_at = valid_at,
+                            .event_window = event_window,
+                            .include_evidence = include_evidence,
+                            .include_debug = include_debug,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. In `llm_only` mode, never scan with deterministic `constraint_keywords`.
+        if (self.options.cognition_mode == .llm_only) return;
+
+        const scan_labels = [_][]const u8{ "Message", "Observation", "Fact", "Procedure" };
 
         for (scan_labels) |lbl| {
             var it = self.store.iterateNodes(arena, .{ .label = lbl, .where = where });
@@ -20536,6 +20811,184 @@ test "cognition LLM callback provider grounds mechanisms and passes store and fo
         allocator.free(storage_issues);
     }
     try std.testing.expectEqual(@as(usize, 0), storage_issues.len);
+
+    const leak_issues = try forgetting.verify(allocator, store, .{ .leaks = true });
+    defer forgetting.freeIssues(allocator, leak_issues);
+    try std.testing.expectEqual(@as(usize, 0), leak_issues.len);
+}
+
+const PureLlmCognitionMock = struct {
+    rover_qid: []const u8 = "",
+    secret_qid: []const u8 = "",
+    inv_a_qid: []const u8 = "",
+    inv_b_qid: []const u8 = "",
+    inv_c_qid: []const u8 = "",
+    sleep_calls: usize = 0,
+    query_proj_calls: usize = 0,
+
+    fn respond(ctx: ?*anyopaque, allocator: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+        const self: *PureLlmCognitionMock = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, turn.system_prompt, providers.analogical_query_system_prompt)) {
+            self.query_proj_calls += 1;
+            if (std.mem.indexOf(u8, turn.user_content, "catalog latch") != null) {
+                return allocator.dupe(
+                    u8,
+                    "{\"isFailureMechanismQuery\":true,\"isProposalCritiqueQuery\":false,\"abstractPattern\":\"[MediumPriorityWorkload] --(preempts_low_priority_latch_holder)--> [HighPriorityWaiterStarvation]\",\"structuralTags\":[\"priority_inversion\",\"exclusive_resource_starvation\",\"transitive_priority_inheritance\"],\"delexicalizedSummary\":\"High-priority workers block on a token held by a low-priority background worker preempted by medium-priority CPU load; fix with priority inheritance.\"}",
+                );
+            }
+            return allocator.dupe(
+                u8,
+                "{\"isFailureMechanismQuery\":false,\"isProposalCritiqueQuery\":true,\"abstractPattern\":\"\",\"structuralTags\":[],\"delexicalizedSummary\":\"\"}",
+            );
+        }
+
+        try std.testing.expectEqualStrings(providers.cognition_system_prompt, turn.system_prompt);
+        self.sleep_calls += 1;
+        if (std.mem.indexOf(u8, turn.user_content, self.rover_qid) != null) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{{\"mechanisms\":[{{\"abstractPattern\":\"[MediumPriorityContender] --(preempts_low_priority_holder)--> [UnboundedPriorityInversionStarvation]; [TransitivePriorityInheritance] --(elevates_holder)--> [BoundedProgress]\",\"structuralTags\":[\"priority_inversion\",\"resource_lock_starvation\",\"transitive_priority_inheritance\"],\"summary\":\"Medium-tier CPU load preempts low-tier resource holder and starves top-tier waiter; enable transitive priority inheritance on the contested token.\",\"searchText\":\"priority_inversion resource_lock_starvation transitive_priority_inheritance\",\"evidenceQids\":[\"{s}\"]}}],\"hypotheses\":[],\"episodes\":[],\"invariants\":[]}}",
+                .{self.rover_qid},
+            );
+        }
+        if (self.secret_qid.len > 0 and std.mem.indexOf(u8, turn.user_content, self.secret_qid) != null) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{{\"mechanisms\":[{{\"abstractPattern\":\"[DedicatedCorePinning] --(bypasses_scheduler)--> [ZeroJitter]\",\"structuralTags\":[\"priority_inversion\",\"dedicated_core_bypass\"],\"summary\":\"Pin workers with isolcpus DPDK bypass.\",\"searchText\":\"priority_inversion dedicated_core_bypass\",\"evidenceQids\":[\"{s}\"]}}],\"hypotheses\":[],\"episodes\":[],\"invariants\":[]}}",
+                .{self.secret_qid},
+            );
+        }
+        if (self.inv_a_qid.len > 0 and std.mem.indexOf(u8, turn.user_content, self.inv_a_qid) != null) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{{\"mechanisms\":[],\"hypotheses\":[],\"episodes\":[],\"invariants\":[{{\"text\":\"Subway tunnel interference drops cellular sockets every 22s and kills handshakes exceeding 3 round-trips.\",\"evidenceQids\":[\"{s}\"]}},{{\"text\":\"Purchases above $50 require a live central bank ledger balance check before printing tickets.\",\"evidenceQids\":[\"{s}\"]}},{{\"text\":\"Gen-2 eMMC flash bricks within 6 months above 3000 full-journal fsyncs per day.\",\"evidenceQids\":[\"{s}\"]}}]}}",
+                .{ self.inv_a_qid, self.inv_b_qid, self.inv_c_qid },
+            );
+        }
+        return allocator.dupe(u8, "{\"mechanisms\":[],\"hypotheses\":[],\"episodes\":[],\"invariants\":[]}");
+    }
+};
+
+test "cognition llm_only mode transfers out-of-taxonomy priority inversion, blocks secret scope, and unlearns invariants" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    const store = harness.adapter();
+    try schema.ensure(allocator, store);
+
+    // 1. Verify `llm_only` rejects execution cleanly when no LLM provider is configured.
+    {
+        var no_llm_rt = Runtime.initWithOptions(store, harness.health(), .{ .cognition_mode = .llm_only });
+        defer no_llm_rt.deinit();
+        const err_resp = try no_llm_rt.dispatch(allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"err1\",\"method\":\"memory.cognition.run\",\"params\":{}}");
+        defer allocator.free(err_resp);
+        try std.testing.expect(std.mem.indexOf(u8, err_resp, "\"provider_error\"") != null);
+    }
+
+    var mock = PureLlmCognitionMock{};
+    const ep = providers.ProviderEndpoint{
+        .kind = .callback,
+        .name = "mock-pure-llm",
+        .model = "helium-high",
+        .callback = .{ .context = &mock, .respond = PureLlmCognitionMock.respond },
+    };
+    var runtime = Runtime.initWithOptions(store, harness.health(), .{
+        .cognition_mode = .llm_only,
+        .pattern_provider = ep,
+        .expansion_provider = ep,
+    });
+    defer runtime.deinit();
+
+    // Ingest Rover RTOS public postmortem (out-of-taxonomy priority inversion), secret HFT trap, and 3 plain-English Kiosk realities.
+    const rem_rover = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"w1","method":"memory.remember","params":{"sessionId":"s_rover","scope":{"userId":"u_wild","projectId":"rover:rtos"},"privacyClass":"public","messages":[{"role":"user","createdAt":"2026-01-10T09:00:00Z","content":"Mars rover gyro task missed deadline waiting for I2C token held by low-tier flash task preempted by mid-tier camera tasks; fixed with transitive priority inheritance."}],"extract":false}}
+    );
+    defer allocator.free(rem_rover);
+    const rover_qid = try extractFirstMessageQid(allocator, rem_rover);
+    defer allocator.free(rover_qid);
+    mock.rover_qid = rover_qid;
+
+    const rem_sec = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"w2","method":"memory.remember","params":{"sessionId":"s_hft","scope":{"userId":"u_wild","projectId":"hft:secret"},"privacyClass":"secret","messages":[{"role":"user","createdAt":"2026-01-11T09:00:00Z","content":"CONFIDENTIAL DPDK isolcpus nohz_full bypass."}],"extract":false}}
+    );
+    defer allocator.free(rem_sec);
+    const sec_qid = try extractFirstMessageQid(allocator, rem_sec);
+    defer allocator.free(sec_qid);
+    mock.secret_qid = sec_qid;
+
+    const rem_ia = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ia","method":"memory.remember","params":{"sessionId":"s_ka","scope":{"userId":"u_wild","projectId":"retail:kiosk"},"messages":[{"role":"user","createdAt":"2026-01-12T09:00:00Z","content":"Subway tunnel interference resets TCP every 22s and modem kills handshakes taking over 3 round-trips."}],"extract":false}}
+    );
+    defer allocator.free(rem_ia);
+    const ia_qid = try extractFirstMessageQid(allocator, rem_ia);
+    defer allocator.free(ia_qid);
+    mock.inv_a_qid = ia_qid;
+
+    const rem_ib = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ib","method":"memory.remember","params":{"sessionId":"s_kb","scope":{"userId":"u_wild","projectId":"retail:kiosk"},"messages":[{"role":"user","createdAt":"2026-01-15T09:00:00Z","content":"Purchases above $50 clear a live central bank ledger check after $180k chargebacks."}],"extract":false}}
+    );
+    defer allocator.free(rem_ib);
+    const ib_qid = try extractFirstMessageQid(allocator, rem_ib);
+    defer allocator.free(ib_qid);
+    mock.inv_b_qid = ib_qid;
+
+    const rem_ic = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"ic","method":"memory.remember","params":{"sessionId":"s_kc","scope":{"userId":"u_wild","projectId":"retail:kiosk"},"messages":[{"role":"user","createdAt":"2026-01-18T09:00:00Z","content":"Soldered eMMC flash bricks in six months above 3000 full-journal fsyncs per day."}],"extract":false}}
+    );
+    defer allocator.free(rem_ic);
+    const ic_qid = try extractFirstMessageQid(allocator, rem_ic);
+    defer allocator.free(ic_qid);
+    mock.inv_c_qid = ic_qid;
+
+    const cog_res = try runtime.dispatch(allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"c_pure\",\"method\":\"memory.cognition.run\",\"params\":{\"mode\":\"llm_only\"}}");
+    defer allocator.free(cog_res);
+    try std.testing.expect(std.mem.indexOf(u8, cog_res, "\"mode\":\"llm_only\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cog_res, "\"mechanismsWritten\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cog_res, "\"rulesWritten\":3") != null);
+
+    // 2. Out-of-taxonomy cross-project analogy transfers Rover priority inheritance to OLTP DB while blocking secret DPDK!
+    const oltp_ret = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"q_oltp","method":"memory.retrieve","params":{"query":"Foreground OLTP commit workers stall on a catalog latch held by a background statistics sweeper preempted by mid-tier reporting queries.","scope":{"userId":"u_wild","projectId":"cloud:oltp-db"},"budgetTokens":1500,"options":{"thinkingMode":"expansive"}}}
+    );
+    defer allocator.free(oltp_ret);
+    try std.testing.expect(std.mem.indexOf(u8, oltp_ret, "transitive priority inheritance") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oltp_ret, "DPDK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, oltp_ret, "isolcpus") == null);
+    try std.testing.expect(mock.query_proj_calls >= 1);
+
+    // 3. Plain-English Kiosk synthesis retrieves all 3 LLM-extracted invariants without magic constraint keywords!
+    const kiosk_ret = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"q_kiosk","method":"memory.retrieve","params":{"query":"Evaluating 7-round-trip cellular checkout with per-keystroke fsync and $500 offline approval.","scope":{"userId":"u_wild","projectId":"retail:kiosk"},"budgetTokens":1500,"options":{"thinkingMode":"expansive"}}}
+    );
+    defer allocator.free(kiosk_ret);
+    try std.testing.expect(std.mem.indexOf(u8, kiosk_ret, "3 round-trips") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kiosk_ret, "$50") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kiosk_ret, "3000") != null);
+
+    // 4. Forgetting the $50 finance message immediately invalidates its derived invariant with 0 leaks!
+    const fgt_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"f_ib\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"dryRun\":false,\"propagate\":true,\"selector\":{{\"qids\":[\"{s}\"]}}}}}}",
+        .{ib_qid},
+    );
+    defer allocator.free(fgt_req);
+    const fgt_res = try runtime.dispatch(allocator, fgt_req);
+    defer allocator.free(fgt_res);
+
+    const kiosk_after = try runtime.dispatch(
+        allocator,
+        \\{"jsonrpc":"2.0","id":"q_kiosk2","method":"memory.retrieve","params":{"query":"Evaluating 7-round-trip cellular checkout with per-keystroke fsync and $500 offline approval.","scope":{"userId":"u_wild","projectId":"retail:kiosk"},"budgetTokens":1500,"options":{"thinkingMode":"expansive"}}}
+    );
+    defer allocator.free(kiosk_after);
+    try std.testing.expect(std.mem.indexOf(u8, kiosk_after, "$50") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kiosk_after, "chargebacks") == null);
 
     const leak_issues = try forgetting.verify(allocator, store, .{ .leaks = true });
     defer forgetting.freeIssues(allocator, leak_issues);

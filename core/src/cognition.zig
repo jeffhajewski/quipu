@@ -14,7 +14,38 @@
 //! are allocated from the caller-supplied `arena`.
 const std = @import("std");
 
-pub const prompt_version = "quipu.cognition.v1";
+pub const prompt_version = "quipu.cognition.v2";
+
+pub const CognitionMode = enum {
+    auto,
+    llm_only,
+    deterministic,
+
+    pub fn parse(raw: ?[]const u8) ?CognitionMode {
+        const text = std.mem.trim(u8, raw orelse return .auto, " \t\r\n");
+        if (text.len == 0 or std.ascii.eqlIgnoreCase(text, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(text, "llm_only") or
+            std.ascii.eqlIgnoreCase(text, "llm-only") or
+            std.ascii.eqlIgnoreCase(text, "llm"))
+        {
+            return .llm_only;
+        }
+        if (std.ascii.eqlIgnoreCase(text, "deterministic") or
+            std.ascii.eqlIgnoreCase(text, "offline"))
+        {
+            return .deterministic;
+        }
+        return null;
+    }
+
+    pub fn asString(self: CognitionMode) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .llm_only => "llm_only",
+            .deterministic => "deterministic",
+        };
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Privacy & Raw Trajectory Input Types
@@ -137,6 +168,7 @@ pub const BoundaryException = struct {
 
 pub const InducedCausalRule = struct {
     rule_key: []const u8,
+    rule_kind: []const u8 = "causal_law", // "causal_law" or "invariant"
     antecedent_factors: []const []const u8,
     outcome: []const u8,
     state: []const u8, // "current" or "superseded"
@@ -766,6 +798,81 @@ pub fn scoreAnalogicalMatch(
         return std.math.clamp(0.55 * composite_score + 0.30 * op_coverage + intervention_bonus - noise_penalty, 0.0, 1.0);
     }
     return std.math.clamp(0.75 * op_coverage + intervention_bonus - noise_penalty, 0.0, 1.0);
+}
+
+/// Domain-agnostic open-vocabulary structural similarity in `[0.0, 1.0]` over
+/// stemmed non-stopword content tokens and character 4-grams. Enables
+/// zero-overlap analogical matching on arbitrary LLM-delexicalized causal
+/// topologies outside any fixed template set.
+pub fn scoreOpenStructuralSimilarity(
+    arena: std.mem.Allocator,
+    query_structural_text: []const u8,
+    mech_structural_text: []const u8,
+) !f32 {
+    const q_trimmed = std.mem.trim(u8, query_structural_text, " \t\r\n");
+    const m_trimmed = std.mem.trim(u8, mech_structural_text, " \t\r\n");
+    if (q_trimmed.len == 0 or m_trimmed.len == 0) return 0;
+
+    const q_toks = try contentTokenSet(arena, q_trimmed);
+    const m_toks = try contentTokenSet(arena, m_trimmed);
+    if (q_toks.len == 0 or m_toks.len == 0) return 0;
+
+    var shared_toks: usize = 0;
+    for (q_toks) |qt| {
+        if (sliceContains(m_toks, qt)) shared_toks += 1;
+    }
+    const tok_jaccard = jaccardSortedSets(q_toks, m_toks);
+    const tok_cosine = @as(f32, @floatFromInt(shared_toks)) /
+        (@sqrt(@as(f32, @floatFromInt(q_toks.len))) * @sqrt(@as(f32, @floatFromInt(m_toks.len))));
+
+    const q_ngrams = try charFourGramSet(arena, q_trimmed);
+    const m_ngrams = try charFourGramSet(arena, m_trimmed);
+    const ngram_cos: f32 = if (q_ngrams.len > 0 and m_ngrams.len > 0) blk: {
+        var common: usize = 0;
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < q_ngrams.len and j < m_ngrams.len) {
+            switch (std.mem.order(u8, q_ngrams[i], m_ngrams[j])) {
+                .eq => {
+                    common += 1;
+                    i += 1;
+                    j += 1;
+                },
+                .lt => i += 1,
+                .gt => j += 1,
+            }
+        }
+        break :blk @as(f32, @floatFromInt(common)) /
+            (@sqrt(@as(f32, @floatFromInt(q_ngrams.len))) * @sqrt(@as(f32, @floatFromInt(m_ngrams.len))));
+    } else 0.0;
+
+    return std.math.clamp(0.50 * tok_cosine + 0.35 * ngram_cos + 0.15 * tok_jaccard, 0.0, 1.0);
+}
+
+fn charFourGramSet(arena: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var norm = std.ArrayList(u8).empty;
+    try norm.append(arena, ' ');
+    var prev_space = true;
+    for (text) |b| {
+        if (std.ascii.isAlphanumeric(b)) {
+            try norm.append(arena, std.ascii.toLower(b));
+            prev_space = false;
+        } else if (!prev_space) {
+            try norm.append(arena, ' ');
+            prev_space = true;
+        }
+    }
+    if (!prev_space) try norm.append(arena, ' ');
+    if (norm.items.len < 4) return &.{};
+
+    var grams = std.ArrayList([]const u8).empty;
+    var idx: usize = 0;
+    while (idx + 4 <= norm.items.len) : (idx += 1) {
+        const g = norm.items[idx .. idx + 4];
+        try appendUniqueStr(arena, &grams, g);
+    }
+    std.mem.sort([]const u8, grams.items, {}, strLessThan);
+    return grams.toOwnedSlice(arena);
 }
 
 fn isUnresolvedOpenHypothesisOnly(text: []const u8) bool {
@@ -1897,7 +2004,7 @@ fn extractFactorsAndOutcomeFromText(
         if (std.ascii.indexOfIgnoreCase(text, marker)) |pos| {
             const after = text[pos + marker.len ..];
             var end: usize = 0;
-            while (end < after.len and after[end] != '.' and after[end] != ';' and after[end] != '\n' and after[end] != ',') : (end += 1) {}
+            while (end < after.len and after[end] != '.' and after[end] != ';' and after[end] != '\n' and after[end] != ',' and after[end] != '(' and after[end] != '|') : (end += 1) {}
             const rhs = std.mem.trim(u8, after[0..end], " \t\r\n");
             // Handle `"returned X instead of Y"` -> keep `X`!
             const clean_rhs = if (std.ascii.indexOfIgnoreCase(rhs, " instead of ")) |inst|
@@ -2330,7 +2437,108 @@ pub fn induceCausalRules(arena: std.mem.Allocator, episodes: []const OutcomeEpis
         }
     }
 
+    try applyMigrationEraSupersession(arena, episodes, rules.items);
     return rules.toOwnedSlice(arena);
+}
+
+/// Closes `valid_to` and marks `state = "superseded"` on pre-migration 1-factor
+/// rules when an explicit migration/cutover (`ep.has_migration_cue`) introduces
+/// a distinct post-migration regime (`r_post`) and the pre-migration factor or
+/// outcome never recurs at or after the migration timestamp.
+fn applyMigrationEraSupersession(
+    arena: std.mem.Allocator,
+    episodes: []const OutcomeEpisode,
+    rules: []InducedCausalRule,
+) !void {
+    if (rules.len < 2) return;
+
+    // Identify post-migration rules whose very first episode began at an explicit
+    // migration/cutover (`first_ep.has_migration_cue`) with a specific non-background outcome.
+    var post_rule_idx: ?usize = null;
+    var cutover_ts: ?[]const u8 = null;
+
+    for (rules, 0..) |r, r_idx| {
+        if (!std.mem.eql(u8, r.state, "current") or r.antecedent_factors.len != 1) continue;
+        if (std.mem.eql(u8, r.outcome, "ok")) continue;
+        const vf = r.valid_from orelse continue;
+        var first_ep_has_mig = false;
+        var min_ts: ?[]const u8 = null;
+        for (episodes) |ep| {
+            if (!episodeHasAllFactors(ep, r.antecedent_factors)) continue;
+            const ts = ep.timestamp orelse vf;
+            if (min_ts == null or std.mem.order(u8, ts, min_ts.?) == .lt) {
+                min_ts = ts;
+                first_ep_has_mig = ep.has_migration_cue;
+            } else if (std.mem.eql(u8, ts, min_ts.?) and ep.has_migration_cue) {
+                first_ep_has_mig = true;
+            }
+        }
+        if (!first_ep_has_mig or min_ts == null) continue;
+        if (cutover_ts == null or std.mem.order(u8, min_ts.?, cutover_ts.?) == .gt) {
+            post_rule_idx = r_idx;
+            cutover_ts = min_ts.?;
+        }
+    }
+
+    const p_idx = post_rule_idx orelse return;
+    const mig_ts = cutover_ts orelse return;
+    const post_outcome = rules[p_idx].outcome;
+
+    // Ensure no episode at or after `mig_ts` exhibits a pre-migration outcome != `post_outcome`.
+    var first_superseded_idx: ?usize = null;
+    var superseded_outcome_name: ?[]const u8 = null;
+
+    for (rules, 0..) |*cand, c_idx| {
+        if (c_idx == p_idx) continue;
+        if (!std.mem.eql(u8, cand.state, "current") or cand.valid_to != null) continue;
+        if (cand.antecedent_factors.len != 1) continue;
+        if (std.mem.eql(u8, cand.outcome, post_outcome)) continue;
+        const cand_vf = cand.valid_from orelse continue;
+        if (std.mem.order(u8, cand_vf, mig_ts) != .lt) continue;
+
+        // Verify ALL episodes carrying `cand`'s antecedent factor (and any episode
+        // producing `cand.outcome`) occurred strictly before `mig_ts`.
+        var seen_at_or_after_mig = false;
+        for (episodes) |ep| {
+            const ts = ep.timestamp orelse continue;
+            if (std.mem.order(u8, ts, mig_ts) != .lt) {
+                if (episodeHasAllFactors(ep, cand.antecedent_factors) or
+                    std.mem.eql(u8, ep.outcome, cand.outcome))
+                {
+                    seen_at_or_after_mig = true;
+                    break;
+                }
+            }
+        }
+        if (seen_at_or_after_mig) continue;
+
+        cand.state = "superseded";
+        cand.valid_to = mig_ts;
+        cand.rule_key = try std.fmt.allocPrint(arena, "{s}=>{s}:superseded:{s}", .{
+            cand.antecedent_factors[0],
+            cand.outcome,
+            cand_vf,
+        });
+        if (first_superseded_idx == null) {
+            first_superseded_idx = c_idx;
+            superseded_outcome_name = cand.outcome;
+        }
+    }
+
+    if (first_superseded_idx) |sup_idx| {
+        if (rules[p_idx].supersedes_rule_index == null) {
+            rules[p_idx].supersedes_rule_index = sup_idx;
+            if (superseded_outcome_name) |prev_out| {
+                const note = try std.fmt.allocPrint(
+                    arena,
+                    " Regime shift at {s}: superseded prior outcome '{s}'.",
+                    .{ mig_ts, prev_out },
+                );
+                rules[p_idx].base_text = try std.fmt.allocPrint(arena, "{s}{s}", .{ rules[p_idx].base_text, note });
+                rules[p_idx].text = try std.fmt.allocPrint(arena, "{s}{s}", .{ rules[p_idx].text, note });
+            }
+        }
+    }
 }
 
 fn evaluateAntecedent(
@@ -2414,6 +2622,7 @@ fn evaluateAntecedent(
             for (episodes) |ep| {
                 if (std.mem.eql(u8, ep.outcome, dominant)) total_dominant += 1;
             }
+            if (episodes.len >= 8 and total_dominant * 2 >= episodes.len and built.contrast_count == 0 and built.boundary_exceptions.len == 0) return false;
             if (episodes.len >= 10 and total_dominant * 10 >= episodes.len * 7) return false;
             if (built.boundary_exceptions.len == 0) {
                 var non_a_contrasts: usize = 0;
@@ -3275,4 +3484,63 @@ test "cross-cluster MMR bridges 3 independent constraint clusters amidst 25 nois
         if (id == 102) has_c = true;
     }
     try std.testing.expect(has_a and has_b and has_c);
+}
+
+test "era-cutover migration supersedes distinct pre-migration version factor rules" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Pre-migration uses factor `engine_v1` (Jan 1..4 -> stale_fallback), outlier on Jan 5,
+    // and post-migration switches to `engine_v2` (`has_migration_cue = true`, Feb 1..4 -> strict_reject).
+    const episodes = [_]OutcomeEpisode{
+        .{ .turn_seq = 0, .timestamp = "2026-01-01T10:00:00Z", .factors = &.{"engine_v1"}, .negated_factors = &.{}, .outcome = "stale_fallback", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q1"} },
+        .{ .turn_seq = 1, .timestamp = "2026-01-02T10:00:00Z", .factors = &.{"engine_v1"}, .negated_factors = &.{}, .outcome = "stale_fallback", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q2"} },
+        .{ .turn_seq = 2, .timestamp = "2026-01-03T10:00:00Z", .factors = &.{"engine_v1"}, .negated_factors = &.{}, .outcome = "stale_fallback", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q3"} },
+        .{ .turn_seq = 3, .timestamp = "2026-01-04T10:00:00Z", .factors = &.{"engine_v1"}, .negated_factors = &.{}, .outcome = "stale_fallback", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q4"} },
+        .{ .turn_seq = 4, .timestamp = "2026-01-05T10:00:00Z", .factors = &.{ "engine_v1", "debug_override" }, .negated_factors = &.{}, .outcome = "local_warn", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q5"} },
+        .{ .turn_seq = 5, .timestamp = "2026-02-01T10:00:00Z", .factors = &.{"engine_v2"}, .negated_factors = &.{}, .outcome = "strict_reject", .has_migration_cue = true, .privacy_class = .normal, .evidence_qids = &.{"q6"} },
+        .{ .turn_seq = 6, .timestamp = "2026-02-02T10:00:00Z", .factors = &.{"engine_v2"}, .negated_factors = &.{}, .outcome = "strict_reject", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q7"} },
+        .{ .turn_seq = 7, .timestamp = "2026-02-03T10:00:00Z", .factors = &.{"engine_v2"}, .negated_factors = &.{}, .outcome = "strict_reject", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q8"} },
+        .{ .turn_seq = 8, .timestamp = "2026-02-04T10:00:00Z", .factors = &.{"engine_v2"}, .negated_factors = &.{}, .outcome = "strict_reject", .has_migration_cue = false, .privacy_class = .normal, .evidence_qids = &.{"q9"} },
+    };
+
+    const rules = try induceCausalRules(arena, &episodes);
+    try std.testing.expectEqual(@as(usize, 2), rules.len);
+
+    var saw_v1_superseded = false;
+    var saw_v2_current = false;
+    for (rules) |r| {
+        if (std.mem.eql(u8, r.antecedent_factors[0], "engine_v1")) {
+            try std.testing.expectEqualStrings("superseded", r.state);
+            try std.testing.expectEqualStrings("2026-02-01T10:00:00Z", r.valid_to.?);
+            saw_v1_superseded = true;
+        } else if (std.mem.eql(u8, r.antecedent_factors[0], "engine_v2")) {
+            try std.testing.expectEqualStrings("current", r.state);
+            try std.testing.expectEqualStrings("2026-02-01T10:00:00Z", r.valid_from.?);
+            try std.testing.expect(r.valid_to == null);
+            try std.testing.expect(r.supersedes_rule_index != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.text, "superseded prior outcome 'stale_fallback'") != null);
+            saw_v2_current = true;
+        }
+    }
+    try std.testing.expect(saw_v1_superseded and saw_v2_current);
+}
+
+test "open structural similarity matches out-of-taxonomy priority inversion mechanism" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rover_delex =
+        "[MediumPriorityContender] --(preempt_low_priority_resource_holder)--> [UnboundedPriorityInversionStarvation]; [TransitivePriorityInheritance] priority_inversion resource_lock_starvation scheduling_elevation";
+    const oltp_query_delex =
+        "[MediumPriorityWorkload] --(preempts_low_priority_token_holder)--> [HighPriorityWaiterStarvation] priority_inversion exclusive_resource_starvation priority_inheritance";
+    const unrelated_stampede =
+        "[SynchronizedEntryExpiry] --(concurrent_miss_storm)--> [OriginOverloadStampede] thundering_herd request_coalescing expiration_jitter";
+
+    const match_sim = try scoreOpenStructuralSimilarity(arena, oltp_query_delex, rover_delex);
+    const mismatch_sim = try scoreOpenStructuralSimilarity(arena, oltp_query_delex, unrelated_stampede);
+    try std.testing.expect(match_sim >= 0.45);
+    try std.testing.expect(mismatch_sim < 0.22);
 }

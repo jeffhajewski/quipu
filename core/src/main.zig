@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const cognition = @import("cognition.zig");
 const daemon = @import("daemon.zig");
 const in_memory_storage = @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
@@ -65,6 +66,8 @@ const RuntimeConfig = struct {
     background: ?[]const u8 = null,
     /// `--consolidate on|off`: whether extraction queues consolidation jobs.
     consolidate: ?[]const u8 = null,
+    /// `--cognition-mode auto|llm-only|deterministic`.
+    cognition_mode: ?[]const u8 = null,
     worker_interval_ms: ?u32 = null,
     reranker_url: ?[]const u8 = null,
     reranker_model: ?[]const u8 = null,
@@ -81,6 +84,7 @@ const FileConfig = struct {
     vector_dimensions: ?u16 = null,
     background: ?[]const u8 = null,
     consolidate: ?[]const u8 = null,
+    cognition_mode: ?[]const u8 = null,
     worker_interval_ms: ?u32 = null,
     llm_provider: ?[]const u8 = null,
     llm_url: ?[]const u8 = null,
@@ -554,6 +558,13 @@ fn parseCliArgs(
         } else if (std.mem.eql(u8, arg, "--consolidate")) {
             const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
             config.consolidate = try validateSwitchValue(allocator, arg, raw, err_out);
+        } else if (std.mem.eql(u8, arg, "--cognition-mode")) {
+            const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
+            if (cognition.CognitionMode.parse(raw) == null) {
+                err_out.* = try std.fmt.allocPrint(allocator, "invalid --cognition-mode '{s}'; expected auto, llm-only, or deterministic", .{raw});
+                return error.InvalidCliArgs;
+            }
+            config.cognition_mode = raw;
         } else if (std.mem.eql(u8, arg, "--background")) {
             const raw = try requireFlagValue(allocator, args, &i, arg, err_out);
             config.background = try validateSwitchValue(allocator, arg, raw, err_out);
@@ -660,6 +671,7 @@ fn parseFileConfig(
             if (std.mem.eql(u8, key, "http") or std.mem.eql(u8, key, "http_listen") or std.mem.eql(u8, key, "httpListen")) config.http_listen = value.?;
             if (std.mem.eql(u8, key, "background")) config.background = value.?;
             if (std.mem.eql(u8, key, "consolidate")) config.consolidate = value.?;
+            if (std.mem.eql(u8, key, "cognition_mode") or std.mem.eql(u8, key, "cognitionMode")) config.cognition_mode = value.?;
             if (std.mem.eql(u8, key, "worker_interval_ms") or std.mem.eql(u8, key, "workerIntervalMs")) {
                 const parsed = std.fmt.parseInt(u32, value.?, 10) catch null;
                 if (parsed) |ms| if (ms > 0) {
@@ -878,6 +890,11 @@ fn runtimeOptionsFromConfig(
         ),
         .pattern_provider = patternEndpointFromConfig(allocator, io, environ_map, config, file_config, &ollama_probe_cache),
         .reranker = rerankerEndpointFromConfig(environ_map, config, file_config),
+        .cognition_mode = cognition.CognitionMode.parse(
+            config.cognition_mode orelse
+                environ_map.get("QUIPU_COGNITION_MODE") orelse
+                file_config.cognition_mode,
+        ) orelse .auto,
     };
 }
 
