@@ -2366,12 +2366,14 @@ pub const Runtime = struct {
         const endpoint = self.patternProvider();
         var analysis: cognition.ScopeAnalysis = .{};
 
+        var ran_llm_cognition = false;
         switch (mode) {
             .deterministic => {
                 analysis = try cognition.analyzeScope(arena, turns);
             },
             .llm_only => {
                 if (!extractProviderUsable(endpoint)) return error.ProviderUnavailable;
+                ran_llm_cognition = true;
                 if (turns.len > 0) {
                     try self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, true);
                 }
@@ -2381,7 +2383,9 @@ pub const Runtime = struct {
                 // perception feeds the symbolic solver first, falling back to
                 // deterministic heuristics only offline or on provider failure.
                 if (extractProviderUsable(endpoint) and turns.len > 0) {
-                    if (self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, false)) |_| {} else |_| {
+                    if (self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, false)) |_| {
+                        ran_llm_cognition = true;
+                    } else |_| {
                         analysis = try cognition.analyzeScope(arena, turns);
                     }
                 } else {
@@ -2391,6 +2395,8 @@ pub const Runtime = struct {
         }
 
         var kept_qids = forgetting.QidList.init(arena);
+        var kept_mech_ev = forgetting.QidList.init(arena);
+        var kept_hyp_ev = forgetting.QidList.init(arena);
         var counts = CognitionRunResult{};
         const sc_key = try scopeKey(arena, exact_scope);
 
@@ -2398,6 +2404,7 @@ pub const Runtime = struct {
         for (analysis.mechanisms) |mech| {
             if (mech.evidence_qids.len == 0) continue;
             const sorted_ev = try dupeAndSortStrings(arena, mech.evidence_qids);
+            for (sorted_ev) |eq| _ = try kept_mech_ev.appendUnique(eq);
             const qid = try cognitiveHashQid(arena, "mech", sc_key, mech.abstract_pattern, sorted_ev);
             _ = try kept_qids.appendUnique(qid);
 
@@ -2439,6 +2446,7 @@ pub const Runtime = struct {
         for (analysis.hypotheses) |hyp| {
             if (hyp.evidence_qids.len == 0) continue;
             const sorted_ev = try dupeAndSortStrings(arena, hyp.evidence_qids);
+            for (sorted_ev) |eq| _ = try kept_hyp_ev.appendUnique(eq);
             const sorted_illum = try dupeAndSortStrings(arena, hyp.illuminated_by_qids);
             const sig_key = try std.fmt.allocPrint(arena, "{s}:{s}", .{ hyp.state.asString(), hyp.text });
             const qid = try cognitiveHashQid(arena, "hyp", sc_key, sig_key, sorted_ev);
@@ -2555,6 +2563,10 @@ pub const Runtime = struct {
         }
 
         // 4. Retire stale cognitive nodes in this exact scope that are no longer active/superseded.
+        // Across multi-cycle LLM sleep runs, preserve earlier live-evidenced Mechanism and
+        // Hypothesis discoveries when a later sleep pass focuses on newer turns without
+        // re-emitting them, retiring them only when any evidence node is deleted/forgotten
+        // or a newer Mechanism/Hypothesis supersedes overlapping evidence.
         for ([_][]const u8{ "Mechanism", "Hypothesis", "CausalRule" }) |cog_label| {
             var it = self.store.iterateNodes(arena, .{ .label = cog_label });
             defer it.deinit();
@@ -2564,6 +2576,28 @@ pub const Runtime = struct {
                 if (try propertyBool(arena, node.properties_json, "deleted")) continue;
                 const node_scope = try scopeOfNode(arena, node);
                 if (!exactScopesEqual(node_scope, exact_scope)) continue;
+
+                const is_mech = std.mem.eql(u8, cog_label, "Mechanism");
+                const is_hyp = std.mem.eql(u8, cog_label, "Hypothesis");
+                if (ran_llm_cognition and (is_mech or is_hyp)) {
+                    const existing_ev = try readStringArrayProperty(arena, node.properties_json, "evidenceQids");
+                    if (existing_ev.len > 0) {
+                        var all_ev_live = true;
+                        var overlaps_new = false;
+                        const active_ev_set = if (is_mech) &kept_mech_ev else &kept_hyp_ev;
+                        for (existing_ev) |eq| {
+                            if (!try self.nodeIsLive(arena, eq)) {
+                                all_ev_live = false;
+                                break;
+                            }
+                            if (active_ev_set.contains(eq)) {
+                                overlaps_new = true;
+                            }
+                        }
+                        if (all_ev_live and !overlaps_new) continue;
+                    }
+                }
+
                 // Clean incoming ILLUMINATES / ANOMALY_OF edges before tombstoning.
                 for ([_][]const u8{ "ILLUMINATES", "ANOMALY_OF" }) |incoming_type| {
                     const inc = try self.store.findEdges(arena, .{ .to_qid = existing_qid, .edge_type = incoming_type, .limit = storage.unlimited });
@@ -8671,7 +8705,19 @@ pub const Runtime = struct {
         const ScoredRule = struct {
             qid: []const u8,
             score: f32,
+            tokens_set: []const []const u8,
         };
+        var query_vec_stored: [patterns.dims]i8 = undefined;
+        var query_vec_dims: usize = 0;
+        var query_vec_norm: f32 = 0;
+        if (self.store.capabilities().vector and query.len > 0) {
+            if (self.store.embedText(arena, query)) |qvec| {
+                query_vec_dims = patterns.storedDims(qvec.len);
+                patterns.quantize(qvec, query_vec_stored[0..query_vec_dims]);
+                query_vec_norm = patterns.norm(query_vec_stored[0..query_vec_dims]);
+            } else |_| {}
+        }
+
         var candidates = std.ArrayList(ScoredRule).empty;
         var it = self.store.iterateNodes(arena, .{ .label = "CausalRule" });
         defer it.deinit();
@@ -8695,6 +8741,17 @@ pub const Runtime = struct {
             const search_txt = stringField(&props, "searchText") orelse stringField(&props, "text") orelse continue;
             const rule_tokens = try cognition.contentTokenSet(arena, search_txt);
             const sim = cognition.jaccardSortedSets(query_tokens, rule_tokens);
+            const open_sim = try cognition.scoreOpenStructuralSimilarity(arena, query, search_txt);
+            var vec_cos: f32 = 0.0;
+            if (query_vec_dims > 0) {
+                if (optionalStringField(&props, "vector")) |enc| {
+                    if (patterns.decodeVectors(arena, enc)) |rvec| {
+                        if (rvec.len == query_vec_dims) {
+                            vec_cos = @max(0.0, patterns.cosine(query_vec_stored[0..query_vec_dims], query_vec_norm, rvec, patterns.norm(rvec)));
+                        }
+                    } else |_| {}
+                }
+            }
             var overlap_count: usize = 0;
             for (query_tokens) |qt| {
                 for (rule_tokens) |rt| {
@@ -8704,25 +8761,55 @@ pub const Runtime = struct {
                     }
                 }
             }
-            if (!include_all_in_scope and overlap_count == 0 and !query_asks_rule) continue;
+            if (!include_all_in_scope and overlap_count == 0 and vec_cos < 0.35 and !query_asks_rule) continue;
             const has_exc = if (arrayValue(props.get("boundaryExceptions"))) |arr| arr.items.len > 0 else false;
+            const rule_kind = stringField(&props, "ruleKind") orelse "empirical";
+            const is_induced_empirical = !std.mem.eql(u8, rule_kind, "invariant");
+            const contrast_cnt = integerField(&props, "contrastCount") orelse 0;
             const rule_out = stringField(&props, "outcome") orelse "ok";
             const specific_out = !std.mem.eql(u8, rule_out, "ok");
-            const score: f32 = 0.70 + sim + @as(f32, @floatFromInt(overlap_count)) * 0.12 +
+            const score: f32 = 0.70 + sim + 0.55 * open_sim + 0.85 * vec_cos +
+                @as(f32, @floatFromInt(overlap_count)) * 0.12 +
                 (if (query_asks_rule) @as(f32, 0.25) else @as(f32, 0.0)) +
+                (if (is_induced_empirical) @as(f32, 0.18) else @as(f32, 0.0)) +
+                (if (contrast_cnt > 0) @as(f32, 0.10) else @as(f32, 0.0)) +
                 (if (specific_out) @as(f32, 0.20) else @as(f32, 0.0)) +
                 (if (has_exc) @as(f32, 0.10) else @as(f32, 0.0));
-            try candidates.append(arena, .{ .qid = node.qid, .score = score });
+            try candidates.append(arena, .{
+                .qid = node.qid,
+                .score = score,
+                .tokens_set = rule_tokens,
+            });
         }
 
-        std.sort.insertion(ScoredRule, candidates.items, {}, struct {
-            fn before(_: void, l: ScoredRule, r: ScoredRule) bool {
-                return l.score > r.score;
+        // Greedy MMR ordering over candidate CausalRules so top rules cover
+        // distinct constraints/subsystems rather than redundant paraphrases.
+        var ordered_cands = std.ArrayList(ScoredRule).empty;
+        const selected_flags = try arena.alloc(bool, candidates.items.len);
+        @memset(selected_flags, false);
+        while (ordered_cands.items.len < candidates.items.len) {
+            var best_idx: ?usize = null;
+            var best_mmr: f32 = -1e9;
+            for (candidates.items, 0..) |cand, c_idx| {
+                if (selected_flags[c_idx]) continue;
+                var max_dup: f32 = 0.0;
+                for (ordered_cands.items) |prev| {
+                    const d = cognition.jaccardSortedSets(cand.tokens_set, prev.tokens_set);
+                    if (d > max_dup) max_dup = d;
+                }
+                const mmr_val = cand.score - 0.45 * max_dup;
+                if (mmr_val > best_mmr) {
+                    best_mmr = mmr_val;
+                    best_idx = c_idx;
+                }
             }
-        }.before);
+            const pick = best_idx orelse break;
+            selected_flags[pick] = true;
+            try ordered_cands.append(arena, candidates.items[pick]);
+        }
 
         var used_here: usize = 0;
-        for (candidates.items) |cand| {
+        for (ordered_cands.items) |cand| {
             if (supp.items.containsQid(cand.qid)) continue;
             const node = (try self.store.getNode(allocator, cand.qid)) orelse continue;
             defer self.store.freeNode(allocator, node);
