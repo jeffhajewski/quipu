@@ -2867,33 +2867,50 @@ pub const Runtime = struct {
         }
         if (turns.len == 0) return;
 
-        // Chunk across ALL chronological turns in windows of up to 48 turns
-        // (with 4-turn overlap) so >40-turn scopes never lose early sessions.
+        // Chunk across ALL chronological turns in windows bounded by BOTH turn count
+        // (<= 48 turns) and prompt size (<= 48 KB, clamping oversized encyclopedic items
+        // to 1,600 UTF-8 bytes) so 100k+-token histories never overflow or drown mid-window.
         var all_mechs = std.ArrayList(providers.LlmMechanism).empty;
         var all_hyps = std.ArrayList(providers.LlmHypothesis).empty;
         var all_eps = std.ArrayList(providers.LlmFactorEpisode).empty;
         var all_invs = std.ArrayList(providers.LlmInvariant).empty;
 
-        const window_turns: usize = 48;
-        const step_turns: usize = 44;
+        const max_window_turns: usize = 48;
+        const max_window_bytes: usize = 48 * 1024;
+        const max_item_bytes: usize = 1600;
         var win_start: usize = 0;
         while (win_start < turns.len) {
-            const win_end = @min(turns.len, win_start + window_turns);
             var flat_items = std.ArrayList(providers.CognitionTurnItem).empty;
-            for (turns[win_start..win_end]) |turn| {
+            var win_bytes: usize = 0;
+            var win_end: usize = win_start;
+            while (win_end < turns.len and (win_end - win_start) < max_window_turns) {
+                const turn = turns[win_end];
+                var turn_bytes: usize = 0;
+                for (turn.items) |it| {
+                    turn_bytes += @min(it.text.len, max_item_bytes) + 48;
+                }
+                if (win_end > win_start and win_bytes + turn_bytes > max_window_bytes) break;
                 for (turn.items) |it| {
                     const kind_str = switch (it.kind) {
                         .message => "message",
                         .tool_call => "tool_call",
                         .observation => "observation",
                     };
+                    var item_txt = it.text;
+                    if (item_txt.len > max_item_bytes) {
+                        var cut = max_item_bytes;
+                        while (cut > 0 and (item_txt[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+                        item_txt = item_txt[0..cut];
+                    }
                     try flat_items.append(arena, .{
                         .qid = it.qid,
                         .kind = kind_str,
                         .timestamp = it.timestamp orelse turn.timestamp,
-                        .text = it.text,
+                        .text = item_txt,
                     });
                 }
+                win_bytes += turn_bytes;
+                win_end += 1;
             }
             if (flat_items.items.len > 0) {
                 const part = try providers.extractCognition(arena, self.options.io, endpoint, flat_items.items);
@@ -2903,7 +2920,9 @@ pub const Runtime = struct {
                 try all_invs.appendSlice(arena, part.invariants);
             }
             if (win_end >= turns.len) break;
-            win_start += step_turns;
+            const consumed = win_end - win_start;
+            const overlap: usize = if (consumed > 6) 3 else if (consumed > 2) 1 else 0;
+            win_start = win_end - overlap;
         }
 
         const extracted = providers.LlmCognitionExtraction{
@@ -9038,12 +9057,36 @@ pub const Runtime = struct {
         const analogy_cap = (budget *| 38) / 100;
         var analogy_count: usize = 0;
 
-        // Fast check whether any Mechanism node exists in storage before projecting the query.
+        // Fast check whether any Mechanism or invariant CausalRule exists before projecting the query.
         var has_any_mechanism = false;
         {
             var probe_it = self.store.iterateNodes(arena, .{ .label = "Mechanism" });
             defer probe_it.deinit();
-            has_any_mechanism = (try probe_it.next()) != null;
+            while (try probe_it.next()) |mqid| {
+                const mnode = (try self.store.getNode(arena, mqid)) orelse continue;
+                const mparsed = std.json.parseFromSliceLeaky(Value, arena, mnode.properties_json, .{}) catch continue;
+                const mprops = objectValue(mparsed) orelse continue;
+                if (boolField(&mprops, "deleted") orelse false) continue;
+                has_any_mechanism = true;
+                break;
+            }
+        }
+        var has_any_invariant = false;
+        {
+            const inv_where = try scopeWhere(arena, scope, &.{});
+            var inv_it = self.store.iterateNodes(arena, .{ .label = "CausalRule", .where = inv_where });
+            defer inv_it.deinit();
+            while (try inv_it.next()) |rqid| {
+                const rnode = (try self.store.getNode(arena, rqid)) orelse continue;
+                const rparsed = std.json.parseFromSliceLeaky(Value, arena, rnode.properties_json, .{}) catch continue;
+                const rprops = objectValue(rparsed) orelse continue;
+                if (boolField(&rprops, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&rprops)) continue;
+                if (std.mem.eql(u8, stringField(&rprops, "ruleKind") orelse "causal_law", "invariant")) {
+                    has_any_invariant = true;
+                    break;
+                }
+            }
         }
 
         const query_proj_endpoint: providers.ProviderEndpoint = blk: {
@@ -9052,7 +9095,7 @@ pub const Runtime = struct {
             if (pure_llm) break :blk self.patternProvider();
             break :blk .{};
         };
-        const projected_query: ?providers.AnalogicalQueryProjection = if (has_any_mechanism and
+        const projected_query: ?providers.AnalogicalQueryProjection = if ((has_any_mechanism or has_any_invariant) and
             self.options.cognition_mode != .deterministic and
             extractProviderUsable(query_proj_endpoint))
             (providers.projectAnalogicalQuery(arena, self.options.io, query_proj_endpoint, query) catch null)
@@ -9319,7 +9362,7 @@ pub const Runtime = struct {
         const proposal_query = if (projected_query) |pq|
             (pq.is_proposal_critique_query or (!pure_llm and isProposalOrConstraintQuery(query)))
         else if (pure_llm)
-            true
+            has_any_invariant
         else
             isProposalOrConstraintQuery(query);
         if (proposal_query) {
@@ -9345,13 +9388,16 @@ pub const Runtime = struct {
                 supp_context_tokens += estimateItemTokens(sit) + 12;
             }
         }
+        const conversational_mmr = !proposal_query and analogy_count == 0;
         const pre_mmr_lead_tokens = estimatePromptTokens(analogy_buf.written()) +
             estimatePromptTokens(constraint_buf.written());
-        const mmr_budget = (budget -| (pre_mmr_lead_tokens + supp_context_tokens)) -| 140;
+        const mmr_headroom: usize = if (conversational_mmr) 45 else 140;
+        const mmr_budget = (budget -| (pre_mmr_lead_tokens + supp_context_tokens)) -| mmr_headroom;
         if (results.items.items.len > 0 and mmr_budget > 0) {
             const query_toks = try cognition.contentTokenSet(arena, query);
             var mmr_cands = try arena.alloc(cognition.MmrCandidate, results.items.items.len);
             var constraint_scores = try arena.alloc(f32, results.items.items.len);
+            const cap_non_speaker = conversational_mmr and results.shouldCapNonSpeakerRaw(mmr_budget, query);
 
             var max_raw_score: f32 = 0.001;
             for (results.items.items) |it| {
@@ -9368,8 +9414,11 @@ pub const Runtime = struct {
                 const item_toks = try cognition.contentTokenSet(arena, it.text);
                 const lex_sim = cognition.jaccardSortedSets(query_toks, item_toks);
                 const sess_key: ?[]const u8 = if (it.raw_source) |rs| (rs.session_id orelse rs.session_qid) else null;
+                const non_speaker = if (it.raw_source) |rs| !isSpeakerRole(rs.role orelse "user") else false;
                 const base_score: f32 = if (proposal_query)
                     0.35 * norm_rel + 0.20 * lex_sim + 1.05 * c_sal
+                else if (conversational_mmr)
+                    0.78 * norm_rel + 0.18 * lex_sim + 0.08 * c_sal
                 else
                     0.55 * norm_rel + 0.40 * lex_sim + 0.08 * c_sal;
 
@@ -9379,10 +9428,24 @@ pub const Runtime = struct {
                     .text = it.text,
                     .base_score = base_score,
                     .tokens = estimateItemTokens(it) + 8,
+                    .is_non_speaker = non_speaker,
                 };
             }
 
-            const selected_indices = try cognition.selectCrossClusterMmr(arena, mmr_cands, mmr_budget);
+            const mmr_options: cognition.MmrOptions = if (conversational_mmr)
+                .{
+                    .non_speaker_token_cap = if (cap_non_speaker) (mmr_budget *| 35) / 100 else null,
+                    .sim_penalty = 0.22,
+                    .cluster_penalty = 0.20,
+                }
+            else
+                .{};
+            const selected_indices = try cognition.selectCrossClusterMmrWithOptions(
+                arena,
+                mmr_cands,
+                mmr_budget,
+                mmr_options,
+            );
             if (selected_indices.len > 0) {
                 if (proposal_query and !has_constraints_section) {
                     var listed_constraints: usize = 0;

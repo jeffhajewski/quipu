@@ -3036,6 +3036,13 @@ pub const MmrCandidate = struct {
     text: []const u8,
     base_score: f32,
     tokens: usize,
+    is_non_speaker: bool = false,
+};
+
+pub const MmrOptions = struct {
+    non_speaker_token_cap: ?usize = null,
+    sim_penalty: f32 = 0.42,
+    cluster_penalty: f32 = 0.48,
 };
 
 const constraint_keywords = [_][]const u8{
@@ -3122,13 +3129,22 @@ pub fn jaccardSortedSets(left: []const []const u8, right: []const []const u8) f3
 }
 
 /// Groups `candidates` into topic/session clusters (same `session_key` OR
-/// lexical Jaccard >= 0.26) and greedily selects items within `budget_tokens`
-/// maximizing `score - 0.42 * max_sim_to_selected - 0.48 * cluster_selected_count`.
+/// lexical Jaccard >= 0.20) and greedily selects items within `budget_tokens`
+/// maximizing `score - sim_penalty * max_sim_to_selected - cluster_penalty * cluster_selected_count`.
 /// Returns the selected `MmrCandidate.index` values in selection order.
 pub fn selectCrossClusterMmr(
     arena: std.mem.Allocator,
     candidates: []const MmrCandidate,
     budget_tokens: usize,
+) ![]usize {
+    return selectCrossClusterMmrWithOptions(arena, candidates, budget_tokens, .{});
+}
+
+pub fn selectCrossClusterMmrWithOptions(
+    arena: std.mem.Allocator,
+    candidates: []const MmrCandidate,
+    budget_tokens: usize,
+    options: MmrOptions,
 ) ![]usize {
     var selected_out = std.ArrayList(usize).empty;
     if (candidates.len == 0 or budget_tokens == 0) return selected_out.toOwnedSlice(arena);
@@ -3139,7 +3155,7 @@ pub fn selectCrossClusterMmr(
         token_sets[i] = try contentTokenSet(arena, cand.text);
     }
 
-    // Union-Find clustering by session_key or lexical similarity >= 0.26.
+    // Union-Find clustering by session_key or lexical similarity >= 0.20.
     const parent = try arena.alloc(usize, n);
     for (parent, 0..) |*p, i| p.* = i;
     const findRoot = struct {
@@ -3175,36 +3191,55 @@ pub fn selectCrossClusterMmr(
     @memset(picked, false);
     const cluster_picks = try arena.alloc(usize, n);
     @memset(cluster_picks, 0);
+    const speaker_cluster_picks = try arena.alloc(usize, n);
+    @memset(speaker_cluster_picks, 0);
     var picked_positions = std.ArrayList(usize).empty;
 
     var used_tokens: usize = 0;
-    while (used_tokens < budget_tokens) {
-        var best_pos: ?usize = null;
-        var best_mmr: f32 = -1e9;
+    var non_speaker_tokens: usize = 0;
+    const passes: usize = if (options.non_speaker_token_cap != null) 2 else 1;
+    for (0..passes) |pass_idx| {
+        const enforce_ns_cap = pass_idx == 0 and options.non_speaker_token_cap != null;
+        while (used_tokens < budget_tokens) {
+            var best_pos: ?usize = null;
+            var best_mmr: f32 = -1e9;
 
-        for (candidates, 0..) |cand, pos| {
-            if (picked[pos]) continue;
-            if (used_tokens + cand.tokens > budget_tokens) continue;
+            for (candidates, 0..) |cand, pos| {
+                if (picked[pos]) continue;
+                if (used_tokens + cand.tokens > budget_tokens) continue;
+                if (enforce_ns_cap and cand.is_non_speaker) {
+                    if (non_speaker_tokens + cand.tokens > options.non_speaker_token_cap.?) continue;
+                }
 
-            var max_sim: f32 = 0;
-            for (picked_positions.items) |prev_pos| {
-                const sim = jaccardSortedSets(token_sets[pos], token_sets[prev_pos]);
-                if (sim > max_sim) max_sim = sim;
+                var max_sim: f32 = 0;
+                for (picked_positions.items) |prev_pos| {
+                    const sim = jaccardSortedSets(token_sets[pos], token_sets[prev_pos]);
+                    if (sim > max_sim) max_sim = sim;
+                }
+                const raw_c_count = if (options.non_speaker_token_cap != null and !cand.is_non_speaker)
+                    speaker_cluster_picks[cluster_of[pos]]
+                else
+                    cluster_picks[cluster_of[pos]];
+                const c_count: f32 = @floatFromInt(raw_c_count);
+                const mmr = cand.base_score - options.sim_penalty * max_sim - options.cluster_penalty * c_count;
+                if (best_pos == null or mmr > best_mmr) {
+                    best_mmr = mmr;
+                    best_pos = pos;
+                }
             }
-            const c_count: f32 = @floatFromInt(cluster_picks[cluster_of[pos]]);
-            const mmr = cand.base_score - 0.42 * max_sim - 0.48 * c_count;
-            if (best_pos == null or mmr > best_mmr) {
-                best_mmr = mmr;
-                best_pos = pos;
+
+            const chosen = best_pos orelse break;
+            picked[chosen] = true;
+            cluster_picks[cluster_of[chosen]] += 1;
+            if (!candidates[chosen].is_non_speaker) {
+                speaker_cluster_picks[cluster_of[chosen]] += 1;
+            } else {
+                non_speaker_tokens += candidates[chosen].tokens;
             }
+            used_tokens += candidates[chosen].tokens;
+            try picked_positions.append(arena, chosen);
+            try selected_out.append(arena, candidates[chosen].index);
         }
-
-        const chosen = best_pos orelse break;
-        picked[chosen] = true;
-        cluster_picks[cluster_of[chosen]] += 1;
-        used_tokens += candidates[chosen].tokens;
-        try picked_positions.append(arena, chosen);
-        try selected_out.append(arena, candidates[chosen].index);
     }
 
     return selected_out.toOwnedSlice(arena);
@@ -3543,4 +3578,58 @@ test "open structural similarity matches out-of-taxonomy priority inversion mech
     const mismatch_sim = try scoreOpenStructuralSimilarity(arena, oltp_query_delex, unrelated_stampede);
     try std.testing.expect(match_sim >= 0.45);
     try std.testing.expect(mismatch_sim < 0.22);
+}
+
+test "cross-cluster MMR speaker cap prevents verbose assistant replies from poisoning user turns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cands = [_]MmrCandidate{
+        .{
+            .index = 0,
+            .session_key = "s10",
+            .text = "Here is a comprehensive parenting guide with ten resources for supporting Alex.",
+            .base_score = 0.88,
+            .tokens = 180,
+            .is_non_speaker = true,
+        },
+        .{
+            .index = 1,
+            .session_key = "s12",
+            .text = "Here are twelve detailed career transition strategies and resume frameworks.",
+            .base_score = 0.85,
+            .tokens = 260,
+            .is_non_speaker = true,
+        },
+        .{
+            .index = 2,
+            .session_key = "s10",
+            .text = "Thanks for those resources. Alex just turned twenty-one last month.",
+            .base_score = 0.72,
+            .tokens = 60,
+            .is_non_speaker = false,
+        },
+        .{
+            .index = 3,
+            .session_key = "s21",
+            .text = "I am thirty-two years old now and considering switching careers.",
+            .base_score = 0.68,
+            .tokens = 60,
+            .is_non_speaker = false,
+        },
+    };
+
+    const selected = try selectCrossClusterMmrWithOptions(arena, &cands, 500, .{
+        .non_speaker_token_cap = 180,
+        .sim_penalty = 0.22,
+        .cluster_penalty = 0.20,
+    });
+    var has_user_s10 = false;
+    var has_user_s21 = false;
+    for (selected) |idx| {
+        if (idx == 2) has_user_s10 = true;
+        if (idx == 3) has_user_s21 = true;
+    }
+    try std.testing.expect(has_user_s10 and has_user_s21);
 }

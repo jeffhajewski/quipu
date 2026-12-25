@@ -66,6 +66,7 @@ from quipu_evals.cognition_scenarios import (  # noqa: E402
 SUITES_DIR = ROOT / "evals" / "suites" / "cognition"
 SMOKE_PATH = SUITES_DIR / "cognition_smoke.json"
 WILD_PROSE_PATH = SUITES_DIR / "wild_prose.json"
+HIGH_INTERFERENCE_PATH = ROOT / "evals" / "suites" / "cognition_stress" / "high_interference.json"
 
 
 class FakeReaderClient:
@@ -327,6 +328,36 @@ class CognitionSuiteSchemaAndAuditTests(unittest.TestCase):
 
         kiosk_probe = wild.scenarios[4].all_probes()["probe_kiosk_checkout_proposal"]
         self.assertEqual(len(kiosk_probe.expected_evidence_clusters), 3)
+
+    def test_high_interference_stress_suite_volume_detemplating_and_lexical_audit(self) -> None:
+        stress = load_cognition_suite(HIGH_INTERFERENCE_PATH, run_lexical_audit=True)
+        self.assertEqual(len(stress.scenarios), 5)
+        self.assertEqual({sc.track for sc in stress.scenarios}, set(COGNITION_TRACKS))
+
+        reports = LexicalOverlapAuditor().audit_suite(stress)
+        self.assertGreaterEqual(len(reports), 5)
+        for rep in reports:
+            self.assertLessEqual(rep["jaccard"], 0.06, rep)
+
+        kv_re = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[^\s]")
+        for sc in stress.scenarios:
+            events = [ev for st in sc.timeline if isinstance(st, IngestStep) for ev in st.events]
+            self.assertGreaterEqual(len(events), 50, f"{sc.scenario_id} should have >= 50 events")
+            rendered = "\n\n".join(_format_b0_event(ev) for ev in events)
+            self.assertGreaterEqual(
+                estimate_cognition_tokens(rendered),
+                12000,
+                f"{sc.scenario_id} should exceed 12,000 rendered tokens (<12.5% budget ratio)",
+            )
+            for ev in events:
+                for obs in ev.observations:
+                    self.assertNotIn("=", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("->", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("=>", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                for msg in ev.messages:
+                    self.assertIsNone(kv_re.search(msg.content), f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("->", msg.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("=>", msg.content, f"{sc.scenario_id}/{ev.event_id}")
 
     def test_smoke_suite_loads_all_five_tracks_and_passes_audit(self) -> None:
         smoke = load_cognition_suite(SMOKE_PATH, run_lexical_audit=True)
