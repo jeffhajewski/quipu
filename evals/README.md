@@ -16,8 +16,9 @@ Benchmark harness for Quipu memory.
   forgetting paths.
 - `evals/suites/cognition/` (`QuipuCog-v1`, format `quipu.cognition.v1`):
   higher-order cognitive memory benchmark evaluating five tracks across two
-  domain skins each (`10` full scenarios + `cognition_smoke.json` offline CI
-  subset).
+  canonical domain skins each (`10` scenarios), a de-templated natural-prose
+  holdout suite (`wild_prose.json`, `5` scenarios = `15` full scenarios total),
+  and `cognition_smoke.json` (fast offline CI subset).
 
 ## QuipuCog-v1 Cognitive Memory Benchmark
 
@@ -38,6 +39,32 @@ disjointness auditing (`LexicalOverlapAuditor`):
    regime shifts with bitemporal current vs. historical `validAt` probes.
 5. `expansive_synthesis.json`: bridging three disconnected constraint clusters
    within a `1,500`-token budget to stress-test a flawed proposal.
+6. `wild_prose.json`: de-templated natural conversational prose holdout suite
+   covering all five cognitive tracks (`wild_causal_ml_serving_v1`,
+   `wild_analogy_priority_inversion_v1`, `wild_continuation_parquet_v1`,
+   `wild_revision_treasury_v1`, `wild_synthesis_kiosk_v1`) with zero
+   `key=value` observation templates, zero `-> OUTCOME_CODE` arrows, zero
+   heuristic magic keywords, `maxJaccard <= 0.06` lexical disjointness audits,
+   and explicit post-forgetting / secret-scope abstention probes.
+
+### Grounded Evidence Citations, Option `E` Abstention, and `--cognition-mode`
+
+- **First-class abstention (`Option E`)**: Probes automatically expose option
+  `E` (`allowAbstention: true` by default) and support `correctOption: "E"` for
+  unanswerable post-`forget` or `privacyClass: "secret"` queries. Summary
+  metrics report `abstentionRate` and `honestAbstentionRate`.
+- **Required `citedQids` grounding**: In live `--reader-provider` mode,
+  `<retrieved_context>` is treated strictly as untrusted data and the reader
+  must abstain (`"E"`) when evidence is missing or cite exact bracketed IDs in
+  `"citedQids"` (`[event_id]` in `B0_full_context`, `[q_...]` in `B1`..`B3`)
+  that resolve to expected evidence events (`requireEvidenceCitation: true`).
+  Hallucinated QIDs, distractor-only QIDs, and `ungroundedPriorGuess` answers
+  (`grounding_coverage == 0.0`) fail `evidence_citation` and receive zero choice
+  credit, tracked via `evidenceCitationPassRate` and `ungroundedGuessRate`.
+- **`--cognition-mode`**: `cognition_runner` accepts `--cognition-mode`
+  (`auto` | `llm-only` | `deterministic`, or `QUIPU_COGNITION_MODE`),
+  forwarding `--cognition-mode` to the daemon and `{"mode": ...}` to
+  `memory.cognition.run`.
 
 Each run compares four baselines side-by-side:
 - `B0_full_context`: chronological scope-visible raw transcript up to `32,000`
@@ -56,20 +83,22 @@ Run the fast offline CI smoke suite (`<5s`):
 just cognition-smoke
 ```
 
-Run the full 10-scenario `QuipuCog-v1` benchmark across all four baselines:
+Run the full 15-scenario `QuipuCog-v1` benchmark across all four baselines:
 
 ```bash
 just cognition-bench
 ```
 
-Or invoke `cognition_runner` directly (optionally passing `--storage lattice`
-and `--reader-provider` / `--judge-provider` for live LLM evaluation):
+Or invoke `cognition_runner` directly (optionally passing `--storage lattice`,
+`--cognition-mode auto|llm-only|deterministic`, and `--reader-provider` /
+`--judge-provider` for live grounded LLM evaluation):
 
 ```bash
 PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner \
   evals/suites/cognition \
   --baselines B0,B1,B2,B3 \
   --storage memory \
+  --cognition-mode auto \
   --output artifacts/benchmarks/cognition/report.json \
   --markdown artifacts/benchmarks/cognition/report.md
 ```

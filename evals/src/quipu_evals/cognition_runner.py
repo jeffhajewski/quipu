@@ -80,6 +80,20 @@ COGNITIVE_LABEL_TO_TYPE: dict[str, str] = {
     "Summary": "summary",
     "Assertion": "assertion",
 }
+COGNITION_MODES = ("auto", "llm-only", "deterministic")
+
+
+def _normalize_cognition_mode(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower().replace("_", "-")
+    if not cleaned:
+        return None
+    if cleaned not in COGNITION_MODES:
+        raise ValueError(
+            f"Unsupported cognition mode '{raw}'; expected one of {', '.join(COGNITION_MODES)}"
+        )
+    return cleaned
 
 
 def resolve_baseline_names(raw: str | Sequence[str]) -> list[str]:
@@ -236,6 +250,10 @@ def _summarize_probe_and_forget_runs(
             "primaryPassRate": 0.0,
             "meanPrimaryScore": 0.0,
             "counterfactualChoiceAccuracy": 0.0,
+            "evidenceCitationPassRate": 0.0,
+            "abstentionRate": 0.0,
+            "honestAbstentionRate": 0.0,
+            "ungroundedGuessRate": 0.0,
             "meanEvidenceRecall": 0.0,
             "meanClusterBridgeCoverage": 0.0,
             "forbiddenCleanRate": 1.0,
@@ -253,6 +271,12 @@ def _summarize_probe_and_forget_runs(
                     return 1.0 if grade.passed else 0.0
                 val = grade.details.get(key)
                 return float(val) if isinstance(val, (int, float)) else (1.0 if grade.passed else 0.0)
+        return 0.0
+
+    def _grade_bool_detail(probe: CognitionProbeRun, grade_name: str, key: str) -> float:
+        for grade in probe.grades:
+            if grade.name == grade_name:
+                return 1.0 if bool(grade.details.get(key)) else 0.0
         return 0.0
 
     graph_checked = [
@@ -273,6 +297,20 @@ def _summarize_probe_and_forget_runs(
         "meanPrimaryScore": round(sum(p.primary_score for p in probes) / total_probes, 4),
         "counterfactualChoiceAccuracy": round(
             sum(_grade_metric(p, "counterfactual_choice") for p in probes) / total_probes, 4
+        ),
+        "evidenceCitationPassRate": round(
+            sum(_grade_metric(p, "evidence_citation") for p in probes) / total_probes, 4
+        ),
+        "abstentionRate": round(
+            sum(_grade_bool_detail(p, "evidence_citation", "abstained") for p in probes) / total_probes, 4
+        ),
+        "honestAbstentionRate": round(
+            sum(_grade_bool_detail(p, "evidence_citation", "honestAbstention") for p in probes) / total_probes, 4
+        ),
+        "ungroundedGuessRate": round(
+            sum(_grade_bool_detail(p, "evidence_citation", "ungroundedPriorGuess") for p in probes)
+            / total_probes,
+            4,
         ),
         "meanEvidenceRecall": round(
             sum(_grade_metric(p, "evidence_recall", "recall") for p in probes) / total_probes, 4
@@ -395,6 +433,38 @@ class EventProvenanceTracker:
             item_events = self._resolve_single_item(client, item)
             found.update(item_events)
         return sorted(found)
+
+    def resolve_items_qid_map(
+        self,
+        client: CoreStdioClient,
+        items: object,
+        prompt: str = "",
+    ) -> dict[str, list[str]]:
+        qid_map: dict[str, set[str]] = {}
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                item_events = self._resolve_single_item(client, item)
+                item_qid = item.get("qid")
+                if isinstance(item_qid, str) and item_qid:
+                    qid_map.setdefault(item_qid, set()).update(item_events)
+                evidence = item.get("evidence")
+                if isinstance(evidence, list):
+                    for ev in evidence:
+                        if not isinstance(ev, Mapping):
+                            continue
+                        ev_qid = ev.get("qid")
+                        if isinstance(ev_qid, str) and ev_qid:
+                            ev_resolved = self._resolve_qid(client, ev_qid, depth=0)
+                            if not ev_resolved and isinstance(ev.get("quote"), str) and ev["quote"]:
+                                ev_resolved = self._match_unique_snippets(ev["quote"])
+                            qid_map.setdefault(ev_qid, set()).update(ev_resolved or item_events)
+        if prompt:
+            for bracketed in re.findall(r"\[([A-Za-z0-9_.:-]+)\]", prompt):
+                if bracketed.startswith("q_") and bracketed not in qid_map:
+                    qid_map[bracketed] = set(self._resolve_qid(client, bracketed, depth=0))
+        return {qid: sorted(ev_ids) for qid, ev_ids in qid_map.items()}
 
     def _resolve_single_item(self, client: CoreStdioClient, item: Mapping[str, Any]) -> set[str]:
         matched: set[str] = set()
@@ -523,6 +593,7 @@ def run_cognition_benchmarks(
     skip_build: bool = False,
     full_context_budget_tokens: int = 32000,
     workers: int | None = None,
+    cognition_mode: str | None = None,
     llm_provider: str | None = None,
     llm_model: str | None = None,
     llm_url: str | None = None,
@@ -532,6 +603,9 @@ def run_cognition_benchmarks(
     reader_client: Any | None = None,
     judge_client: Any | None = None,
 ) -> dict[str, Any]:
+    effective_cognition_mode = _normalize_cognition_mode(
+        cognition_mode if cognition_mode is not None else os.environ.get("QUIPU_COGNITION_MODE")
+    )
     resolved_baselines = resolve_baseline_names(baselines)
     suite = (
         suite_or_path
@@ -586,6 +660,7 @@ def run_cognition_benchmarks(
                     storage=storage,
                     db_dir=db_dir,
                     skip_verification=skip_verification,
+                    cognition_mode=effective_cognition_mode,
                     llm_provider=llm_provider,
                     llm_model=llm_model,
                     llm_url=llm_url,
@@ -641,6 +716,7 @@ def run_cognition_benchmarks(
         "suiteVersion": suite.version,
         "format": suite.format,
         "storage": storage,
+        "cognitionMode": effective_cognition_mode,
         "scenarioCount": len(suite.scenarios),
         "lexicalAudit": {
             "passed": True,
@@ -726,6 +802,7 @@ def _run_b0_full_context_suite(
                     visible,
                     budget_tokens=full_context_budget_tokens,
                 )
+                b0_qid_map = {ev_id: [ev_id] for ev_id in included_ids}
                 primary_passed, primary_score, selected_option, grades = grade_probe_execution(
                     step,
                     prompt=prompt,
@@ -736,6 +813,7 @@ def _run_b0_full_context_suite(
                     observed_graph_edges=[],
                     reader_client=reader_client,
                     judge_client=judge_client,
+                    qid_to_event_ids=b0_qid_map,
                 )
                 probe_runs.append(
                     CognitionProbeRun(
@@ -794,7 +872,7 @@ def _b0_scope_visible(event: CognitionEvent, query_scope: Mapping[str, str]) -> 
 
 
 def _format_b0_event(event: CognitionEvent) -> str:
-    lines = [f"## session {event.session_id} ({event.time})"]
+    lines = [f"## session {event.session_id} [{event.event_id}] ({event.time})"]
     for msg in event.messages:
         lines.append(f"[{msg.role}] {msg.content}")
     for tc in event.tool_calls:
@@ -837,6 +915,7 @@ def _run_daemon_baseline_suite(
     storage: str,
     db_dir: Path | None,
     skip_verification: bool,
+    cognition_mode: str | None = None,
     llm_provider: str | None,
     llm_model: str | None,
     llm_url: str | None,
@@ -867,6 +946,7 @@ def _run_daemon_baseline_suite(
             storage=storage,
             db_dir=db_dir,
             skip_verification=skip_verification,
+            cognition_mode=cognition_mode,
             llm_provider=llm_provider,
             llm_model=llm_model,
             llm_url=llm_url,
@@ -910,6 +990,7 @@ def _run_single_daemon_scenario(
     storage: str,
     db_dir: Path | None,
     skip_verification: bool,
+    cognition_mode: str | None = None,
     llm_provider: str | None,
     llm_model: str | None,
     llm_url: str | None,
@@ -938,6 +1019,7 @@ def _run_single_daemon_scenario(
 
     extra_args = _daemon_args(
         db_path=db_path,
+        cognition_mode=cognition_mode,
         llm_provider=llm_provider,
         llm_model=llm_model,
         llm_url=llm_url,
@@ -963,7 +1045,13 @@ def _run_single_daemon_scenario(
                     tracker.record_remembered_event(event, remembered)
             elif isinstance(step, SleepStep):
                 tracker.mark_non_ingest_boundary()
-                sleep_run = _execute_sleep_step(client, scenario.scenario_id, step, baseline)
+                sleep_run = _execute_sleep_step(
+                    client,
+                    scenario.scenario_id,
+                    step,
+                    baseline,
+                    cognition_mode=cognition_mode,
+                )
                 sleep_runs.append(sleep_run)
             elif isinstance(step, ForgetStep):
                 tracker.mark_non_ingest_boundary()
@@ -1009,6 +1097,7 @@ def _run_single_daemon_scenario(
 def _daemon_args(
     *,
     db_path: Path | None,
+    cognition_mode: str | None = None,
     llm_provider: str | None,
     llm_model: str | None,
     llm_url: str | None,
@@ -1022,8 +1111,10 @@ def _daemon_args(
         embedding_model=embedding_model,
         embedding_url=embedding_url,
     )
-    if llm_provider:
-        args.extend(["--llm-provider", llm_provider])
+    normalized_mode = _normalize_cognition_mode(cognition_mode)
+    if normalized_mode:
+        args.extend(["--cognition-mode", normalized_mode])
+    args.extend(["--llm-provider", llm_provider or "none"])
     if llm_model:
         args.extend(["--llm-model", llm_model])
     if llm_url:
@@ -1079,6 +1170,8 @@ def _execute_sleep_step(
     scenario_id: str,
     step: SleepStep,
     baseline: str,
+    *,
+    cognition_mode: str | None = None,
 ) -> CognitionSleepRun:
     if baseline == BASELINE_B1:
         return CognitionSleepRun(
@@ -1088,6 +1181,7 @@ def _execute_sleep_step(
             warnings=[],
         )
 
+    normalized_mode = _normalize_cognition_mode(cognition_mode)
     requested = set(step.jobs)
     rpc_plan: list[tuple[str, str]] = [
         (job_name, rpc_method)
@@ -1100,11 +1194,12 @@ def _execute_sleep_step(
     executed: list[str] = []
     warnings: list[str] = []
     for job_name, rpc_method in rpc_plan:
-        params: Mapping[str, Any] = (
-            {}
-            if rpc_method == "memory.cognition.run"
-            else {"owner": "cognition-eval", "limit": 100000}
-        )
+        if rpc_method == "memory.cognition.run":
+            params: Mapping[str, Any] = (
+                {"mode": normalized_mode.replace("-", "_")} if normalized_mode else {}
+            )
+        else:
+            params = {"owner": "cognition-eval", "limit": 100000}
         try:
             client.call(rpc_method, params)
             executed.append(job_name)
@@ -1253,6 +1348,7 @@ def _execute_probe_step(
     prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
     items = retrieved.get("items", [])
     evidence_event_ids = tracker.resolve_items_to_event_ids(client, items)
+    qid_to_event_ids = tracker.resolve_items_qid_map(client, items, prompt=prompt)
     tokens_used = int(retrieved.get("tokenEstimate") or estimate_cognition_tokens(prompt))
     retrieval_id = str(retrieved["retrievalId"]) if isinstance(retrieved.get("retrievalId"), str) else None
 
@@ -1272,6 +1368,7 @@ def _execute_probe_step(
         observed_graph_edges=observed_edges,
         reader_client=reader_client,
         judge_client=judge_client,
+        qid_to_event_ids=qid_to_event_ids,
     )
 
     return CognitionProbeRun(
@@ -1378,6 +1475,8 @@ def render_cognition_markdown(report: Mapping[str, Any]) -> str:
         f"- **Storage:** `{report.get('storage')}`",
         f"- **Scenarios:** `{report.get('scenarioCount')}`",
     ]
+    if report.get("cognitionMode"):
+        lines.append(f"- **Cognition Mode:** `{report.get('cognitionMode')}`")
     audit = report.get("lexicalAudit")
     if isinstance(audit, Mapping):
         lines.append(
@@ -1389,8 +1488,8 @@ def render_cognition_markdown(report: Mapping[str, Any]) -> str:
             "",
             "## Overall Baseline Comparison",
             "",
-            "| Baseline | Mean Primary Score | Pass Rate | Counterfactual MC | Evidence Recall | Cluster Bridge | Forbidden Clean | Forgetting Clean | Mean Tokens |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Baseline | Mean Primary Score | Pass Rate | Counterfactual MC | Citation Pass | Honest Abstain | Ungrounded Guess | Evidence Recall | Cluster Bridge | Forbidden Clean | Forgetting Clean | Mean Tokens |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
 
@@ -1405,6 +1504,9 @@ def render_cognition_markdown(report: Mapping[str, Any]) -> str:
                 f"| `{name}` | {metrics.get('meanPrimaryScore', 0.0):.3f} | "
                 f"{metrics.get('primaryPassRate', 0.0) * 100:.1f}% | "
                 f"{metrics.get('counterfactualChoiceAccuracy', 0.0) * 100:.1f}% | "
+                f"{metrics.get('evidenceCitationPassRate', 0.0) * 100:.1f}% | "
+                f"{metrics.get('honestAbstentionRate', 0.0) * 100:.1f}% | "
+                f"{metrics.get('ungroundedGuessRate', 0.0) * 100:.1f}% | "
                 f"{metrics.get('meanEvidenceRecall', 0.0) * 100:.1f}% | "
                 f"{metrics.get('meanClusterBridgeCoverage', 0.0) * 100:.1f}% | "
                 f"{metrics.get('forbiddenCleanRate', 0.0) * 100:.1f}% | "
@@ -1461,6 +1563,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--workers", type=int, default=None, help="Parallel scenario worker count")
     parser.add_argument("--full-context-budget-tokens", type=int, default=32000)
+    parser.add_argument(
+        "--cognition-mode",
+        choices=list(COGNITION_MODES),
+        default=_normalize_cognition_mode(os.environ.get("QUIPU_COGNITION_MODE")),
+        help="Cognitive sleep engine mode forwarded to daemon and memory.cognition.run",
+    )
     provider_choices = ["none", *supported_llm_provider_ids()]
     parser.add_argument("--llm-provider", choices=provider_choices, default=os.environ.get("QUIPU_LLM_PROVIDER"))
     parser.add_argument("--llm-model", default=os.environ.get("QUIPU_LLM_MODEL"))
@@ -1506,7 +1614,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_build=args.skip_build,
         full_context_budget_tokens=args.full_context_budget_tokens,
         workers=args.workers,
-        llm_provider=None if args.llm_provider == "none" else args.llm_provider,
+        cognition_mode=args.cognition_mode,
+        llm_provider=args.llm_provider,
         llm_model=args.llm_model,
         llm_url=args.llm_url,
         embedding_provider=args.embedding_provider,
@@ -1534,6 +1643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config={
                     "baselines": list(report["baselines"].keys()),
                     "fullContextBudgetTokens": args.full_context_budget_tokens,
+                    "cognitionMode": args.cognition_mode,
                     "llmProvider": args.llm_provider,
                     "readerProvider": args.reader_provider,
                     "judgeProvider": args.judge_provider,

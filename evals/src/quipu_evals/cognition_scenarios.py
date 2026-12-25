@@ -17,6 +17,11 @@ COGNITION_TRACKS = (
 )
 THINKING_MODES = ("convergent", "continuation", "expansive")
 PRIVACY_CLASSES = ("public", "normal", "private", "secret")
+ABSTAIN_OPTION = "E"
+DEFAULT_ABSTAIN_TEXT = (
+    "Insufficient evidence in the retrieved memory context to verify any of A-D "
+    "without guessing from outside assumptions."
+)
 
 Scope = dict[str, str]
 
@@ -439,6 +444,14 @@ class CounterfactualChoiceSpec:
     discriminating_cues: list[DiscriminatingCueSpec] = field(default_factory=list)
     fallback_option: str | None = None
     question: str | None = None
+    allow_abstention: bool = True
+    require_evidence_citation: bool = True
+
+    def __post_init__(self) -> None:
+        normalized = {str(k).strip().upper(): str(v).strip() for k, v in self.options.items()}
+        if self.allow_abstention and ABSTAIN_OPTION not in normalized:
+            normalized[ABSTAIN_OPTION] = DEFAULT_ABSTAIN_TEXT
+        object.__setattr__(self, "options", normalized)
 
 
 @dataclass(frozen=True)
@@ -1048,11 +1061,23 @@ def _parse_counterfactual_choices(raw: Mapping[str, Any], ctx: str) -> Counterfa
     else:
         raise ValueError(f"{ctx}: counterfactualChoices.options must be a mapping or list")
 
-    if sorted(options.keys()) != ["A", "B", "C", "D"]:
-        raise ValueError(f"{ctx}: counterfactualChoices.options must define exact keys A, B, C, D")
+    explicit_keys = sorted(options.keys())
+    if explicit_keys not in (["A", "B", "C", "D"], ["A", "B", "C", "D", "E"]):
+        raise ValueError(
+            f"{ctx}: counterfactualChoices.options must define exact keys A, B, C, D (or A, B, C, D, E)"
+        )
+
+    allow_abstention = bool(raw.get("allowAbstention", raw.get("allow_abstention", True)))
+    require_evidence_citation = bool(
+        raw.get("requireEvidenceCitation", raw.get("require_evidence_citation", True))
+    )
+    if allow_abstention and ABSTAIN_OPTION not in options:
+        options[ABSTAIN_OPTION] = DEFAULT_ABSTAIN_TEXT
+
     correct_option = _require_string(raw, "correctOption").strip().upper()
     if correct_option not in options:
-        raise ValueError(f"{ctx}: correctOption '{correct_option}' must be one of A, B, C, D")
+        valid_str = ", ".join(sorted(options.keys()))
+        raise ValueError(f"{ctx}: correctOption '{correct_option}' must be one of {valid_str}")
 
     cues: list[DiscriminatingCueSpec] = []
     for idx, item in enumerate(raw.get("discriminatingCues") or []):
@@ -1072,7 +1097,7 @@ def _parse_counterfactual_choices(raw: Mapping[str, Any], ctx: str) -> Counterfa
 
     fallback = str(raw["fallbackOption"]).strip().upper() if isinstance(raw.get("fallbackOption"), str) else None
     if fallback is not None and (fallback not in options or fallback == correct_option):
-        raise ValueError(f"{ctx}: fallbackOption must be a distractor option in A..D != correctOption")
+        raise ValueError(f"{ctx}: fallbackOption must be a valid option != correctOption")
 
     question = str(raw["question"]) if isinstance(raw.get("question"), str) else None
     return CounterfactualChoiceSpec(
@@ -1081,6 +1106,8 @@ def _parse_counterfactual_choices(raw: Mapping[str, Any], ctx: str) -> Counterfa
         discriminating_cues=cues,
         fallback_option=fallback,
         question=question,
+        allow_abstention=allow_abstention,
+        require_evidence_citation=require_evidence_citation,
     )
 
 

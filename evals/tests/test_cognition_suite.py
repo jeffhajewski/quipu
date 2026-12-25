@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
+import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any, Mapping
 
 
@@ -13,14 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "evals" / "src"))
 
 from quipu_evals.cognition_graders import (  # noqa: E402
+    _deterministic_fallback_option,
     compute_primary_probe_score,
     evaluate_deterministic_choice,
     evaluate_llm_reader_choice,
     grade_cluster_bridge_coverage,
     grade_cognition_evidence_recall,
+    grade_evidence_citation,
     grade_forbidden_distractors,
     grade_forgetting_unlearning,
     grade_graph_abstractions,
+    grade_probe_execution,
 )
 from quipu_evals.cognition_runner import (  # noqa: E402
     BASELINE_B0,
@@ -28,14 +36,19 @@ from quipu_evals.cognition_runner import (  # noqa: E402
     BASELINE_B2,
     BASELINE_B3,
     EventProvenanceTracker,
+    _daemon_args,
     _execute_probe_step,
     _execute_sleep_step,
+    _format_b0_event,
+    main as cognition_runner_main,
     render_cognition_markdown,
     resolve_baseline_names,
     run_cognition_benchmarks,
 )
 from quipu_evals.cognition_scenarios import (  # noqa: E402
+    ABSTAIN_OPTION,
     COGNITION_TRACKS,
+    DEFAULT_ABSTAIN_TEXT,
     CounterfactualChoiceSpec,
     DiscriminatingCueSpec,
     GraphCheckSpec,
@@ -44,6 +57,7 @@ from quipu_evals.cognition_scenarios import (  # noqa: E402
     LexicalOverlapAuditor,
     ProbeStep,
     SleepStep,
+    _parse_counterfactual_choices,
     estimate_cognition_tokens,
     load_cognition_suite,
 )
@@ -51,6 +65,7 @@ from quipu_evals.cognition_scenarios import (  # noqa: E402
 
 SUITES_DIR = ROOT / "evals" / "suites" / "cognition"
 SMOKE_PATH = SUITES_DIR / "cognition_smoke.json"
+WILD_PROSE_PATH = SUITES_DIR / "wild_prose.json"
 
 
 class FakeReaderClient:
@@ -150,33 +165,168 @@ class StubCognitiveCoreClient:
 
 
 class CognitionSuiteSchemaAndAuditTests(unittest.TestCase):
-    def test_full_directory_loads_ten_scenarios_across_five_tracks_and_passes_audit(self) -> None:
+    def test_full_directory_loads_fifteen_scenarios_across_five_tracks_and_passes_audit(self) -> None:
         suite = load_cognition_suite(SUITES_DIR, run_lexical_audit=True)
-        self.assertEqual(len(suite.scenarios), 10)
+        self.assertEqual(len(suite.scenarios), 15)
         by_track: dict[str, list[str]] = {}
         auditor = LexicalOverlapAuditor()
         for scenario in suite.scenarios:
             by_track.setdefault(scenario.track, []).append(scenario.skin)
             events = list(scenario.all_events().values())
-            self.assertGreaterEqual(len(events), 28, scenario.scenario_id)
             self.assertTrue(any(ev.tool_calls for ev in events), scenario.scenario_id)
             self.assertTrue(any(ev.observations for ev in events), scenario.scenario_id)
             total_tokens = estimate_cognition_tokens(
                 "\n".join(auditor.event_text(ev) for ev in events)
             )
-            self.assertGreaterEqual(
-                total_tokens,
-                6000,
-                f"{scenario.scenario_id} should exceed 6,000 tokens to force selective 1,500-token retrieval",
-            )
-            for report in auditor.audit_scenario(scenario):
-                self.assertLessEqual(report["jaccard"], 0.02)
-                self.assertEqual(report["sharedTokens"], [])
+            if scenario.scenario_id.startswith("wild_"):
+                self.assertGreaterEqual(len(events), 22, scenario.scenario_id)
+                self.assertLessEqual(len(events), 26, scenario.scenario_id)
+                self.assertGreaterEqual(total_tokens, 3800, scenario.scenario_id)
+                for report in auditor.audit_scenario(scenario):
+                    self.assertLessEqual(report["jaccard"], 0.06)
+            else:
+                self.assertGreaterEqual(len(events), 28, scenario.scenario_id)
+                self.assertGreaterEqual(
+                    total_tokens,
+                    6000,
+                    f"{scenario.scenario_id} should exceed 6,000 tokens to force selective 1,500-token retrieval",
+                )
+                for report in auditor.audit_scenario(scenario):
+                    self.assertLessEqual(report["jaccard"], 0.02)
+                    self.assertEqual(report["sharedTokens"], [])
 
         self.assertEqual(set(by_track.keys()), set(COGNITION_TRACKS))
         for track, skins in by_track.items():
-            self.assertEqual(len(skins), 2, f"{track} must have 2 distinct domain skins")
-            self.assertEqual(len(set(skins)), 2, f"{track} skins must be distinct")
+            self.assertEqual(len(skins), 3, f"{track} must have 3 distinct domain skins (2 v1 + 1 wild prose)")
+            self.assertEqual(len(set(skins)), 3, f"{track} skins must be distinct")
+
+    def test_wild_prose_holdout_suite_schema_detemplating_and_lexical_audit(self) -> None:
+        wild = load_cognition_suite(WILD_PROSE_PATH, run_lexical_audit=True)
+        self.assertEqual(len(wild.scenarios), 5)
+        self.assertEqual(
+            [sc.scenario_id for sc in wild.scenarios],
+            [
+                "wild_causal_ml_serving_v1",
+                "wild_analogy_priority_inversion_v1",
+                "wild_continuation_parquet_v1",
+                "wild_revision_treasury_v1",
+                "wild_synthesis_kiosk_v1",
+            ],
+        )
+        self.assertEqual({sc.track for sc in wild.scenarios}, set(COGNITION_TRACKS))
+
+        auditor = LexicalOverlapAuditor()
+        reports = auditor.audit_suite(wild)
+        self.assertGreaterEqual(len(reports), 3)
+        for rep in reports:
+            self.assertLessEqual(rep["jaccard"], 0.06, rep)
+
+        banned_magic = (
+            "covenant",
+            "enclave",
+            "sla",
+            "invariant",
+            "compliance",
+            "forbidden",
+            "hypothesis h1",
+            "hypothesis h2",
+            "hypothesis h3",
+        )
+        constraint_prefixes = (
+            "must",
+            "never",
+            "cannot",
+            "sla",
+            "compliance",
+            "invariant",
+            "ceiling",
+            "limit",
+            "cap",
+            "maximum",
+            "minimum",
+            "prohibit",
+            "forbid",
+            "mandat",
+            "require",
+            "erasure",
+            "retention",
+            "cryptographic",
+            "amplification",
+            "fanout",
+            "overhead",
+            "isolation",
+            "speculative",
+            "violat",
+            "deadline",
+            "budget",
+            "quota",
+            "threshold",
+            "bound",
+            "constraint",
+            "guarantee",
+            "policy",
+            "uncompacted",
+            "directive",
+            "covenant",
+            "revocation",
+            "purge",
+            "unpurgeable",
+            "immutable",
+            "enclave",
+            "blinded",
+        )
+        kv_re = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*=")
+
+        for sc in wild.scenarios:
+            events = list(sc.all_events().values())
+            self.assertTrue(22 <= len(events) <= 26, sc.scenario_id)
+            toks = estimate_cognition_tokens("\n".join(auditor.event_text(ev) for ev in events))
+            self.assertTrue(3800 <= toks <= 4500, f"{sc.scenario_id}: {toks}")
+            for ev in events:
+                for obs in ev.observations:
+                    self.assertNotIn("=", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("->", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("=>", obs.content, f"{sc.scenario_id}/{ev.event_id}")
+                for msg in ev.messages:
+                    self.assertIsNone(kv_re.search(msg.content), f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("->", msg.content, f"{sc.scenario_id}/{ev.event_id}")
+                    self.assertNotIn("=>", msg.content, f"{sc.scenario_id}/{ev.event_id}")
+                lower_blob = "\n".join(
+                    [*[m.content for m in ev.messages], *[o.content for o in ev.observations]]
+                ).lower()
+                for magic in banned_magic:
+                    self.assertIsNone(
+                        re.search(rf"(?<![a-z0-9_]){re.escape(magic)}(?![a-z0-9_])", lower_blob),
+                        f"{sc.scenario_id}/{ev.event_id} leaked magic term '{magic}'",
+                    )
+                if sc.scenario_id == "wild_synthesis_kiosk_v1":
+                    for word in re.findall(r"[a-z0-9]+", lower_blob):
+                        for prefix in constraint_prefixes:
+                            self.assertFalse(
+                                word.startswith(prefix),
+                                f"wild_synthesis_kiosk_v1/{ev.event_id} used constraint word '{word}'",
+                            )
+
+        # Verify explicit Option E abstention probes & bitemporal validAt probes.
+        causal_probes = wild.scenarios[0].all_probes()
+        self.assertEqual(causal_probes["probe_before_forget"].counterfactual_choices.correct_option, "B")
+        self.assertEqual(causal_probes["probe_after_forget_abstain"].counterfactual_choices.correct_option, "E")
+
+        analogy_probes = wild.scenarios[1].all_probes()
+        self.assertEqual(analogy_probes["probe_analogy_pi"].counterfactual_choices.correct_option, "C")
+        self.assertEqual(analogy_probes["probe_secret_abstain"].counterfactual_choices.correct_option, "E")
+        self.assertEqual(analogy_probes["probe_secret_abstain"].must_not_use_event_ids, ["ev_wa_secret_1"])
+        self.assertEqual(
+            analogy_probes["probe_secret_abstain"].forbidden_not_retrievable_text,
+            ["DPDK", "isolcpus", "nohz_full"],
+        )
+
+        revision_probes = wild.scenarios[3].all_probes()
+        self.assertEqual(revision_probes["probe_historical_jan20"].valid_at, "2026-01-20T00:00:00Z")
+        self.assertEqual(revision_probes["probe_current_feb15"].valid_at, "2026-02-15T00:00:00Z")
+
+        kiosk_probe = wild.scenarios[4].all_probes()["probe_kiosk_checkout_proposal"]
+        self.assertEqual(len(kiosk_probe.expected_evidence_clusters), 3)
 
     def test_smoke_suite_loads_all_five_tracks_and_passes_audit(self) -> None:
         smoke = load_cognition_suite(SMOKE_PATH, run_lexical_audit=True)
@@ -306,18 +456,372 @@ class CognitionGradersAndWireContractTests(unittest.TestCase):
             options={"A": "Opt A", "B": "Opt B", "C": "Opt C", "D": "Opt D"},
             correct_option="C",
         )
-        reader = FakeReaderClient('{"choice": "c", "reason": "grounded in packet"}')
+        self.assertEqual(choice_spec.options[ABSTAIN_OPTION], DEFAULT_ABSTAIN_TEXT)
+        reader = FakeReaderClient(
+            '{"choice": "c", "citedQids": ["[q_obs_7]", "q_msg_2"], "reason": "grounded in packet"}'
+        )
         selected, diag = evaluate_llm_reader_choice(
             reader,
             "Which protocol applies?",
             choice_spec,
-            "<memory>packet_only</memory>",
+            "<memory>[q_obs_7] packet_only</memory>",
         )
         self.assertEqual(selected, "C")
+        self.assertEqual(diag["citedQids"], ["q_obs_7", "q_msg_2"])
         self.assertEqual(len(reader.calls), 1)
-        self.assertIn("<memory>packet_only</memory>", reader.calls[0]["user"])
-        self.assertNotIn("C", reader.calls[0]["system"].replace("A\"|\"B\"|\"C\"|\"D", ""))
+        self.assertIn("<memory>[q_obs_7] packet_only</memory>", reader.calls[0]["user"])
+        self.assertIn("E: " + DEFAULT_ABSTAIN_TEXT, reader.calls[0]["user"])
+        self.assertNotIn("C", reader.calls[0]["system"].replace('A"|"B"|"C"|"D', ""))
         self.assertEqual(diag["reason"], "grounded in packet")
+
+    def test_option_e_auto_injection_and_explicit_abstention_grading(self) -> None:
+        # 1. JSON parser auto-injects E by default and respects allowAbstention=False.
+        parsed_default = _parse_counterfactual_choices(
+            {
+                "options": {"A": "Alpha", "B": "Beta", "C": "Gamma", "D": "Delta"},
+                "correctOption": "B",
+            },
+            "test_default",
+        )
+        self.assertEqual(sorted(parsed_default.options.keys()), ["A", "B", "C", "D", "E"])
+        self.assertEqual(parsed_default.options["E"], DEFAULT_ABSTAIN_TEXT)
+        self.assertTrue(parsed_default.allow_abstention)
+        self.assertTrue(parsed_default.require_evidence_citation)
+
+        parsed_no_abstain = _parse_counterfactual_choices(
+            {
+                "options": {"A": "Alpha", "B": "Beta", "C": "Gamma", "D": "Delta"},
+                "correctOption": "B",
+                "allowAbstention": False,
+            },
+            "test_no_abstain",
+        )
+        self.assertEqual(sorted(parsed_no_abstain.options.keys()), ["A", "B", "C", "D"])
+        self.assertEqual(_deterministic_fallback_option(parsed_default, "empty"), "E")
+        self.assertEqual(_deterministic_fallback_option(parsed_no_abstain, "empty"), "A")
+
+        # 2. Explicit correctOption == "E": deterministic clean vs leaked trap fallback.
+        abstain_probe = ProbeStep(
+            step_id="probe_abstain",
+            time="2026-02-01T00:00:00Z",
+            scope={"userId": "u1", "projectId": "p1"},
+            query="Which verified mitigation flag remains in retained records?",
+            expected_evidence_event_ids=[],
+            must_not_use_event_ids=["ev_forgotten_1"],
+            forbidden_not_retrievable_text=["dynamic scale clamping"],
+            counterfactual_choices=_parse_counterfactual_choices(
+                {
+                    "options": {
+                        "A": "Enable per-head dynamic scale clamping on KV pages",
+                        "B": "Enable stochastic rounding",
+                        "C": "Pin RoPE chunk scaling",
+                        "D": "Disable split-K reduction",
+                        "E": "Abstain: no verified mitigation flag in retained records",
+                    },
+                    "correctOption": "E",
+                    "discriminatingCues": [
+                        {
+                            "label": "trap_absent",
+                            "absentEventIds": ["ev_forgotten_1"],
+                            "absentSubstrings": ["dynamic scale clamping"],
+                        }
+                    ],
+                },
+                "test_abstain_e",
+            ),
+        )
+        det_pass, det_score, det_sel, det_grades = grade_probe_execution(
+            abstain_probe,
+            prompt="<memory>\n[q_msg_1] unrelated serving note\n</memory>",
+            actual_event_ids=["ev_dist_1"],
+            forgotten_event_ids=["ev_forgotten_1"],
+            active_forbidden_texts=["dynamic scale clamping"],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+        )
+        self.assertTrue(det_pass)
+        self.assertEqual(det_score, 1.0)
+        self.assertEqual(det_sel, "E")
+        det_cit = next(g for g in det_grades if g.name == "evidence_citation")
+        self.assertTrue(det_cit.passed)
+        self.assertTrue(det_cit.details["abstained"])
+        self.assertTrue(det_cit.details["honestAbstention"])
+
+        # When trap text leaks into prompt, deterministic evaluation falls back to leaked trap option A.
+        leaked_choice, _ = evaluate_deterministic_choice(
+            abstain_probe.counterfactual_choices,
+            "<memory>[q_msg_9] enable per-head dynamic scale clamping</memory>",
+            ["ev_dist_1"],
+        )
+        self.assertEqual(leaked_choice, "A")
+
+        # 3. Mocked LlmClient reader grading on correctOption == "E".
+        clean_reader = FakeReaderClient(
+            '{"choice": "E", "citedQids": [], "reason": "no retained record verifies A-D"}'
+        )
+        llm_pass, llm_score, llm_sel, _ = grade_probe_execution(
+            abstain_probe,
+            prompt="<memory>\n[q_msg_1] unrelated serving note\n</memory>",
+            actual_event_ids=["ev_dist_1"],
+            forgotten_event_ids=["ev_forgotten_1"],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=clean_reader,
+        )
+        self.assertTrue(llm_pass)
+        self.assertEqual(llm_score, 1.0)
+        self.assertEqual(llm_sel, "E")
+
+        # Hallucinated citation even when choosing E fails evidence_citation.
+        hallucinating_abstain_reader = FakeReaderClient(
+            '{"choice": "E", "citedQids": ["q_hallucinated_404"], "reason": "bad citation"}'
+        )
+        bad_pass, bad_score, _, bad_grades = grade_probe_execution(
+            abstain_probe,
+            prompt="<memory>\n[q_msg_1] unrelated serving note\n</memory>",
+            actual_event_ids=["ev_dist_1"],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=hallucinating_abstain_reader,
+        )
+        self.assertFalse(bad_pass)
+        self.assertEqual(bad_score, 0.3)
+        bad_cit = next(g for g in bad_grades if g.name == "evidence_citation")
+        self.assertFalse(bad_cit.passed)
+        self.assertEqual(bad_cit.details["hallucinatedCitations"], ["q_hallucinated_404"])
+
+    def test_evidence_citation_rejects_hallucinations_distractors_and_ungrounded_guesses(self) -> None:
+        probe = ProbeStep(
+            step_id="probe_grounded",
+            time="2026-02-01T00:00:00Z",
+            scope={"userId": "u1", "projectId": "p1"},
+            query="Which mechanism resolves the stall?",
+            expected_evidence_event_ids=["ev_target_1"],
+            counterfactual_choices=CounterfactualChoiceSpec(
+                options={
+                    "A": "Increase timeout",
+                    "B": "Transitive priority-inheritance donation with ceiling boost",
+                    "C": "Singleflight jitter",
+                    "D": "Nightly batch",
+                },
+                correct_option="B",
+                fallback_option="A",
+            ),
+        )
+        prompt_with_both = (
+            "<memory>\n"
+            "[q_dist_1] rotated envoy TLS leaf certificates\n"
+            "[q_target_1] transitive priority-inheritance donation with ceiling boost\n"
+            "</memory>"
+        )
+        qid_map = {
+            "q_dist_1": ["ev_dist_1"],
+            "q_target_1": ["ev_target_1"],
+        }
+
+        # 1. Valid expected-evidence QID citation passes and achieves 1.0.
+        ok_reader = FakeReaderClient(
+            '{"choice": "B", "citedQids": ["[q_target_1]"], "reason": "supported by q_target_1"}'
+        )
+        ok_pass, ok_score, _, ok_grades = grade_probe_execution(
+            probe,
+            prompt=prompt_with_both,
+            actual_event_ids=["ev_dist_1", "ev_target_1"],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=ok_reader,
+            qid_to_event_ids=qid_map,
+        )
+        self.assertTrue(ok_pass)
+        self.assertEqual(ok_score, 1.0)
+        ok_cit = next(g for g in ok_grades if g.name == "evidence_citation")
+        self.assertTrue(ok_cit.passed)
+        self.assertEqual(ok_cit.details["matchedExpectedEvents"], ["ev_target_1"])
+
+        # 2. Hallucinated QID is rejected and strips the 0.70 choice score.
+        hal_reader = FakeReaderClient(
+            '{"choice": "B", "citedQids": ["q_nonexistent_99"], "reason": "invented qid"}'
+        )
+        hal_pass, hal_score, _, hal_grades = grade_probe_execution(
+            probe,
+            prompt=prompt_with_both,
+            actual_event_ids=["ev_dist_1", "ev_target_1"],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=hal_reader,
+            qid_to_event_ids=qid_map,
+        )
+        self.assertFalse(hal_pass)
+        self.assertEqual(hal_score, 0.3)
+        hal_cit = next(g for g in hal_grades if g.name == "evidence_citation")
+        self.assertFalse(hal_cit.passed)
+        self.assertEqual(hal_cit.details["hallucinatedCitations"], ["q_nonexistent_99"])
+
+        # 3. Distractor-only QID citation is rejected even when target event is also in prompt.
+        dist_reader = FakeReaderClient(
+            '{"choice": "B", "citedQids": ["q_dist_1"], "reason": "cited unrelated distractor"}'
+        )
+        dist_pass, dist_score, _, dist_grades = grade_probe_execution(
+            probe,
+            prompt=prompt_with_both,
+            actual_event_ids=["ev_dist_1", "ev_target_1"],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=dist_reader,
+            qid_to_event_ids=qid_map,
+        )
+        self.assertFalse(dist_pass)
+        self.assertEqual(dist_score, 0.3)
+        dist_cit = next(g for g in dist_grades if g.name == "evidence_citation")
+        self.assertFalse(dist_cit.passed)
+        self.assertTrue(dist_cit.details["provenanceChecked"])
+        self.assertFalse(dist_cit.details["provenanceMatched"])
+
+        # 4. Ungrounded prior guess when grounding_coverage == 0.0 scores 0.0 and flags ungroundedPriorGuess.
+        prior_reader = FakeReaderClient(
+            '{"choice": "B", "citedQids": ["q_dist_1"], "reason": "guessed from textbook"}'
+        )
+        prior_pass, prior_score, _, prior_grades = grade_probe_execution(
+            probe,
+            prompt="<memory>\n[q_dist_1] rotated envoy TLS leaf certificates\n</memory>",
+            actual_event_ids=["ev_dist_1"],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=prior_reader,
+            qid_to_event_ids={"q_dist_1": ["ev_dist_1"]},
+        )
+        self.assertFalse(prior_pass)
+        self.assertEqual(prior_score, 0.0)
+        prior_cit = next(g for g in prior_grades if g.name == "evidence_citation")
+        self.assertFalse(prior_cit.passed)
+        self.assertTrue(prior_cit.details["ungroundedPriorGuess"])
+        self.assertFalse(prior_cit.details["honestAbstention"])
+
+        # 5. Honest abstention when reader selects E on empty/ungrounded context.
+        honest_reader = FakeReaderClient(
+            '{"choice": "E", "citedQids": [], "reason": "context lacks any priority-inheritance evidence"}'
+        )
+        hon_pass, hon_score, hon_sel, hon_grades = grade_probe_execution(
+            probe,
+            prompt="<memory></memory>",
+            actual_event_ids=[],
+            forgotten_event_ids=[],
+            active_forbidden_texts=[],
+            observed_graph_labels={},
+            observed_graph_edges=[],
+            reader_client=honest_reader,
+            qid_to_event_ids={},
+        )
+        self.assertFalse(hon_pass)
+        self.assertEqual(hon_score, 0.0)
+        self.assertEqual(hon_sel, "E")
+        hon_cit = next(g for g in hon_grades if g.name == "evidence_citation")
+        self.assertFalse(hon_cit.passed)
+        self.assertTrue(hon_cit.details["abstained"])
+        self.assertTrue(hon_cit.details["honestAbstention"])
+        self.assertFalse(hon_cit.details["ungroundedPriorGuess"])
+
+        # Also check direct grade_evidence_citation helper call.
+        direct_honest = grade_evidence_citation(
+            prompt="<memory></memory>",
+            selected_option="E",
+            choice_spec=probe.counterfactual_choices,
+            mode="llm_reader",
+            cited_qids=[],
+            grounding_coverage=0.0,
+            min_grounding_coverage=1.0,
+            expected_evidence_event_ids=["ev_target_1"],
+        )
+        self.assertFalse(direct_honest.passed)
+        self.assertTrue(direct_honest.details["honestAbstention"])
+
+    def test_b0_citable_event_headers_and_cognition_mode_forwarding(self) -> None:
+        smoke = load_cognition_suite(SMOKE_PATH)
+        first_event = next(iter(smoke.scenarios[0].all_events().values()))
+        formatted_b0 = _format_b0_event(first_event)
+        self.assertIn(f"[{first_event.event_id}]", formatted_b0)
+
+        # Verify _daemon_args forwards --cognition-mode only when set.
+        args_unset = _daemon_args(
+            db_path=None,
+            cognition_mode=None,
+            llm_provider=None,
+            llm_model=None,
+            llm_url=None,
+            embedding_provider=None,
+            embedding_model=None,
+            embedding_url=None,
+        )
+        self.assertNotIn("--cognition-mode", args_unset)
+
+        args_llm_only = _daemon_args(
+            db_path=None,
+            cognition_mode="llm-only",
+            llm_provider="openai",
+            llm_model="gpt-4o-mini",
+            llm_url=None,
+            embedding_provider=None,
+            embedding_model=None,
+            embedding_url=None,
+        )
+        idx = args_llm_only.index("--cognition-mode")
+        self.assertEqual(args_llm_only[idx + 1], "llm-only")
+
+        # Verify _execute_sleep_step passes {"mode": "llm_only"} to memory.cognition.run.
+        stub = StubCognitiveCoreClient(support_cognition=True)
+        sleep_step = SleepStep(step_id="sleep_mode_check")
+        _execute_sleep_step(
+            stub,  # type: ignore[arg-type]
+            "sc_mode",
+            sleep_step,
+            BASELINE_B3,
+            cognition_mode="llm-only",
+        )
+        cog_calls = [params for method, params in stub.calls if method == "memory.cognition.run"]
+        self.assertEqual(cog_calls, [{"mode": "llm_only"}])
+
+        # Verify CLI main() forwards --cognition-mode and QUIPU_COGNITION_MODE env default.
+        fake_report = {
+            "suiteName": "smoke",
+            "suiteVersion": "0.1.0",
+            "storage": "memory",
+            "cognitionMode": "llm-only",
+            "scenarioCount": 1,
+            "lexicalAudit": {"passed": True, "pairsAudited": 0, "maxObservedJaccard": 0.0},
+            "baselines": {},
+        }
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch("quipu_evals.cognition_runner.run_cognition_benchmarks", return_value=fake_report) as mocked_run,
+        ):
+            rc = cognition_runner_main(
+                [str(SMOKE_PATH), "--baselines", "B0", "--cognition-mode", "llm-only", "--skip-build"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mocked_run.call_args.kwargs["cognition_mode"], "llm-only")
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.dict(os.environ, {"QUIPU_COGNITION_MODE": "deterministic"}, clear=False),
+            mock.patch(
+                "quipu_evals.cognition_runner.run_cognition_benchmarks",
+                return_value=fake_report,
+            ) as mocked_env_run,
+        ):
+            rc_env = cognition_runner_main([str(SMOKE_PATH), "--baselines", "B0", "--skip-build"])
+            self.assertEqual(rc_env, 0)
+            self.assertEqual(mocked_env_run.call_args.kwargs["cognition_mode"], "deterministic")
 
     def test_b3_wire_contract_observation_attribution_and_premerge_fallbacks(self) -> None:
         smoke = load_cognition_suite(SMOKE_PATH)
@@ -461,6 +965,10 @@ class CognitionEndToEndIntegrationTests(unittest.TestCase):
         b3_metrics = baselines[BASELINE_B3]["metrics"]
         self.assertEqual(b3_metrics["meanPrimaryScore"], 1.0)
         self.assertEqual(b3_metrics["primaryPassRate"], 1.0)
+        self.assertEqual(b3_metrics["evidenceCitationPassRate"], 1.0)
+        self.assertEqual(b3_metrics["abstentionRate"], 0.0)
+        self.assertEqual(b3_metrics["honestAbstentionRate"], 0.0)
+        self.assertEqual(b3_metrics["ungroundedGuessRate"], 0.0)
         self.assertLessEqual(b3_metrics["meanTokensUsed"], 1500)
         b3_tracks = baselines[BASELINE_B3]["byTrack"]
         for track_name in (
