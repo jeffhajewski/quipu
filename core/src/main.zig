@@ -401,7 +401,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -1692,9 +1692,27 @@ fn runCommand(
             try stdout.print("{s}\n", .{response});
             return;
         }
+        if (std.mem.eql(u8, sub_args[0], "run") and sub_args.len > 1 and std.mem.eql(u8, sub_args[1], "cognition")) {
+            const parsed = parseCognitionRunArgs(sub_args[2..]) catch {
+                return printCliError(stdout, allocator, "invalid jobs run cognition arguments");
+            };
+            const req = try stringifyAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = "cli_cognition_run",
+                .method = "memory.cognition.run",
+                .params = .{
+                    .owner = parsed.owner,
+                    .limit = parsed.limit,
+                    .scope = if (parsed.has_scope) parsed.scope.json() else null,
+                },
+            });
+            defer allocator.free(req);
+            try dispatchAndPrint(stdout, allocator, runtime, req);
+            return;
+        }
         if (std.mem.eql(u8, sub_args[0], "run")) {
             if (sub_args.len <= 1 or !std.mem.eql(u8, sub_args[1], "entity-resolve")) {
-                return printCliError(stdout, allocator, "usage: quipu jobs run entity-resolve|extract|consolidate|summaries|patterns [--limit N] [--owner ID]");
+                return printCliError(stdout, allocator, "usage: quipu jobs run entity-resolve|extract|consolidate|summaries|patterns|cognition [--limit N] [--owner ID]");
             }
             const parsed = parseLeaseArgsWithDefault(sub_args[2..], streams.workerKindForStream(streams.entity_resolve_requested)) catch {
                 return printCliError(stdout, allocator, "invalid jobs run entity-resolve arguments");
@@ -2409,6 +2427,34 @@ const ExtractRunCliArgs = struct {
     concurrency: usize = 8,
 };
 
+const CognitionRunCliArgs = struct {
+    owner: []const u8 = "cli",
+    limit: usize = 100_000,
+    has_scope: bool = false,
+    scope: ScopeCliArgs = .{},
+};
+
+fn parseCognitionRunArgs(args: []const [:0]const u8) !CognitionRunCliArgs {
+    var parsed = CognitionRunCliArgs{};
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--owner")) {
+            parsed.owner = try nextArg(args, &index);
+        } else if (std.mem.eql(u8, arg, "--limit")) {
+            parsed.limit = try std.fmt.parseInt(usize, try nextArg(args, &index), 10);
+        } else if (std.mem.eql(u8, arg, "--concurrency")) {
+            _ = try std.fmt.parseInt(usize, try nextArg(args, &index), 10);
+        } else if (try parseScopeArg(arg, args, &index, &parsed.scope)) {
+            parsed.has_scope = true;
+        } else {
+            return error.InvalidArgs;
+        }
+    }
+    if (parsed.limit == 0) return error.InvalidArgs;
+    return parsed;
+}
+
 /// `jobs run extract [--limit N] [--owner ID] [--concurrency N]`; by default
 /// every pending extract job runs, eight provider calls at a time.
 fn parseExtractRunArgs(args: []const [:0]const u8) !ExtractRunCliArgs {
@@ -3066,4 +3112,21 @@ test "ollama embedding config, URL normalization, existing store dimensions, and
         );
         try std.testing.expectEqual(@as(u16, 768), reindex_opts.vector_dimensions);
     }
+}
+
+test "parseCognitionRunArgs parses optional scope, owner, and limit flags cleanly" {
+    const defaults = try parseCognitionRunArgs(&.{});
+    try std.testing.expectEqualStrings("cli", defaults.owner);
+    try std.testing.expectEqual(@as(usize, 100_000), defaults.limit);
+    try std.testing.expect(!defaults.has_scope);
+
+    const scoped = try parseCognitionRunArgs(&.{ "--project", "repo:dsp", "--user", "u_dev", "--limit", "50", "--owner", "eval" });
+    try std.testing.expect(scoped.has_scope);
+    try std.testing.expectEqualStrings("repo:dsp", scoped.scope.project_id.?);
+    try std.testing.expectEqualStrings("u_dev", scoped.scope.user_id.?);
+    try std.testing.expectEqual(@as(usize, 50), scoped.limit);
+    try std.testing.expectEqualStrings("eval", scoped.owner);
+
+    try std.testing.expectError(error.InvalidArgs, parseCognitionRunArgs(&.{ "--limit", "0" }));
+    try std.testing.expectError(error.InvalidArgs, parseCognitionRunArgs(&.{"--bogus"}));
 }
