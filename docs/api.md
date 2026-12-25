@@ -103,8 +103,11 @@ turn-0 working-memory resources and automatic workspace scoping:
   `memory.core.get`.
 - **Proactive `initialize` instructions:** The MCP `initialize` response
   includes `instructions` guiding host agents to read `quipu://core/project` and
-  `quipu_retrieve` at task start, store decisions/preferences/fixes via
-  `quipu_remember`, and record utility ratings via `quipu_feedback`.
+  `quipu_retrieve` at task start (setting `options.thinkingMode` to
+  `"continuation"` when resuming multi-session investigations or `"expansive"`
+  when stuck or stress-testing designs and analogies across projects), store
+  decisions/preferences/fixes via `quipu_remember`, and record utility ratings
+  via `quipu_feedback`.
 
 ## Retrieval V0
 
@@ -132,6 +135,21 @@ turn-0 working-memory resources and automatic workspace scoping:
   `query_expansion_failed` warning. `memory.answer` accepts it too. The trace
   and `answerTrace` gain a `queryExpansion` block. See
   [algorithms.md](algorithms.md#query-expansion).
+- `options.thinkingMode` (`convergent` by default, `continuation`, or
+  `expansive`), also accepted by `memory.answer`, selects the cognitive
+  retrieval mode:
+  - `convergent` (default) optimizes for high-precision facts, constraints, and
+    procedures.
+  - `continuation` reconstructs the active reasoning frontier, open or falsified
+    hypotheses, prospective clues, and recent execution trajectory (`observation`
+    and `tool` items).
+  - `expansive` surfaces cross-domain structural analogies, bridges distinct
+    topic clusters, and reserves budget for boundary anomalies and
+    counter-constraints.
+  - Cognitive retrieval can surface derived cognitive item types `mechanism`,
+    `hypothesis`, and `causal_rule` (alongside `pattern`, `observation`, and
+    `tool`), and `context.patterns` may carry multiple pattern or cognitive
+    items in `continuation` and `expansive` modes.
 
 The prompt is assembled from the structured context sections, so callers that need typed memory should use `result.context` and callers that need direct model input can use `result.prompt`. Derived memory renders in its own sections with state and validity dates. Raw evidence is grouped by session in chronological order, with dated session headers and `[qid] speaker: text` lines. When `time.validAt` is set, the prompt starts with `Current date: YYYY-MM-DD (Weekday)`. See [algorithms.md](algorithms.md#context-rendering).
 

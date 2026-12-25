@@ -368,6 +368,42 @@ class ProtocolFixtureTests(unittest.TestCase):
                     with self.assertRaises(QuipuProtocolError):
                         validate_rpc_params(method, {"query": "q", "options": {"queryExpansion": bad}})
 
+    def test_thinking_mode_and_cognitive_item_types_contract(self):
+        defs = json.loads((SCHEMA_DIR / "methods.schema.json").read_text())["$defs"]
+        self.assertEqual(defs["thinkingMode"]["enum"], ["convergent", "continuation", "expansive"])
+        for method in ("memoryRetrieveParams", "memoryAnswerParams"):
+            options = defs[method]["properties"]["options"]["properties"]
+            self.assertEqual(options["thinkingMode"], {"$ref": "#/$defs/thinkingMode"})
+        item_types = defs["memoryItem"]["properties"]["type"]["enum"]
+        for expected_type in ("mechanism", "hypothesis", "causal_rule", "observation", "tool"):
+            self.assertIn(expected_type, item_types)
+        for result_def in ("memoryRetrieveResult", "memoryAnswerResult"):
+            patterns_prop = defs[result_def]["properties"]["context"]["properties"]["patterns"]
+            self.assertNotIn("maxItems", patterns_prop)
+
+        for method in ("memory.retrieve", "memory.answer"):
+            for mode in ("convergent", "continuation", "expansive"):
+                with self.subTest(method=method, mode=mode):
+                    validate_rpc_params(method, {"query": "q", "options": {"thinkingMode": mode}})
+            for bad in ("creative", "CONVERGENT", "", None, 123, True, False, ["continuation"]):
+                with self.subTest(method=method, bad=bad):
+                    with self.assertRaises(QuipuProtocolError):
+                        validate_rpc_params(method, {"query": "q", "options": {"thinkingMode": bad}})
+
+        calls = []
+
+        def transport(request):
+            calls.append(request)
+            return {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}
+
+        client = Quipu(transport=transport)
+        client.retrieve(query="investigate latency spike", options={"thinkingMode": "continuation"})
+        client.answer(query="cross-project cache analogy", options={"thinkingMode": "expansive"})
+        self.assertEqual(calls[0]["params"]["options"]["thinkingMode"], "continuation")
+        self.assertEqual(calls[1]["params"]["options"]["thinkingMode"], "expansive")
+        with self.assertRaises(QuipuProtocolError):
+            client.retrieve(query="bad mode", options={"thinkingMode": "creative"})
+
     def test_query_expansion_fixture_reports_queries_in_both_traces(self):
         fixture = json.loads((FIXTURE_DIR / "memory.answer.query_expansion.json").read_text())
         result = fixture["response"]["result"]

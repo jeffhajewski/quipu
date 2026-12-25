@@ -43,6 +43,9 @@ test("initialize advertises tools capability", async () => {
   assert.deepEqual(response.result.capabilities.prompts, {});
   assert.match(response.result.instructions, /quipu:\/\/core\/project/);
   assert.match(response.result.instructions, /quipu_retrieve/);
+  assert.match(response.result.instructions, /options\.thinkingMode/);
+  assert.match(response.result.instructions, /"continuation"/);
+  assert.match(response.result.instructions, /"expansive"/);
   assert.match(response.result.instructions, /quipu_remember/);
   assert.match(response.result.instructions, /toolCalls/);
   assert.match(response.result.instructions, /observations/);
@@ -74,6 +77,65 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.equal((byName.get("quipu_core_get").inputSchema.required ?? []).includes("scope"), false);
   assert.equal((byName.get("quipu_core_update").inputSchema.required ?? []).includes("scope"), false);
   assert.equal((byName.get("quipu_core_consolidate").inputSchema.required ?? []).includes("scope"), false);
+  assert.deepEqual(byName.get("quipu_retrieve").inputSchema.$defs.retrieveOptions.properties.thinkingMode, {
+    type: "string",
+    enum: ["convergent", "continuation", "expansive"],
+  });
+  assert.deepEqual(byName.get("quipu_answer").inputSchema.$defs.answerOptions.properties.thinkingMode, {
+    type: "string",
+    enum: ["convergent", "continuation", "expansive"],
+  });
+});
+
+test("tools/call forwards options.thinkingMode on quipu_retrieve and quipu_answer", async () => {
+  const calls = [];
+  const server = createMcpServer(async (request) => {
+    calls.push(request);
+    return {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: {
+        retrievalId: "q_ret_cog",
+        method: request.method,
+        thinkingMode: request.params.options?.thinkingMode ?? null,
+      },
+    };
+  });
+
+  const retrieveResp = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ret-cog",
+    method: "tools/call",
+    params: {
+      name: "quipu_retrieve",
+      arguments: {
+        query: "Where did we leave off on the lock contention hypothesis?",
+        scope: { projectId: "repo:test" },
+        options: { thinkingMode: "continuation" },
+      },
+    },
+  });
+  const answerResp = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ans-cog",
+    method: "tools/call",
+    params: {
+      name: "quipu_answer",
+      arguments: {
+        query: "What cross-project mechanisms handle backpressure?",
+        scope: { projectId: "repo:test" },
+        options: { thinkingMode: "expansive" },
+      },
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].method, "memory.retrieve");
+  assert.equal(calls[0].params.options.thinkingMode, "continuation");
+  assert.equal(retrieveResp.result.structuredContent.thinkingMode, "continuation");
+  assert.equal(calls[1].method, "memory.answer");
+  assert.equal(calls[1].params.options.thinkingMode, "expansive");
+  assert.equal(answerResp.result.structuredContent.thinkingMode, "expansive");
 });
 
 test("tools/call delegates quipu_answer to memory.answer", async () => {

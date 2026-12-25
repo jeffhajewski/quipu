@@ -80,6 +80,60 @@ export type RememberRequest = {
   idempotencyKey?: string;
 };
 
+export type QueryExpansionMode = "off" | "rules" | "llm";
+
+export type ThinkingMode = "convergent" | "continuation" | "expansive";
+
+export type MemoryItemType =
+  | "raw"
+  | "message"
+  | "episode"
+  | "memory_card"
+  | "fact"
+  | "preference"
+  | "procedure"
+  | "core"
+  | "summary"
+  | "entity"
+  | "assertion"
+  | "pattern"
+  | "mechanism"
+  | "hypothesis"
+  | "causal_rule"
+  | "observation"
+  | "tool";
+
+export type RetrieveOptions = {
+  includeEvidence?: boolean;
+  includeDebug?: boolean;
+  logTrace?: boolean;
+  logRetrieval?: boolean;
+  logAudit?: boolean;
+  abstainIfWeak?: boolean;
+  temporalHints?: boolean;
+  /** Let extracted claims act as search keys that return their source evidence. */
+  factKeys?: boolean;
+  /** Put matching extracted claims ahead of the raw evidence as dated current/superseded facts. */
+  facts?: boolean;
+  format?: "prompt" | "json";
+  /** Set false to bypass a configured reranker for this request. */
+  rerank?: boolean;
+  /** Leading candidates sent to a configured reranker (default 50). */
+  rerankCandidates?: number;
+  /**
+   * Query decomposition before candidate generation (default "off"): "rules"
+   * splits recognizable choices and intervals, "llm" asks the daemon's
+   * expansion provider for sub-queries. The daemon fuses the results.
+   */
+  queryExpansion?: QueryExpansionMode;
+  /**
+   * Cognitive retrieval mode (default "convergent"): "continuation" reconstructs
+   * the active reasoning frontier, open/falsified hypotheses, and prospective clues;
+   * "expansive" surfaces cross-domain structural analogies and boundary anomalies.
+   */
+  thinkingMode?: ThinkingMode;
+};
+
 export type RetrieveRequest = {
   query: string;
   task?: string;
@@ -92,38 +146,15 @@ export type RetrieveRequest = {
     eventWindowStart?: string | null;
     eventWindowEnd?: string | null;
   };
-  options?: {
-    includeEvidence?: boolean;
-    includeDebug?: boolean;
-    logTrace?: boolean;
-    logRetrieval?: boolean;
-    logAudit?: boolean;
-    abstainIfWeak?: boolean;
-    temporalHints?: boolean;
-    /** Let extracted claims act as search keys that return their source evidence. */
-    factKeys?: boolean;
-    /** Put matching extracted claims ahead of the raw evidence as dated current/superseded facts. */
-    facts?: boolean;
-    format?: "prompt" | "json";
-    /** Set false to bypass a configured reranker for this request. */
-    rerank?: boolean;
-    /** Leading candidates sent to a configured reranker (default 50). */
-    rerankCandidates?: number;
-    /**
-     * Query decomposition before candidate generation (default "off"): "rules"
-     * splits recognizable choices and intervals, "llm" asks the daemon's
-     * expansion provider for sub-queries. The daemon fuses the results.
-     */
-    queryExpansion?: QueryExpansionMode;
-  };
+  options?: RetrieveOptions;
 };
 
-export type QueryExpansionMode = "off" | "rules" | "llm";
+export type AnswerOptions = RetrieveOptions & {
+  readerReasoning?: boolean;
+};
 
 export type AnswerRequest = Omit<RetrieveRequest, "options"> & {
-  options?: RetrieveRequest["options"] & {
-    readerReasoning?: boolean;
-  };
+  options?: AnswerOptions;
 };
 
 export type FeedbackCorrection = {
@@ -277,11 +308,19 @@ function validateRerankCandidates(options: Record<string, unknown>): void {
 }
 
 const QUERY_EXPANSION_MODES = new Set(["off", "rules", "llm"]);
+const THINKING_MODES = new Set(["convergent", "continuation", "expansive"]);
 
 function validateQueryExpansion(options: Record<string, unknown>): void {
   if (!("queryExpansion" in options)) return;
   if (typeof options.queryExpansion !== "string" || !QUERY_EXPANSION_MODES.has(options.queryExpansion)) {
     throw new QuipuProtocolError("options.queryExpansion must be off, rules, or llm");
+  }
+}
+
+function validateThinkingMode(options: Record<string, unknown>): void {
+  if (!("thinkingMode" in options)) return;
+  if (typeof options.thinkingMode !== "string" || !THINKING_MODES.has(options.thinkingMode)) {
+    throw new QuipuProtocolError("options.thinkingMode must be convergent, continuation, or expansive");
   }
 }
 
@@ -416,6 +455,7 @@ function validateRetrieve(params: Record<string, unknown>): void {
         "factKeys",
         "facts",
         "queryExpansion",
+        "thinkingMode",
       ]),
       "options",
     );
@@ -438,6 +478,7 @@ function validateRetrieve(params: Record<string, unknown>): void {
     }
     validateRerankCandidates(params.options);
     validateQueryExpansion(params.options);
+    validateThinkingMode(params.options);
   }
 }
 
@@ -486,6 +527,7 @@ function validateAnswer(params: Record<string, unknown>): void {
         "factKeys",
         "facts",
         "queryExpansion",
+        "thinkingMode",
       ]),
       "options",
     );
@@ -509,6 +551,7 @@ function validateAnswer(params: Record<string, unknown>): void {
     }
     validateRerankCandidates(params.options);
     validateQueryExpansion(params.options);
+    validateThinkingMode(params.options);
   }
 }
 

@@ -305,6 +305,48 @@ test("query expansion is part of the retrieve and answer contract", () => {
   }
 });
 
+test("thinkingMode and cognitive item types are part of the retrieve and answer contract", async () => {
+  const schema = JSON.parse(readFileSync(path.join(root, "protocol", "schemas", "methods.schema.json"), "utf8"));
+  const dts = readFileSync(path.join(root, "sdk", "typescript", "dist", "index.d.ts"), "utf8");
+
+  assert.deepEqual(schema.$defs.thinkingMode.enum, ["convergent", "continuation", "expansive"]);
+  for (const def of ["memoryRetrieveParams", "memoryAnswerParams"]) {
+    assert.deepEqual(schema.$defs[def].properties.options.properties.thinkingMode, { $ref: "#/$defs/thinkingMode" });
+  }
+  for (const itemType of ["mechanism", "hypothesis", "causal_rule", "observation", "tool"]) {
+    assert.ok(schema.$defs.memoryItem.properties.type.enum.includes(itemType), `missing memoryItem type ${itemType}`);
+    assert.match(dts, new RegExp(`"${itemType}"`));
+  }
+  for (const resultDef of ["memoryRetrieveResult", "memoryAnswerResult"]) {
+    assert.equal(schema.$defs[resultDef].properties.context.properties.patterns.maxItems, undefined);
+  }
+
+  assert.match(dts, /export type ThinkingMode = "convergent" \| "continuation" \| "expansive";/);
+  assert.match(dts, /export type MemoryItemType =/);
+  assert.match(dts, /export type RetrieveOptions =/);
+  assert.match(dts, /export type AnswerOptions =/);
+  assert.match(dts, /thinkingMode\?: ThinkingMode;/);
+
+  for (const method of ["memory.retrieve", "memory.answer"]) {
+    for (const mode of ["convergent", "continuation", "expansive"]) {
+      validateRpcParams(method, { query: "q", options: { thinkingMode: mode } });
+    }
+    for (const bad of ["creative", "CONVERGENT", "", null, 123, true, ["convergent"]]) {
+      assert.throws(() => validateRpcParams(method, { query: "q", options: { thinkingMode: bad } }), QuipuProtocolError);
+    }
+  }
+
+  const calls = [];
+  const client = new Quipu((request) => {
+    calls.push(request);
+    return { jsonrpc: "2.0", id: request.id, result: { ok: true } };
+  });
+  await client.retrieve({ query: "resume investigation", options: { thinkingMode: "continuation" } });
+  await client.answer({ query: "cross-domain analogy", options: { thinkingMode: "expansive" } });
+  assert.equal(calls[0].params.options.thinkingMode, "continuation");
+  assert.equal(calls[1].params.options.thinkingMode, "expansive");
+});
+
 test("query expansion fixture reports the queries in both traces", () => {
   const fixture = JSON.parse(readFileSync(path.join(fixtureDir, "memory.answer.query_expansion.json"), "utf8"));
   const result = fixture.response.result;

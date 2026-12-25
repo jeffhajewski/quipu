@@ -375,6 +375,7 @@ def _validate_rerank_candidates(options: Mapping[str, Any]) -> None:
 
 
 QUERY_EXPANSION_MODES = {"off", "rules", "llm"}
+THINKING_MODES = {"convergent", "continuation", "expansive"}
 
 
 def _validate_query_expansion(options: Mapping[str, Any]) -> None:
@@ -383,6 +384,14 @@ def _validate_query_expansion(options: Mapping[str, Any]) -> None:
     mode = options["queryExpansion"]
     if not isinstance(mode, str) or mode not in QUERY_EXPANSION_MODES:
         raise QuipuProtocolError("options.queryExpansion must be off, rules, or llm")
+
+
+def _validate_thinking_mode(options: Mapping[str, Any]) -> None:
+    if "thinkingMode" not in options:
+        return
+    mode = options["thinkingMode"]
+    if not isinstance(mode, str) or mode not in THINKING_MODES:
+        raise QuipuProtocolError("options.thinkingMode must be convergent, continuation, or expansive")
 
 
 def _validate_scope(value: Any, label: str = "scope") -> None:
@@ -497,6 +506,7 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
                 "factKeys",
                 "facts",
                 "queryExpansion",
+                "thinkingMode",
             },
             "options",
         )
@@ -517,6 +527,7 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
             raise QuipuProtocolError("options.format is invalid")
         _validate_rerank_candidates(options)
         _validate_query_expansion(options)
+        _validate_thinking_mode(options)
 
 
 def _validate_answer(params: Mapping[str, Any]) -> None:
@@ -560,6 +571,7 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
                 "factKeys",
                 "facts",
                 "queryExpansion",
+                "thinkingMode",
             },
             "options",
         )
@@ -581,6 +593,7 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
             raise QuipuProtocolError("options.format is invalid")
         _validate_rerank_candidates(options)
         _validate_query_expansion(options)
+        _validate_thinking_mode(options)
 
 
 def _validate_search(params: Mapping[str, Any]) -> None:

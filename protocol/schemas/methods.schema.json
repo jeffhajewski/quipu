@@ -43,7 +43,7 @@
         "qid": { "$ref": "#/$defs/qid" },
         "type": {
           "type": "string",
-          "enum": ["raw", "message", "episode", "memory_card", "fact", "preference", "procedure", "core", "summary", "entity", "assertion", "pattern"]
+          "enum": ["raw", "message", "episode", "memory_card", "fact", "preference", "procedure", "core", "summary", "entity", "assertion", "pattern", "mechanism", "hypothesis", "causal_rule", "observation", "tool"]
         },
         "text": { "type": "string" },
         "score": { "type": "number", "minimum": 0 },
@@ -197,6 +197,11 @@
       "type": "string",
       "enum": ["off", "rules", "llm"],
       "description": "Query decomposition before candidate generation. off (default) runs the query alone; rules splits recognizable choices and intervals (\"which ... first, X or Y?\", \"between X and Y\") deterministically; llm asks the expansion provider (default: the answer provider) for up to four sub-queries, sending only the query text. The original query always runs, and the per-query candidate lists are fused."
+    },
+    "thinkingMode": {
+      "type": "string",
+      "enum": ["convergent", "continuation", "expansive"],
+      "description": "Cognitive retrieval mode. convergent (default) optimizes for high-precision facts, constraints, and procedures; continuation reconstructs the active reasoning frontier, open/falsified hypotheses, and prospective clues; expansive surfaces cross-domain structural analogies, bridges distinct topic clusters, and reserves budget for boundary anomalies and counter-constraints."
     },
     "queryExpansionTrace": {
       "type": "object",
@@ -657,6 +662,7 @@
               "description": "Put the matching claims that consolidation found replaced, each with the claim that replaced it, ahead of the raw evidence, as a facts section of dated lines: (superseded, YYYY-MM-DD to YYYY-MM-DD) and (current, from YYYY-MM-DD). A claim with no replacement is not listed. The section uses at most 30% of the token budget, taken from the raw evidence; each fact is listed under the qid of the message it was drawn from. Default false: claims and updates take no part in the context."
             },
             "queryExpansion": { "$ref": "#/$defs/queryExpansionMode" },
+            "thinkingMode": { "$ref": "#/$defs/thinkingMode" },
             "format": { "type": "string", "enum": ["prompt", "json"] }
           }
         }
@@ -692,7 +698,6 @@
             },
             "patterns": {
               "type": "array",
-              "maxItems": 1,
               "description": "A pattern node the question owns: a regularity the memory worked out across occasions, or the record that it compared them and found none. Its evidence is the messages of those occasions.",
               "items": { "$ref": "#/$defs/memoryItem" }
             },
@@ -791,6 +796,7 @@
               "description": "Put the matching claims that consolidation found replaced, each with the claim that replaced it, ahead of the raw evidence, as a facts section of dated lines: (superseded, YYYY-MM-DD to YYYY-MM-DD) and (current, from YYYY-MM-DD). A claim with no replacement is not listed. The section uses at most 30% of the token budget, taken from the raw evidence; each fact is listed under the qid of the message it was drawn from. Default false: claims and updates take no part in the context."
             },
             "queryExpansion": { "$ref": "#/$defs/queryExpansionMode" },
+            "thinkingMode": { "$ref": "#/$defs/thinkingMode" },
             "format": { "type": "string", "enum": ["prompt", "json"] }
           }
         }
@@ -832,7 +838,6 @@
             },
             "patterns": {
               "type": "array",
-              "maxItems": 1,
               "description": "A pattern node the question owns: a regularity the memory worked out across occasions, or the record that it compared them and found none. Its evidence is the messages of those occasions.",
               "items": { "$ref": "#/$defs/memoryItem" }
             },
