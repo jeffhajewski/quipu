@@ -1723,7 +1723,7 @@ pub const Runtime = struct {
             .valid_at = valid_at,
             .include_evidence = include_evidence,
             .include_debug = include_trace,
-        }, needs_value, remaining_after_cog);
+        }, needs_value, remaining_after_cog -| facts.trace.tokens);
         defer owned_pattern.items.deinit();
         // Memory is read from the top: the topics nearest the question, and
         // raw evidence from the sessions they and the session summaries
@@ -1736,15 +1736,15 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
-        const dropped_for_budget = if (cog_supp.mmr_applied)
-            results.applyTokenBudget(evidence_budget -| threads.trace.tokens)
-        else
-            try results.applySessionTokenBudget(
-                evidence_budget -| threads.trace.tokens,
-                &threads,
-                (evidence_budget *| summaries.session_summary_percent) / 100,
-                query,
-            );
+        const protected_qids = try collectItemQidsOwned(allocator, cog_supp.items.items.items);
+        defer freeStringList(allocator, protected_qids);
+        var dropped_for_budget = try results.applySessionTokenBudget(
+            self.store,
+            evidence_budget -| threads.trace.tokens,
+            &threads,
+            (evidence_budget *| summaries.session_summary_percent) / 100,
+            if (cog_supp.mmr_applied) "" else query,
+        );
         try results.adopt(&cog_supp.items);
         try results.adopt(&facts.items);
         try results.adopt(&owned_pattern.items);
@@ -1764,7 +1764,7 @@ pub const Runtime = struct {
         if (expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
         try appendRetrievalWarnings(allocator, &warnings, results.items.items, include_evidence);
 
-        try warnings.ensureUnusedCapacity(allocator, 4);
+        try warnings.ensureUnusedCapacity(allocator, 8);
         var context = try OwnedContextPacket.fromItems(allocator, results.items.items, warnings.items);
         defer context.deinit();
 
@@ -1774,7 +1774,7 @@ pub const Runtime = struct {
         const question_date = temporalHintDate(true, valid_at);
         const time_references = try timeReferencesForQuery(allocator, query, question_date);
         defer if (time_references) |text| allocator.free(text);
-        const prompt = try promptFromContext(allocator, self.store, context.view(), .{
+        const prompt_opts = PromptOptions{
             .current_date = valid_at,
             .hint_date = hint_date,
             .time_references = time_references,
@@ -1782,8 +1782,22 @@ pub const Runtime = struct {
             .question_date = question_date,
             .session_titles = &threads.session_titles,
             .leading_sections = cog_supp.leading_prompt,
-        });
+        };
+        var prompt = try promptFromContext(allocator, self.store, context.view(), prompt_opts);
         defer allocator.free(prompt);
+        try enforceRenderedPromptBudget(
+            allocator,
+            self.store,
+            @intCast(budget),
+            &results,
+            &threads,
+            protected_qids,
+            &warnings,
+            &dropped_for_budget,
+            &context,
+            &prompt,
+            prompt_opts,
+        );
         const token_estimate = estimatePromptTokens(prompt);
         const score_breakdowns = try buildScoreBreakdowns(allocator, results.items.items);
         defer allocator.free(score_breakdowns);
@@ -1966,7 +1980,7 @@ pub const Runtime = struct {
             .valid_at = valid_at,
             .include_evidence = include_evidence,
             .include_debug = include_trace,
-        }, needs_value, remaining_after_cog);
+        }, needs_value, remaining_after_cog -| facts.trace.tokens);
         defer owned_pattern.items.deinit();
         // Memory is read from the top: the topics nearest the question, and
         // raw evidence from the sessions they and the session summaries
@@ -1979,15 +1993,15 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
-        const dropped_for_budget = if (cog_supp.mmr_applied)
-            results.applyTokenBudget(evidence_budget -| threads.trace.tokens)
-        else
-            try results.applySessionTokenBudget(
-                evidence_budget -| threads.trace.tokens,
-                &threads,
-                (evidence_budget *| summaries.session_summary_percent) / 100,
-                query,
-            );
+        const protected_qids = try collectItemQidsOwned(allocator, cog_supp.items.items.items);
+        defer freeStringList(allocator, protected_qids);
+        var dropped_for_budget = try results.applySessionTokenBudget(
+            self.store,
+            evidence_budget -| threads.trace.tokens,
+            &threads,
+            (evidence_budget *| summaries.session_summary_percent) / 100,
+            if (cog_supp.mmr_applied) "" else query,
+        );
         try results.adopt(&cog_supp.items);
         try results.adopt(&facts.items);
         try results.adopt(&owned_pattern.items);
@@ -2019,14 +2033,28 @@ pub const Runtime = struct {
         const question_date = temporalHintDate(true, valid_at);
         const time_references = try timeReferencesForQuery(allocator, query, question_date);
         defer if (time_references) |text| allocator.free(text);
-        const prompt = try promptFromContext(allocator, self.store, context.view(), .{
+        const prompt_opts = PromptOptions{
             .hint_date = hint_date,
             .question = query,
             .question_date = question_date,
             .session_titles = &threads.session_titles,
             .leading_sections = cog_supp.leading_prompt,
-        });
+        };
+        var prompt = try promptFromContext(allocator, self.store, context.view(), prompt_opts);
         defer allocator.free(prompt);
+        try enforceRenderedPromptBudget(
+            allocator,
+            self.store,
+            @intCast(budget),
+            &results,
+            &threads,
+            protected_qids,
+            &warnings,
+            &dropped_for_budget,
+            &context,
+            &prompt,
+            prompt_opts,
+        );
         const token_estimate = estimatePromptTokens(prompt);
         const score_breakdowns = try buildScoreBreakdowns(allocator, results.items.items);
         defer allocator.free(score_breakdowns);
@@ -8883,8 +8911,12 @@ pub const Runtime = struct {
 
         // Remove any raw item from `results` that was already packed in `supp.items`.
         removeDuplicateItems(results, &supp.items);
+        var raw_supp_tokens: usize = 0;
+        for (supp.items.items.items) |sit| {
+            if (isEpisodeContextItem(sit)) raw_supp_tokens += estimateItemTokens(sit) + 8;
+        }
         supp.leading_prompt = try writer.toOwnedSlice();
-        supp.tokens_used = estimatePromptTokens(supp.leading_prompt.?) + 16;
+        supp.tokens_used = estimatePromptTokens(supp.leading_prompt.?) + raw_supp_tokens + 20;
     }
 
     fn collectExpansiveSynthesis(
@@ -9217,11 +9249,14 @@ pub const Runtime = struct {
             );
         }
 
-        // Account for BOTH `leading_prompt` and `supp.items` rendered in `promptFromContext`
-        // so final `tokenEstimate <= budgetTokens` strictly holds.
+        // Account for `leading_prompt` plus any raw `supp.items` that also render
+        // inside `<sessions>` (derived cognitive items in `leading_prompt` are
+        // deduplicated out of `<patterns>`).
         var supp_context_tokens: usize = 0;
         for (supp.items.items.items) |sit| {
-            supp_context_tokens += estimateItemTokens(sit) + 12;
+            if (isEpisodeContextItem(sit)) {
+                supp_context_tokens += estimateItemTokens(sit) + 12;
+            }
         }
         const pre_mmr_lead_tokens = estimatePromptTokens(analogy_buf.written()) +
             estimatePromptTokens(constraint_buf.written());
@@ -11332,9 +11367,20 @@ const OwnedItems = struct {
     /// The summaries may take `summary_limit` tokens between them, in the
     /// order the sessions are reached; a session past that is headed by its
     /// title alone, and `threads.session_titles` then says so.
-    fn applySessionTokenBudget(self: *OwnedItems, budget: usize, threads: *ThreadItems, summary_limit: usize, query: []const u8) !usize {
+    fn applySessionTokenBudget(
+        self: *OwnedItems,
+        store: ?storage.Adapter,
+        budget: usize,
+        threads: *ThreadItems,
+        summary_limit: usize,
+        query: []const u8,
+    ) !usize {
         const titles = &threads.session_titles;
         if (titles.count() == 0) return self.applyTokenBudgetForQuery(budget, query);
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
         const cap_non_speaker = self.shouldCapNonSpeakerRaw(budget, query);
         const assistant_cap = (budget *| 35) / 100;
         var deferred = std.ArrayList(MessageResult).empty;
@@ -11363,8 +11409,8 @@ const OwnedItems = struct {
             var session: ?[]const u8 = null;
             var heading: []const u8 = "";
             var summary_tokens: usize = 0;
-            if (item.raw_source) |source| {
-                if (source.session_qid) |session_qid| {
+            if (resolveItemSessionQid(arena, store, item)) |resolved_sqid| {
+                if (titles.getKey(resolved_sqid)) |session_qid| {
                     if (!charged.contains(session_qid)) {
                         if (titles.get(session_qid)) |title| {
                             session = session_qid;
@@ -11384,7 +11430,7 @@ const OwnedItems = struct {
                 dropped += 1;
                 continue;
             }
-            // The key belongs to an item that is kept.
+            // The key belongs to `titles` (`threads.arena_state`).
             if (session) |session_qid| {
                 try charged.put(self.allocator, session_qid, {});
                 titles.getPtr(session_qid).?.* = heading;
@@ -11400,8 +11446,8 @@ const OwnedItems = struct {
             var session: ?[]const u8 = null;
             var heading: []const u8 = "";
             var summary_tokens: usize = 0;
-            if (item.raw_source) |source| {
-                if (source.session_qid) |session_qid| {
+            if (resolveItemSessionQid(arena, store, item)) |resolved_sqid| {
+                if (titles.getKey(resolved_sqid)) |session_qid| {
                     if (!charged.contains(session_qid)) {
                         if (titles.get(session_qid)) |title| {
                             session = session_qid;
@@ -11431,6 +11477,15 @@ const OwnedItems = struct {
             write_index += 1;
         }
         self.items.items.len = write_index;
+        // Clear any uncharged session summaries so sessions entered only via
+        // uncharged paths (e.g. supplementary cognitive clues) never inject
+        // unbudgeted multi-sentence summaries into `<sessions>` headers.
+        var title_it = titles.iterator();
+        while (title_it.next()) |entry| {
+            if (!charged.contains(entry.key_ptr.*)) {
+                entry.value_ptr.* = threads.session_names.get(entry.key_ptr.*) orelse "";
+            }
+        }
         return dropped;
     }
 
@@ -13597,6 +13652,168 @@ fn promptFromContext(allocator: std.mem.Allocator, store: ?storage.Adapter, cont
     return renderPrompt(allocator, arena, context, entries, options);
 }
 
+fn isEpisodeContextItem(item: MessageResult) bool {
+    if (item.thread != null) return false;
+    return !(std.mem.eql(u8, item.type, "core") or
+        std.mem.eql(u8, item.type, "fact") or
+        std.mem.eql(u8, item.type, "preference") or
+        std.mem.eql(u8, item.type, "procedure") or
+        std.mem.eql(u8, item.type, "pattern") or
+        std.mem.eql(u8, item.type, "causal_rule") or
+        std.mem.eql(u8, item.type, "mechanism") or
+        std.mem.eql(u8, item.type, "hypothesis"));
+}
+
+fn collectItemQidsOwned(allocator: std.mem.Allocator, items: []const MessageResult) ![][]u8 {
+    var out = std.ArrayList([]u8).empty;
+    errdefer freeStringList(allocator, out.items);
+    for (items) |it| {
+        const copy = try allocator.dupe(u8, it.qid);
+        errdefer allocator.free(copy);
+        try out.append(allocator, copy);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn resolveItemSessionQid(
+    arena: std.mem.Allocator,
+    store: ?storage.Adapter,
+    item: MessageResult,
+) ?[]const u8 {
+    if (item.raw_source) |source| {
+        if (source.session_qid) |sqid| return sqid;
+        if (store) |adapter| {
+            return sessionQidFromTurn(arena, adapter, source.turn_qid) orelse
+                sessionQidFromEdges(arena, adapter, source.message_qid);
+        }
+        return null;
+    }
+    if (!isEpisodeContextItem(item)) return null;
+    const adapter = store orelse return null;
+    const node = (adapter.getNode(arena, item.qid) catch null) orelse return null;
+    const props = parsePropertiesObject(arena, node.properties_json) orelse return null;
+    return jsonObjectString(props, "sessionQid") orelse
+        sessionQidFromTurn(arena, adapter, jsonObjectString(props, "turnQid")) orelse
+        sessionQidFromEdges(arena, adapter, node.qid);
+}
+
+fn filterLeadingRenderedPatterns(
+    arena: std.mem.Allocator,
+    items: []const MessageResult,
+    leading: []const u8,
+) ![]const MessageResult {
+    var kept = std.ArrayList(MessageResult).empty;
+    for (items) |item| {
+        const is_cognitive = std.mem.eql(u8, item.type, "causal_rule") or
+            std.mem.eql(u8, item.type, "mechanism") or
+            std.mem.eql(u8, item.type, "hypothesis");
+        if (is_cognitive and std.mem.indexOf(u8, leading, item.qid) != null) continue;
+        try kept.append(arena, item);
+    }
+    return kept.toOwnedSlice(arena);
+}
+
+fn enforceRenderedPromptBudget(
+    allocator: std.mem.Allocator,
+    store: ?storage.Adapter,
+    max_tokens: usize,
+    results: *OwnedItems,
+    threads: *ThreadItems,
+    protected_qids: []const []const u8,
+    warnings: *std.ArrayList([]const u8),
+    dropped_for_budget: *usize,
+    context: *OwnedContextPacket,
+    prompt: *[]u8,
+    prompt_options: PromptOptions,
+) !void {
+    var guard: usize = 0;
+    const max_iters = results.items.items.len + threads.session_titles.count() * 2 + 4;
+    while (estimatePromptTokens(prompt.*) > max_tokens and guard < max_iters) : (guard += 1) {
+        // 1. First shorten any long session summary header down to its short title,
+        //    or clear a remaining short title if no long summaries remain.
+        var shortened_header = false;
+        {
+            var it = threads.session_titles.iterator();
+            while (it.next()) |entry| {
+                const short = threads.session_names.get(entry.key_ptr.*) orelse "";
+                if (entry.value_ptr.*.len > short.len) {
+                    entry.value_ptr.* = short;
+                    shortened_header = true;
+                    break;
+                }
+            }
+            if (!shortened_header) {
+                var it2 = threads.session_titles.iterator();
+                while (it2.next()) |entry| {
+                    if (entry.value_ptr.*.len > 0) {
+                        entry.value_ptr.* = "";
+                        shortened_header = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (shortened_header) {
+            const next_prompt = try promptFromContext(allocator, store, context.view(), prompt_options);
+            allocator.free(prompt.*);
+            prompt.* = next_prompt;
+            continue;
+        }
+
+        // 2. Otherwise drop the lowest-priority trailing item from `results`.
+        var remove_idx: ?usize = null;
+        // Pass A: unprotected raw episode item (from back, preserving top-ranked hits).
+        var idx = results.items.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const cand = results.items.items[idx];
+            if (isEpisodeContextItem(cand) and !stringListContains(protected_qids, cand.qid)) {
+                remove_idx = idx;
+                break;
+            }
+        }
+        // Pass B: trailing thread assertion/topic item if multiple thread items exist.
+        if (remove_idx == null and context.threads.items.len > 1) {
+            idx = results.items.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (results.items.items[idx].thread != null) {
+                    remove_idx = idx;
+                    break;
+                }
+            }
+        }
+        // Pass C: any trailing raw episode item if more than 1 episode remains.
+        if (remove_idx == null and context.episodes.items.len > 1) {
+            idx = results.items.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (isEpisodeContextItem(results.items.items[idx])) {
+                    remove_idx = idx;
+                    break;
+                }
+            }
+        }
+        const target = remove_idx orelse break;
+        const removed = results.items.orderedRemove(target);
+        results.freeItem(removed);
+        dropped_for_budget.* += 1;
+        if (!containsWarning(warnings.items, "token_budget_truncated")) {
+            try warnings.append(allocator, "token_budget_truncated");
+        }
+        if (results.items.items.len == 0 and !containsWarning(warnings.items, "no_memory_items")) {
+            try warnings.append(allocator, "no_memory_items");
+        }
+        try warnings.ensureUnusedCapacity(allocator, 8);
+        const next_context = try OwnedContextPacket.fromItems(allocator, results.items.items, warnings.items);
+        context.deinit();
+        context.* = next_context;
+        const next_prompt = try promptFromContext(allocator, store, context.view(), prompt_options);
+        allocator.free(prompt.*);
+        prompt.* = next_prompt;
+    }
+}
+
 fn renderPrompt(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -13620,7 +13837,11 @@ fn renderPrompt(
     try writePromptSection(arena, out, "facts", context.currentFacts);
     try writePromptSection(arena, out, "preferences", context.preferences);
     try writePromptSection(arena, out, "procedures", context.procedural);
-    try writePromptSection(arena, out, "patterns", context.patterns);
+    const patterns_to_render: []const MessageResult = if (options.leading_sections) |leading|
+        try filterLeadingRenderedPatterns(arena, context.patterns, leading)
+    else
+        context.patterns;
+    try writePromptSection(arena, out, "patterns", patterns_to_render);
     try writeThreadSection(out, context.threads);
     const named_times: []const temporal.NamedTime = if (options.question_date) |date|
         try temporal.resolveNamedTimes(arena, options.question orelse "", date)
@@ -21014,6 +21235,61 @@ test "cognition llm_only mode transfers out-of-taxonomy priority inversion, bloc
     const leak_issues = try forgetting.verify(allocator, store, .{ .leaks = true });
     defer forgetting.freeIssues(allocator, leak_issues);
     try std.testing.expectEqual(@as(usize, 0), leak_issues.len);
+}
+
+test "cognition retrieval deduplicates leading sections and strictly enforces budgetTokens across summarized observation sessions" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var pstore = PatternTestStore.init(harness.adapter());
+    var sum_model = SummaryTestModel{ .name_starter_sessions = true };
+    defer sum_model.deinit();
+    var runtime = Runtime.initWithOptions(pstore.adapter(), harness.health(), .{
+        .extract_provider = sum_model.endpoint(),
+    });
+    defer runtime.deinit();
+
+    // Ingest 16 sessions containing both messages and observations so session summaries exist.
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"s{d}\",\"method\":\"memory.remember\",\"params\":{{\"sessionId\":\"day-{d}\",\"scope\":{{\"userId\":\"u_cap\",\"projectId\":\"repo:cap\"}},\"messages\":[{{\"role\":\"user\",\"createdAt\":\"2026-01-{d:0>2}T10:00:00Z\",\"content\":\"Investigating intermittent spill compaction anomaly in shard worker batch {d} where memory throttle fires during wide dictionary flushes.\"}}],\"observations\":[{{\"type\":\"telemetry\",\"createdAt\":\"2026-01-{d:0>2}T10:05:00Z\",\"content\":\"Observation {d}: suspect spill_writer_tail drops buffered rows if throttle fires mid-flush; telemetry dump shows 480ms spike across rank {d}.\"}}],\"extract\":true}}}}",
+            .{ i + 1, i + 1, (i % 27) + 1, i + 1, (i % 27) + 1, i + 1, i + 1 },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        allocator.free(resp);
+    }
+
+    _ = try runtime.runExtractJobs(allocator, "test", 40, 1);
+    _ = try runtime.runSummaryJobs(allocator, "test", 100);
+    const cog = try runtime.dispatch(allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"cg\",\"method\":\"memory.cognition.run\",\"params\":{\"mode\":\"deterministic\"}}");
+    defer allocator.free(cog);
+
+    for ([_][]const u8{ "continuation", "expansive" }) |tmode| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"q_{s}\",\"method\":\"memory.retrieve\",\"params\":{{\"query\":\"Continue the spill compaction anomaly investigation and summarize constraints.\",\"scope\":{{\"userId\":\"u_cap\",\"projectId\":\"repo:cap\"}},\"budgetTokens\":600,\"options\":{{\"thinkingMode\":\"{s}\",\"includeDebug\":true}}}}}}",
+            .{ tmode, tmode },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        defer allocator.free(resp);
+
+        var parsed = try std.json.parseFromSlice(Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        const tok_est = result.get("tokenEstimate").?.integer;
+        try std.testing.expect(tok_est <= 600);
+
+        const prompt = result.get("prompt").?.string;
+        if (std.mem.eql(u8, tmode, "continuation")) {
+            try std.testing.expect(std.mem.indexOf(u8, prompt, "## Reasoning Frontier") != null);
+            // Hypotheses rendered in `## Reasoning Frontier` must not be duplicated in `<patterns>`.
+            try std.testing.expect(std.mem.indexOf(u8, prompt, "<patterns>") == null);
+        }
+    }
 }
 
 test {
