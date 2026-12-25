@@ -65,6 +65,12 @@ sota-compare a b out:
 eval-core-smoke:
     PYTHONPATH=evals/src python3 -m quipu_evals.core_runner evals/suites/quipu_synthetic.yaml --strict
 
+cognition-smoke:
+    PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner evals/suites/cognition/cognition_smoke.json --baselines B0,B1,B2,B3 --storage memory --output artifacts/benchmarks/cognition-smoke/report.json --markdown artifacts/benchmarks/cognition-smoke/report.md
+
+cognition-bench:
+    PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner evals/suites/cognition --baselines B0,B1,B2,B3 --storage memory --output artifacts/benchmarks/cognition/report.json --markdown artifacts/benchmarks/cognition/report.md
+
 benchmark:
     PYTHONPATH=evals/src python3 -m quipu_evals.benchmarks evals/suites/quipu_synthetic.yaml --markdown docs/benchmark-results.md
 

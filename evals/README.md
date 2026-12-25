@@ -14,6 +14,65 @@ Benchmark harness for Quipu memory.
 - `evals/suites/external/locomo_mini.yaml`: LoCoMo-shaped external smoke
   fixture covering single-hop, multi-hop, temporal, adversarial, summary, and
   forgetting paths.
+- `evals/suites/cognition/` (`QuipuCog-v1`, format `quipu.cognition.v1`):
+  higher-order cognitive memory benchmark evaluating five tracks across two
+  domain skins each (`10` full scenarios + `cognition_smoke.json` offline CI
+  subset).
+
+## QuipuCog-v1 Cognitive Memory Benchmark
+
+`QuipuCog-v1` evaluates whether memory accumulates reusable intelligence across
+phased timelines (`ingest` -> `sleep` -> `probe` -> `forget` -> `probe`),
+including first-class `toolCalls` and `observations` and programmatic lexical
+disjointness auditing (`LexicalOverlapAuditor`):
+
+1. `causal_abstraction.json`: 2-factor causal rule induction, boundary
+   stabilizer exceptions, and counterfactual forgetting unlearning.
+2. `analogical_transfer.json`: cross-project structural mechanism transfer
+   under `0%` shared domain nouns (`jaccard <= 0.02`) plus `privacyClass:
+   "secret"` non-leakage controls.
+3. `continuation_prospective.json`: resuming paused investigations without
+   repeating falsified hypotheses while spontaneously linking zero-overlap
+   incidental clues.
+4. `belief_revision.json`: separating single contextual outliers from true
+   regime shifts with bitemporal current vs. historical `validAt` probes.
+5. `expansive_synthesis.json`: bridging three disconnected constraint clusters
+   within a `1,500`-token budget to stress-test a flawed proposal.
+
+Each run compares four baselines side-by-side:
+- `B0_full_context`: chronological scope-visible raw transcript up to `32,000`
+  tokens.
+- `B1_flat_hybrid_rag`: `extract=false`, no background sleep jobs, hybrid
+  retrieval at `1,500` tokens.
+- `B2_quipu_archival`: archival extraction/consolidation/summaries/patterns,
+  convergent hybrid retrieval at `1,500` tokens.
+- `B3_quipu_cognitive`: archival jobs + `memory.cognition.run` and
+  `options.thinkingMode` (`convergent` | `continuation` | `expansive`) at
+  `1,500` tokens.
+
+Run the fast offline CI smoke suite (`<5s`):
+
+```bash
+just cognition-smoke
+```
+
+Run the full 10-scenario `QuipuCog-v1` benchmark across all four baselines:
+
+```bash
+just cognition-bench
+```
+
+Or invoke `cognition_runner` directly (optionally passing `--storage lattice`
+and `--reader-provider` / `--judge-provider` for live LLM evaluation):
+
+```bash
+PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner \
+  evals/suites/cognition \
+  --baselines B0,B1,B2,B3 \
+  --storage memory \
+  --output artifacts/benchmarks/cognition/report.json \
+  --markdown artifacts/benchmarks/cognition/report.md
+```
 
 ## Run
 

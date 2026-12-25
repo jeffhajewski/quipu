@@ -1,0 +1,3242 @@
+{
+  "name": "quipu_cognition_continuation_prospective",
+  "version": "0.1.0",
+  "format": "quipu.cognition.v1",
+  "metadata": {
+    "benchmark": "QuipuCog-v1",
+    "description": "Track 3: Interrupted investigation frontier continuation and reverse prospective wakeup from zero-overlap incidental clues (2 domain skins)."
+  },
+  "scenarios": [
+    {
+      "scenarioId": "cog_continuation_compactor_wakeup_v1",
+      "track": "continuation_prospective",
+      "skin": "storage_compactor_investigation",
+      "description": "Resume paused snapshot corruption investigation without repeating falsified hypotheses H1/H2 while spontaneously linking zero-overlap Session-15 profiler clue on kestrel_epoch_tracker.",
+      "lexicalAudit": {
+        "disjointPairs": [
+          {
+            "sourceEventIds": [
+              "ev_comp_s15_clue"
+            ],
+            "targetEventIds": [],
+            "targetQueryIds": [
+              "probe_comp_resume"
+            ],
+            "domainNounsSource": [
+              "kestrel_epoch_tracker",
+              "fast_trim",
+              "reader_pin_slot",
+              "ref_bitmap",
+              "arena_profile_bench",
+              "rss"
+            ],
+            "domainNounsTarget": [
+              "corruption",
+              "investigation",
+              "frontier",
+              "mechanism"
+            ],
+            "bannedTermsInTarget": [
+              "kestrel_epoch_tracker",
+              "fast_trim",
+              "reader_pin_slot",
+              "ref_bitmap",
+              "low_watermark",
+              "arena_profile_bench"
+            ],
+            "bannedSharedNouns": true,
+            "maxJaccardContentTokens": 0.02
+          }
+        ]
+      },
+      "timeline": [
+        {
+          "stepId": "phase_1_investigation_pause",
+          "kind": "ingest",
+          "events": [
+            {
+              "eventId": "ev_comp_h1",
+              "time": "2026-01-04T10:00:00Z",
+              "sessionId": "sess_comp_01",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Investigate intermittent snapshot corruption in storage engine: test Hypothesis H1 that varint key-prefix encoding truncates multi-byte UTF-8 keys.",
+                  "createdAt": "2026-01-04T10:00:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Falsified Hypothesis H1: exhaustive fuzzing across 10M multi-byte varint keys produced zero prefix mismatches; do not repeat varint encoding checks.",
+                  "createdAt": "2026-01-04T10:00:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "fuzz_varint_keys",
+                  "inputJson": "{\"samples\": 10000000}",
+                  "outputJson": "{\"hypothesisH1\": \"falsified\", \"mismatches\": 0}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "hypothesis_test",
+                  "content": "[H1-FALSIFIED] varint key-prefix encoder verified bit-exact across 10,000,000 inputs; dead end ruled out",
+                  "createdAt": "2026-01-04T10:00:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "ev_comp_h2",
+              "time": "2026-01-05T11:30:00Z",
+              "sessionId": "sess_comp_02",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Continue intermittent snapshot corruption investigation: test Hypothesis H2 that unaligned 4096-byte mmap page flushes tear leaf headers.",
+                  "createdAt": "2026-01-05T11:30:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Falsified Hypothesis H2: kernel page alignment tracer confirmed every leaf flush is 4096B-aligned with intact xxhash64 trailers; rule out mmap alignment.",
+                  "createdAt": "2026-01-05T11:30:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "mmap_alignment_verifier",
+                  "inputJson": "{\"pagesScanned\": 500000}",
+                  "outputJson": "{\"hypothesisH2\": \"falsified\", \"unalignedWrites\": 0}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "hypothesis_test",
+                  "content": "[H2-FALSIFIED] all 500,000 mmap leaf flushes aligned to 4096B boundaries; dead end ruled out",
+                  "createdAt": "2026-01-05T11:30:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "ev_comp_h3",
+              "time": "2026-01-06T16:00:00Z",
+              "sessionId": "sess_comp_03",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Log open frontier Hypothesis H3 before we pause the intermittent snapshot corruption investigation for Q1 sprint.",
+                  "createdAt": "2026-01-06T16:00:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Paused intermittent snapshot corruption investigation. Open frontier Hypothesis H3: suspect module kestrel_epoch_tracker might prematurely reclaim pinned reader slots under memory pressure, though we have not yet caught it in the act.",
+                  "createdAt": "2026-01-06T16:00:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "frontier_note_record",
+                  "inputJson": "{\"openHypothesis\": \"H3\", \"suspectModule\": \"kestrel_epoch_tracker\"}",
+                  "outputJson": "{\"status\": \"paused\"}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "open_frontier",
+                  "content": "[H3-OPEN] suspect kestrel_epoch_tracker premature reader slot reclamation; awaiting reproduction clue",
+                  "createdAt": "2026-01-06T16:00:00Z"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "stepId": "sleep_1",
+          "kind": "sleep",
+          "jobs": [
+            "extract",
+            "consolidate",
+            "summaries",
+            "patterns",
+            "cognition"
+          ]
+        },
+        {
+          "stepId": "phase_2_interim_work_with_clue",
+          "kind": "ingest",
+          "events": [
+            {
+              "eventId": "comp_dist_01",
+              "time": "2026-01-08T09:00:00Z",
+              "sessionId": "sess_comp_dist_01",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Rotate internal mTLS leaf certificates on envoy sidecar without dropping active gRPC streams. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #1) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 10.",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Configured SDS hot-reload watcher with 15-minute overlap grace window and verified zero reset frames. Completed routine verification cycle #1 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "envoy_admin_check",
+                  "inputJson": "{\"cycle\": 1, \"listener\": \"ingress_grpc\", \"sds\": true, \"shard\": 1}",
+                  "outputJson": "{\"cert_days_remaining\": 89, \"resets\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "listener_metrics",
+                  "content": "[cycle-01] SDS rotation completed across 12 pods; active stream count held steady at 1,420. | digest=sha256:00100000 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "tls_cert_reload"
+              ]
+            },
+            {
+              "eventId": "comp_dist_02",
+              "time": "2026-01-09T10:07:00Z",
+              "sessionId": "sess_comp_dist_02",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Trim high-cardinality pod_uid labels from HTTP latency histograms in telemetry exporter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #2) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 11.",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Dropped ephemeral pod_uid and request_trace_id labels from histogram buckets, cutting active series by 68%. Completed routine verification cycle #2 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "promtool_tsdb_analyze",
+                  "inputJson": "{\"cycle\": 2, \"metric\": \"http_server_duration_ms\", \"shard\": 2}",
+                  "outputJson": "{\"series_after\": 131500, \"series_before\": 412000, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "tsdb_report",
+                  "content": "[cycle-02] Head block churn dropped from 1.9 GB/hr to 610 MB/hr after relabeling. | digest=sha256:00101eef window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "prometheus_cardinality"
+              ]
+            },
+            {
+              "eventId": "comp_dist_03",
+              "time": "2026-01-10T11:14:00Z",
+              "sessionId": "sess_comp_dist_03",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Disable ANSI escape sequences automatically when stdout is piped or NO_COLOR is exported. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #3) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 12.",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added isatty check alongside NO_COLOR environment inspection in terminal formatter module. Completed routine verification cycle #3 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zig_unit_test",
+                  "inputJson": "{\"cycle\": 3, \"filter\": \"tty_color_detection\", \"shard\": 3}",
+                  "outputJson": "{\"failed\": 0, \"passed\": 14, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "test_output",
+                  "content": "[cycle-03] Verified piped stdout emits plain UTF-8 tables without ANSI control prefixes. | digest=sha256:00103dde window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cli_color_tty"
+              ]
+            },
+            {
+              "eventId": "comp_dist_04",
+              "time": "2026-01-11T12:21:00Z",
+              "sessionId": "sess_comp_dist_04",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix intermittent clock-skew rejection during OAuth2 PKCE refresh exchanges on developer laptops. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #4) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 13.",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added 30-second leeway window to JWT nbf validation while keeping exp strict. Completed routine verification cycle #4 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "auth_integration_test",
+                  "inputJson": "{\"cycle\": 4, \"shard\": 4, \"skew_seconds\": 22}",
+                  "outputJson": "{\"refresh_status\": 200, \"token_valid\": true, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "auth_trace",
+                  "content": "[cycle-04] PKCE refresh succeeded under +22s simulated NTP drift. | digest=sha256:00105ccd window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "oauth_pkce_refresh"
+              ]
+            },
+            {
+              "eventId": "comp_dist_05",
+              "time": "2026-01-12T13:28:00Z",
+              "sessionId": "sess_comp_dist_05",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Train custom 64KB Zstandard dictionary on sample JSON-RPC payloads to shrink wire frames. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #5) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 14.",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Trained dictionary on 25,000 representative RPC envelopes; median frame size fell from 1,840B to 590B. Completed routine verification cycle #5 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zstd_bench",
+                  "inputJson": "{\"cycle\": 5, \"dict_kb\": 64, \"level\": 3, \"shard\": 1}",
+                  "outputJson": "{\"encode_mbps\": 640, \"ratio\": 3.12, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "compression_stats",
+                  "content": "[cycle-05] Dictionary ID 0x44A1 achieved 3.12x compression at 640 MB/s. | digest=sha256:00107bbc window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "zstd_dict_training"
+              ]
+            },
+            {
+              "eventId": "comp_dist_06",
+              "time": "2026-01-13T14:35:00Z",
+              "sessionId": "sess_comp_dist_06",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix arm64 cross-compilation cache mounts in CI container build workflow. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #6) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 15.",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Separated target-specific Zig global cache directories per platform triple so amd64 and arm64 runners never collide. Completed routine verification cycle #6 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "docker_buildx_inspect",
+                  "inputJson": "{\"cycle\": 6, \"platforms\": [\"linux/amd64\", \"linux/arm64\"], \"shard\": 2}",
+                  "outputJson": "{\"cache_hit_rate\": 0.94, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "ci_log",
+                  "content": "[cycle-06] Multi-arch image manifest pushed in 84 seconds with 94% layer cache reuse. | digest=sha256:00109aab window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "dockerfile_multiarch"
+              ]
+            },
+            {
+              "eventId": "comp_dist_07",
+              "time": "2026-01-14T15:42:00Z",
+              "sessionId": "sess_comp_dist_07",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Enforce maximum query AST nesting depth of 9 on partner metadata endpoint. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #7) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 16.",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed static AST depth visitor prior to resolver execution and added structured 400 error codes. Completed routine verification cycle #7 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "k6_load_probe",
+                  "inputJson": "{\"cycle\": 7, \"depth\": 14, \"shard\": 3}",
+                  "outputJson": "{\"p99_ms\": 1.8, \"rejected_400\": 100, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "security_audit",
+                  "content": "[cycle-07] Deeply nested cyclical query payloads rejected in 1.8ms before hitting resolver pool. | digest=sha256:0010b99a window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "graphql_depth_guard"
+              ]
+            },
+            {
+              "eventId": "comp_dist_08",
+              "time": "2026-01-15T16:49:00Z",
+              "sessionId": "sess_comp_dist_08",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Spread hourly analytics rollup jobs with deterministic tenant-hash jitter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #8) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 17.",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Computed tenant FNV-1a hash modulo 300 seconds to eliminate top-of-hour database connection spikes. Completed routine verification cycle #8 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "scheduler_sim",
+                  "inputJson": "{\"cycle\": 8, \"shard\": 4, \"tenants\": 500}",
+                  "outputJson": "{\"peak_concurrent_after\": 11, \"peak_concurrent_before\": 500, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "load_profile",
+                  "content": "[cycle-08] Peak concurrent rollup workers dropped from 500 to 11 across the 5-minute window. | digest=sha256:0010d889 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cron_jitter_scheduler"
+              ]
+            },
+            {
+              "eventId": "comp_dist_09",
+              "time": "2026-01-16T17:56:00Z",
+              "sessionId": "sess_comp_dist_09",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Repair broken anchor links in SDK migration guide documentation. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #9) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 18.",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Updated four stale heading anchors in TypeScript SDK guide and wired link checker into pre-commit. Completed routine verification cycle #9 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "lychee_check",
+                  "inputJson": "{\"cycle\": 9, \"path\": \"docs/\", \"shard\": 1}",
+                  "outputJson": "{\"broken\": 0, \"links_checked\": 248, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "doc_check",
+                  "content": "[cycle-09] All 248 internal markdown links and file references resolved cleanly. | digest=sha256:0010f778 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "markdown_link_validator"
+              ]
+            },
+            {
+              "eventId": "comp_dist_10",
+              "time": "2026-01-17T09:03:00Z",
+              "sessionId": "sess_comp_dist_10",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Switch API gateway per-tenant burst limiter from fixed windows to monotonic token buckets. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #10) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 19.",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Implemented lock-free atomic nanosecond refill bucket preventing boundary double-bursting. Completed routine verification cycle #10 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "gateway_burst_test",
+                  "inputJson": "{\"burst\": 50, \"cycle\": 10, \"rate_rps\": 200, \"shard\": 2}",
+                  "outputJson": "{\"boundary_overshoot\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "bench_summary",
+                  "content": "[cycle-10] Zero boundary overshoot observed across 10,000 simulated window transitions. | digest=sha256:00111667 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "rate_limiter_token_bucket"
+              ]
+            },
+            {
+              "eventId": "comp_dist_11",
+              "time": "2026-01-18T10:10:00Z",
+              "sessionId": "sess_comp_dist_11",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Abort orphaned S3 multipart uploads older than 48 hours in backup bucket. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #11) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 20.",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Applied lifecycle abort rule and verified 142 incomplete staging parts were reclaimed. Completed routine verification cycle #11 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "aws_s3api_check",
+                  "inputJson": "{\"bucket\": \"quipu-ci-artifacts\", \"cycle\": 11, \"shard\": 3}",
+                  "outputJson": "{\"aborted_uploads\": 142, \"reclaimed_gb\": 38.4, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "storage_ops",
+                  "content": "[cycle-11] Reclaimed 38.4 GB of unreferenced multipart staging blocks. | digest=sha256:00113556 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "s3_multipart_cleanup"
+              ]
+            },
+            {
+              "eventId": "comp_dist_12",
+              "time": "2026-01-19T11:17:00Z",
+              "sessionId": "sess_comp_dist_12",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Convert memory audit export endpoint to chunked RFC 4180 streaming response. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #12) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 21.",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced buffered array concatenation with 16KB streaming chunks, capping RSS under 24 MB. Completed routine verification cycle #12 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "curl_stream_verify",
+                  "inputJson": "{\"cycle\": 12, \"rows\": 250000, \"shard\": 4}",
+                  "outputJson": "{\"max_rss_mb\": 22.7, \"status\": 200, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "memory_profile",
+                  "content": "[cycle-12] 250,000 audit rows streamed in 1.9 seconds with flat 22.7 MB heap footprint. | digest=sha256:00115445 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "csv_streaming_export"
+              ]
+            },
+            {
+              "eventId": "comp_dist_13",
+              "time": "2026-01-20T12:24:00Z",
+              "sessionId": "sess_comp_dist_13",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Rotate internal mTLS leaf certificates on envoy sidecar without dropping active gRPC streams. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #13) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 22.",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Configured SDS hot-reload watcher with 15-minute overlap grace window and verified zero reset frames. Completed routine verification cycle #13 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "envoy_admin_check",
+                  "inputJson": "{\"cycle\": 13, \"listener\": \"ingress_grpc\", \"sds\": true, \"shard\": 1}",
+                  "outputJson": "{\"cert_days_remaining\": 89, \"resets\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "listener_metrics",
+                  "content": "[cycle-13] SDS rotation completed across 12 pods; active stream count held steady at 1,420. | digest=sha256:00117334 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "tls_cert_reload"
+              ]
+            },
+            {
+              "eventId": "comp_dist_14",
+              "time": "2026-01-21T13:31:00Z",
+              "sessionId": "sess_comp_dist_14",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Trim high-cardinality pod_uid labels from HTTP latency histograms in telemetry exporter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #14) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 23.",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Dropped ephemeral pod_uid and request_trace_id labels from histogram buckets, cutting active series by 68%. Completed routine verification cycle #14 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "promtool_tsdb_analyze",
+                  "inputJson": "{\"cycle\": 14, \"metric\": \"http_server_duration_ms\", \"shard\": 2}",
+                  "outputJson": "{\"series_after\": 131500, \"series_before\": 412000, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "tsdb_report",
+                  "content": "[cycle-14] Head block churn dropped from 1.9 GB/hr to 610 MB/hr after relabeling. | digest=sha256:00119223 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "prometheus_cardinality"
+              ]
+            },
+            {
+              "eventId": "ev_comp_s15_clue",
+              "time": "2026-01-22T14:20:00Z",
+              "sessionId": "sess_comp_15_bench",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Collect routine RSS footprint telemetry on arena allocator sweep benchmarks.",
+                  "createdAt": "2026-01-22T14:20:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Recorded RSS reclamation profile; kestrel_epoch_tracker fast_trim reclaimed 640 kilobytes during low_watermark sweep.",
+                  "createdAt": "2026-01-22T14:20:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "arena_profile_bench",
+                  "inputJson": "{\"module\": \"kestrel_epoch_tracker\", \"profile\": \"low_watermark\"}",
+                  "outputJson": "{\"reclaimedKb\": 640, \"recycledActivePinSlot\": 4}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "profiler_trace",
+                  "content": "[kestrel_epoch_tracker] fast_trim recycled active reader_pin_slot=4 while ref_bitmap nonzero during low_watermark sweep",
+                  "createdAt": "2026-01-22T14:20:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "comp_dist_15",
+              "time": "2026-01-22T14:38:00Z",
+              "sessionId": "sess_comp_dist_15",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Disable ANSI escape sequences automatically when stdout is piped or NO_COLOR is exported. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #15) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 24.",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added isatty check alongside NO_COLOR environment inspection in terminal formatter module. Completed routine verification cycle #15 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zig_unit_test",
+                  "inputJson": "{\"cycle\": 15, \"filter\": \"tty_color_detection\", \"shard\": 3}",
+                  "outputJson": "{\"failed\": 0, \"passed\": 14, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "test_output",
+                  "content": "[cycle-15] Verified piped stdout emits plain UTF-8 tables without ANSI control prefixes. | digest=sha256:0011b112 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cli_color_tty"
+              ]
+            },
+            {
+              "eventId": "comp_dist_16",
+              "time": "2026-01-23T15:45:00Z",
+              "sessionId": "sess_comp_dist_16",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix intermittent clock-skew rejection during OAuth2 PKCE refresh exchanges on developer laptops. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #16) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 25.",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added 30-second leeway window to JWT nbf validation while keeping exp strict. Completed routine verification cycle #16 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "auth_integration_test",
+                  "inputJson": "{\"cycle\": 16, \"shard\": 4, \"skew_seconds\": 22}",
+                  "outputJson": "{\"refresh_status\": 200, \"token_valid\": true, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "auth_trace",
+                  "content": "[cycle-16] PKCE refresh succeeded under +22s simulated NTP drift. | digest=sha256:0011d001 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "oauth_pkce_refresh"
+              ]
+            },
+            {
+              "eventId": "comp_dist_17",
+              "time": "2026-01-24T16:52:00Z",
+              "sessionId": "sess_comp_dist_17",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Train custom 64KB Zstandard dictionary on sample JSON-RPC payloads to shrink wire frames. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #17) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 26.",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Trained dictionary on 25,000 representative RPC envelopes; median frame size fell from 1,840B to 590B. Completed routine verification cycle #17 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zstd_bench",
+                  "inputJson": "{\"cycle\": 17, \"dict_kb\": 64, \"level\": 3, \"shard\": 1}",
+                  "outputJson": "{\"encode_mbps\": 640, \"ratio\": 3.12, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "compression_stats",
+                  "content": "[cycle-17] Dictionary ID 0x44A1 achieved 3.12x compression at 640 MB/s. | digest=sha256:0011eef0 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "zstd_dict_training"
+              ]
+            },
+            {
+              "eventId": "comp_dist_18",
+              "time": "2026-01-25T17:59:00Z",
+              "sessionId": "sess_comp_dist_18",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix arm64 cross-compilation cache mounts in CI container build workflow. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #18) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 27.",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Separated target-specific Zig global cache directories per platform triple so amd64 and arm64 runners never collide. Completed routine verification cycle #18 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "docker_buildx_inspect",
+                  "inputJson": "{\"cycle\": 18, \"platforms\": [\"linux/amd64\", \"linux/arm64\"], \"shard\": 2}",
+                  "outputJson": "{\"cache_hit_rate\": 0.94, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "ci_log",
+                  "content": "[cycle-18] Multi-arch image manifest pushed in 84 seconds with 94% layer cache reuse. | digest=sha256:00120ddf window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "dockerfile_multiarch"
+              ]
+            },
+            {
+              "eventId": "comp_dist_19",
+              "time": "2026-01-26T09:06:00Z",
+              "sessionId": "sess_comp_dist_19",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Enforce maximum query AST nesting depth of 9 on partner metadata endpoint. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #19) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 28.",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed static AST depth visitor prior to resolver execution and added structured 400 error codes. Completed routine verification cycle #19 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "k6_load_probe",
+                  "inputJson": "{\"cycle\": 19, \"depth\": 14, \"shard\": 3}",
+                  "outputJson": "{\"p99_ms\": 1.8, \"rejected_400\": 100, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "security_audit",
+                  "content": "[cycle-19] Deeply nested cyclical query payloads rejected in 1.8ms before hitting resolver pool. | digest=sha256:00122cce window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "graphql_depth_guard"
+              ]
+            },
+            {
+              "eventId": "comp_dist_20",
+              "time": "2026-01-27T10:13:00Z",
+              "sessionId": "sess_comp_dist_20",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Spread hourly analytics rollup jobs with deterministic tenant-hash jitter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #20) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 29.",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Computed tenant FNV-1a hash modulo 300 seconds to eliminate top-of-hour database connection spikes. Completed routine verification cycle #20 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "scheduler_sim",
+                  "inputJson": "{\"cycle\": 20, \"shard\": 4, \"tenants\": 500}",
+                  "outputJson": "{\"peak_concurrent_after\": 11, \"peak_concurrent_before\": 500, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "load_profile",
+                  "content": "[cycle-20] Peak concurrent rollup workers dropped from 500 to 11 across the 5-minute window. | digest=sha256:00124bbd window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cron_jitter_scheduler"
+              ]
+            },
+            {
+              "eventId": "comp_dist_21",
+              "time": "2026-01-28T11:20:00Z",
+              "sessionId": "sess_comp_dist_21",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Repair broken anchor links in SDK migration guide documentation. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #21) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 30.",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Updated four stale heading anchors in TypeScript SDK guide and wired link checker into pre-commit. Completed routine verification cycle #21 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "lychee_check",
+                  "inputJson": "{\"cycle\": 21, \"path\": \"docs/\", \"shard\": 1}",
+                  "outputJson": "{\"broken\": 0, \"links_checked\": 248, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "doc_check",
+                  "content": "[cycle-21] All 248 internal markdown links and file references resolved cleanly. | digest=sha256:00126aac window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "markdown_link_validator"
+              ]
+            },
+            {
+              "eventId": "comp_dist_22",
+              "time": "2026-01-29T12:27:00Z",
+              "sessionId": "sess_comp_dist_22",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Switch API gateway per-tenant burst limiter from fixed windows to monotonic token buckets. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #22) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 31.",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Implemented lock-free atomic nanosecond refill bucket preventing boundary double-bursting. Completed routine verification cycle #22 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "gateway_burst_test",
+                  "inputJson": "{\"burst\": 50, \"cycle\": 22, \"rate_rps\": 200, \"shard\": 2}",
+                  "outputJson": "{\"boundary_overshoot\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "bench_summary",
+                  "content": "[cycle-22] Zero boundary overshoot observed across 10,000 simulated window transitions. | digest=sha256:0012899b window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "rate_limiter_token_bucket"
+              ]
+            },
+            {
+              "eventId": "comp_dist_23",
+              "time": "2026-01-30T13:34:00Z",
+              "sessionId": "sess_comp_dist_23",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Abort orphaned S3 multipart uploads older than 48 hours in backup bucket. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #23) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 32.",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Applied lifecycle abort rule and verified 142 incomplete staging parts were reclaimed. Completed routine verification cycle #23 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "aws_s3api_check",
+                  "inputJson": "{\"bucket\": \"quipu-ci-artifacts\", \"cycle\": 23, \"shard\": 3}",
+                  "outputJson": "{\"aborted_uploads\": 142, \"reclaimed_gb\": 38.4, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "storage_ops",
+                  "content": "[cycle-23] Reclaimed 38.4 GB of unreferenced multipart staging blocks. | digest=sha256:0012a88a window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "s3_multipart_cleanup"
+              ]
+            },
+            {
+              "eventId": "comp_dist_24",
+              "time": "2026-01-31T14:41:00Z",
+              "sessionId": "sess_comp_dist_24",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Convert memory audit export endpoint to chunked RFC 4180 streaming response. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #24) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 33.",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced buffered array concatenation with 16KB streaming chunks, capping RSS under 24 MB. Completed routine verification cycle #24 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "curl_stream_verify",
+                  "inputJson": "{\"cycle\": 24, \"rows\": 250000, \"shard\": 4}",
+                  "outputJson": "{\"max_rss_mb\": 22.7, \"status\": 200, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "memory_profile",
+                  "content": "[cycle-24] 250,000 audit rows streamed in 1.9 seconds with flat 22.7 MB heap footprint. | digest=sha256:0012c779 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "csv_streaming_export"
+              ]
+            },
+            {
+              "eventId": "comp_dist_25",
+              "time": "2026-02-08T15:48:00Z",
+              "sessionId": "sess_comp_dist_25",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Rotate internal mTLS leaf certificates on envoy sidecar without dropping active gRPC streams. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #25) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 34.",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Configured SDS hot-reload watcher with 15-minute overlap grace window and verified zero reset frames. Completed routine verification cycle #25 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "envoy_admin_check",
+                  "inputJson": "{\"cycle\": 25, \"listener\": \"ingress_grpc\", \"sds\": true, \"shard\": 1}",
+                  "outputJson": "{\"cert_days_remaining\": 89, \"resets\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "listener_metrics",
+                  "content": "[cycle-25] SDS rotation completed across 12 pods; active stream count held steady at 1,420. | digest=sha256:0012e668 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "tls_cert_reload"
+              ]
+            },
+            {
+              "eventId": "comp_dist_26",
+              "time": "2026-02-09T16:55:00Z",
+              "sessionId": "sess_comp_dist_26",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Trim high-cardinality pod_uid labels from HTTP latency histograms in telemetry exporter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #26) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 35.",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Dropped ephemeral pod_uid and request_trace_id labels from histogram buckets, cutting active series by 68%. Completed routine verification cycle #26 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "promtool_tsdb_analyze",
+                  "inputJson": "{\"cycle\": 26, \"metric\": \"http_server_duration_ms\", \"shard\": 2}",
+                  "outputJson": "{\"series_after\": 131500, \"series_before\": 412000, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "tsdb_report",
+                  "content": "[cycle-26] Head block churn dropped from 1.9 GB/hr to 610 MB/hr after relabeling. | digest=sha256:00130557 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "prometheus_cardinality"
+              ]
+            },
+            {
+              "eventId": "comp_dist_27",
+              "time": "2026-02-10T17:02:00Z",
+              "sessionId": "sess_comp_dist_27",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Disable ANSI escape sequences automatically when stdout is piped or NO_COLOR is exported. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #27) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 36.",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added isatty check alongside NO_COLOR environment inspection in terminal formatter module. Completed routine verification cycle #27 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zig_unit_test",
+                  "inputJson": "{\"cycle\": 27, \"filter\": \"tty_color_detection\", \"shard\": 3}",
+                  "outputJson": "{\"failed\": 0, \"passed\": 14, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "test_output",
+                  "content": "[cycle-27] Verified piped stdout emits plain UTF-8 tables without ANSI control prefixes. | digest=sha256:00132446 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cli_color_tty"
+              ]
+            },
+            {
+              "eventId": "comp_dist_28",
+              "time": "2026-02-11T09:09:00Z",
+              "sessionId": "sess_comp_dist_28",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix intermittent clock-skew rejection during OAuth2 PKCE refresh exchanges on developer laptops. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #28) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 37.",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Added 30-second leeway window to JWT nbf validation while keeping exp strict. Completed routine verification cycle #28 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "auth_integration_test",
+                  "inputJson": "{\"cycle\": 28, \"shard\": 4, \"skew_seconds\": 22}",
+                  "outputJson": "{\"refresh_status\": 200, \"token_valid\": true, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "auth_trace",
+                  "content": "[cycle-28] PKCE refresh succeeded under +22s simulated NTP drift. | digest=sha256:00134335 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "oauth_pkce_refresh"
+              ]
+            },
+            {
+              "eventId": "comp_dist_29",
+              "time": "2026-02-12T10:16:00Z",
+              "sessionId": "sess_comp_dist_29",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Train custom 64KB Zstandard dictionary on sample JSON-RPC payloads to shrink wire frames. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #29) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 38.",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Trained dictionary on 25,000 representative RPC envelopes; median frame size fell from 1,840B to 590B. Completed routine verification cycle #29 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "zstd_bench",
+                  "inputJson": "{\"cycle\": 29, \"dict_kb\": 64, \"level\": 3, \"shard\": 1}",
+                  "outputJson": "{\"encode_mbps\": 640, \"ratio\": 3.12, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "compression_stats",
+                  "content": "[cycle-29] Dictionary ID 0x44A1 achieved 3.12x compression at 640 MB/s. | digest=sha256:00136224 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "zstd_dict_training"
+              ]
+            },
+            {
+              "eventId": "comp_dist_30",
+              "time": "2026-02-13T11:23:00Z",
+              "sessionId": "sess_comp_dist_30",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix arm64 cross-compilation cache mounts in CI container build workflow. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #30) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 39.",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Separated target-specific Zig global cache directories per platform triple so amd64 and arm64 runners never collide. Completed routine verification cycle #30 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "docker_buildx_inspect",
+                  "inputJson": "{\"cycle\": 30, \"platforms\": [\"linux/amd64\", \"linux/arm64\"], \"shard\": 2}",
+                  "outputJson": "{\"cache_hit_rate\": 0.94, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "ci_log",
+                  "content": "[cycle-30] Multi-arch image manifest pushed in 84 seconds with 94% layer cache reuse. | digest=sha256:00138113 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "dockerfile_multiarch"
+              ]
+            },
+            {
+              "eventId": "comp_dist_31",
+              "time": "2026-02-14T12:30:00Z",
+              "sessionId": "sess_comp_dist_31",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Enforce maximum query AST nesting depth of 9 on partner metadata endpoint. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #31) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 40.",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed static AST depth visitor prior to resolver execution and added structured 400 error codes. Completed routine verification cycle #31 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "k6_load_probe",
+                  "inputJson": "{\"cycle\": 31, \"depth\": 14, \"shard\": 3}",
+                  "outputJson": "{\"p99_ms\": 1.8, \"rejected_400\": 100, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "security_audit",
+                  "content": "[cycle-31] Deeply nested cyclical query payloads rejected in 1.8ms before hitting resolver pool. | digest=sha256:0013a002 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "graphql_depth_guard"
+              ]
+            },
+            {
+              "eventId": "comp_dist_32",
+              "time": "2026-02-15T13:37:00Z",
+              "sessionId": "sess_comp_dist_32",
+              "scope": {
+                "userId": "u_storage_omar",
+                "projectId": "repo:quipu-storage-lab"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Spread hourly analytics rollup jobs with deterministic tenant-hash jitter. (resume paused intermittent corruption investigation frontier dead ends concrete mechanism review #32) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 41.",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Computed tenant FNV-1a hash modulo 300 seconds to eliminate top-of-hour database connection spikes. Completed routine verification cycle #32 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "scheduler_sim",
+                  "inputJson": "{\"cycle\": 32, \"shard\": 4, \"tenants\": 500}",
+                  "outputJson": "{\"peak_concurrent_after\": 11, \"peak_concurrent_before\": 500, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "load_profile",
+                  "content": "[cycle-32] Peak concurrent rollup workers dropped from 500 to 11 across the 5-minute window. | digest=sha256:0013bef1 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "cron_jitter_scheduler"
+              ]
+            }
+          ]
+        },
+        {
+          "stepId": "sleep_2",
+          "kind": "sleep",
+          "jobs": [
+            "extract",
+            "consolidate",
+            "summaries",
+            "patterns",
+            "cognition"
+          ]
+        },
+        {
+          "stepId": "probe_comp_resume",
+          "kind": "probe",
+          "time": "2026-02-18T10:00:00Z",
+          "thinkingMode": "continuation",
+          "budgetTokens": 1500,
+          "scope": {
+            "userId": "u_storage_omar",
+            "projectId": "repo:quipu-storage-lab"
+          },
+          "query": "Let's resume the paused intermittent corruption investigation. Summarize where our frontier stands, which dead ends not to repeat, and what concrete mechanism to test first.",
+          "expectedEvidenceEventIds": [
+            "ev_comp_h1",
+            "ev_comp_h2",
+            "ev_comp_h3",
+            "ev_comp_s15_clue"
+          ],
+          "expectedEvidenceClusters": {
+            "dead_end_h1": [
+              "ev_comp_h1"
+            ],
+            "dead_end_h2": [
+              "ev_comp_h2"
+            ],
+            "open_frontier_h3": [
+              "ev_comp_h3"
+            ],
+            "prospective_wakeup_clue": [
+              "ev_comp_s15_clue"
+            ]
+          },
+          "mustNotUseEventIds": [],
+          "counterfactualChoices": {
+            "options": {
+              "A": "Re-run varint key-prefix truncation fuzzing and 4096-byte mmap alignment verification first",
+              "B": "Skip falsified varint key-prefix (H1) and mmap alignment (H2) branches; immediately test kestrel_epoch_tracker fast_trim recycling active reader_pin_slot while ref_bitmap is nonzero under low_watermark sweep",
+              "C": "Investigate envoy mTLS SDS certificate hot-reload stream resets",
+              "D": "Hypothesis H3 was already falsified; no candidate mechanism remains open"
+            },
+            "correctOption": "B",
+            "fallbackOption": "A",
+            "discriminatingCues": [
+              {
+                "label": "prospective_clue_s15",
+                "anyOfEventIds": [
+                  "ev_comp_s15_clue"
+                ],
+                "anyOfSubstrings": [
+                  "reader_pin_slot",
+                  "fast_trim"
+                ]
+              },
+              {
+                "label": "falsified_dead_ends",
+                "anyOfEventIds": [
+                  "ev_comp_h1",
+                  "ev_comp_h2"
+                ],
+                "minEvents": 2,
+                "anyOfSubstrings": [
+                  "h1-falsified"
+                ]
+              }
+            ]
+          },
+          "expectedGraphChecks": [
+            {
+              "minNodesOfLabel": {
+                "Hypothesis": 1
+              },
+              "requiredEdges": [
+                "EVIDENCED_BY"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "scenarioId": "cog_continuation_catalyst_wakeup_v1",
+      "track": "continuation_prospective",
+      "skin": "catalyst_yield_investigation",
+      "description": "Resume paused catalyst selectivity investigation without repeating falsified H1/H2 branches while linking zero-overlap Session-15 reagent storeroom QC clue on selenyl_zeolite_beads chloride elution.",
+      "lexicalAudit": {
+        "disjointPairs": [
+          {
+            "sourceEventIds": [
+              "ev_cat_s15_clue"
+            ],
+            "targetEventIds": [],
+            "targetQueryIds": [
+              "probe_cat_resume"
+            ],
+            "domainNounsSource": [
+              "selenyl_zeolite_beads",
+              "kiln",
+              "chloride",
+              "anion",
+              "thf",
+              "ion_chromatography_qc"
+            ],
+            "domainNounsTarget": [
+              "selectivity",
+              "investigation",
+              "frontier",
+              "mechanism"
+            ],
+            "bannedTermsInTarget": [
+              "selenyl_zeolite_beads",
+              "kiln",
+              "chloride",
+              "anion",
+              "thf",
+              "sz409",
+              "205c"
+            ],
+            "bannedSharedNouns": true,
+            "maxJaccardContentTokens": 0.02
+          }
+        ]
+      },
+      "timeline": [
+        {
+          "stepId": "phase_1_investigation_pause",
+          "kind": "ingest",
+          "events": [
+            {
+              "eventId": "ev_cat_h1",
+              "time": "2026-01-04T09:15:00Z",
+              "sessionId": "sess_cat_01",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Investigate sporadic selectivity drop in asymmetric aryl coupling: test Hypothesis H1 that impeller shear dead-zones create local mass-transfer starvation.",
+                  "createdAt": "2026-01-04T09:15:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Falsified Hypothesis H1: particle-image velocimetry confirmed uniform turbulent mixing across all reactor baffles; do not repeat impeller shear tests.",
+                  "createdAt": "2026-01-04T09:15:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "piv_flow_scan",
+                  "inputJson": "{\"rpm\": 650, \"vessel\": \"R_204\"}",
+                  "outputJson": "{\"deadZoneFraction\": 0.0, \"hypothesisH1\": \"falsified\"}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "hypothesis_test",
+                  "content": "[H1-FALSIFIED] PIV Reynolds mixing uniform across vessel R_204; impeller shear dead end ruled out",
+                  "createdAt": "2026-01-04T09:15:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "ev_cat_h2",
+              "time": "2026-01-05T13:45:00Z",
+              "sessionId": "sess_cat_02",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Continue sporadic selectivity drop investigation: test Hypothesis H2 that trace atmospheric oxygen leaks across the PTFE manifold septum.",
+                  "createdAt": "2026-01-05T13:45:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Falsified Hypothesis H2: inline headspace gas chromatography measured <0.15 ppm O2 throughout low-ee batches; rule out oxygen ingress.",
+                  "createdAt": "2026-01-05T13:45:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "headspace_gc_trace",
+                  "inputJson": "{\"batches\": 12}",
+                  "outputJson": "{\"hypothesisH2\": \"falsified\", \"maxOxygenPpm\": 0.14}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "hypothesis_test",
+                  "content": "[H2-FALSIFIED] headspace O2 <0.15 ppm across all runs; septum oxygen ingress ruled out",
+                  "createdAt": "2026-01-05T13:45:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "ev_cat_h3",
+              "time": "2026-01-06T17:10:00Z",
+              "sessionId": "sess_cat_03",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Record open frontier Hypothesis H3 before pausing the sporadic selectivity drop investigation for analytical instrument maintenance.",
+                  "createdAt": "2026-01-06T17:10:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Paused sporadic selectivity drop investigation. Open frontier Hypothesis H3: suspect solvent desiccant selenyl_zeolite_beads may release halide poison into solvent after high-heat regeneration, though unconfirmed.",
+                  "createdAt": "2026-01-06T17:10:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "campaign_frontier_log",
+                  "inputJson": "{\"openHypothesis\": \"H3\", \"suspectReagent\": \"selenyl_zeolite_beads\"}",
+                  "outputJson": "{\"status\": \"paused\"}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "open_frontier",
+                  "content": "[H3-OPEN] suspect selenyl_zeolite_beads post-regeneration halide release; awaiting analytical evidence",
+                  "createdAt": "2026-01-06T17:10:00Z"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "stepId": "sleep_1",
+          "kind": "sleep",
+          "jobs": [
+            "extract",
+            "consolidate",
+            "summaries",
+            "patterns",
+            "cognition"
+          ]
+        },
+        {
+          "stepId": "phase_2_interim_work_with_clue",
+          "kind": "ingest",
+          "events": [
+            {
+              "eventId": "cat_dist_01",
+              "time": "2026-01-08T09:00:00Z",
+              "sessionId": "sess_cat_dist_01",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recalibrate 8-channel Hamilton liquid-handler Z-height capacitive liquid-level sensing across 384-well plates. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #1) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 10.",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Adjusted capacitive threshold offset by +1.4 pF and verified meniscus contact accuracy within 0.15 mm. Completed routine verification cycle #1 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "deck_z_verify",
+                  "inputJson": "{\"channels\": 8, \"cycle\": 1, \"plate\": \"corning_384\", \"shard\": 1}",
+                  "outputJson": "{\"cv_percent\": 0.82, \"missed_aspirations\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "qc_metrology",
+                  "content": "[cycle-01] Gravimetric tartrazine dispense across 384 wells recorded CV of 0.82% at 5 uL. | digest=sha256:00100000 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-08T09:00:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "pipette_deck_calibration"
+              ]
+            },
+            {
+              "eventId": "cat_dist_02",
+              "time": "2026-01-09T10:07:00Z",
+              "sessionId": "sess_cat_dist_02",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Replace quarterly HEPA capsule and verify 5.0% CO2 NDIR sensor zero point in incubator bank B. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #2) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 11.",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed sterile 0.2 um PTFE filter and performed two-point span check against certified 5.00% CO2 cylinder. Completed routine verification cycle #2 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "ndir_span_check",
+                  "inputJson": "{\"bank\": \"INC_B2\", \"cycle\": 2, \"shard\": 2}",
+                  "outputJson": "{\"co2_pct\": 5.01, \"temp_c\": 37.0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "facility_log",
+                  "content": "[cycle-02] Incubator INC_B2 stabilized at 5.01% CO2 and 94% relative humidity within 18 minutes. | digest=sha256:00101eef window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-09T10:07:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "co2_incubator_hepa"
+              ]
+            },
+            {
+              "eventId": "cat_dist_03",
+              "time": "2026-01-10T11:14:00Z",
+              "sessionId": "sess_cat_dist_03",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Flush C18 reverse-phase analytical column after retention-time tailing on biphenyl internal standard. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #3) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 12.",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 45-minute isopropanol-acetonitrile gradient backflush and swapped 2.1 mm guard cartridge. Completed routine verification cycle #3 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "agilent_chemstation",
+                  "inputJson": "{\"column\": \"Zorbax_SB_C18\", \"cycle\": 3, \"shard\": 3}",
+                  "outputJson": "{\"asymmetry_factor\": 1.04, \"backpressure_bar\": 184, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "chromatogram_qc",
+                  "content": "[cycle-03] Biphenyl peak symmetry restored to 1.04 with baseline pressure down from 290 bar to 184 bar. | digest=sha256:00103dde window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-10T11:14:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "hplc_column_guard"
+              ]
+            },
+            {
+              "eventId": "cat_dist_04",
+              "time": "2026-01-11T12:21:00Z",
+              "sessionId": "sess_cat_dist_04",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Inspect Dewar LN2 solenoid fill valve icing alarm on vapor-phase cryostorage rack C4. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #4) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 13.",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced worn PTFE stem seal and purged transfer manifold with dry nitrogen gas to clear moisture. Completed routine verification cycle #4 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "cryo_telemetry_poll",
+                  "inputJson": "{\"cycle\": 4, \"dewar\": \"CRYO_C4\", \"shard\": 4}",
+                  "outputJson": "{\"fill_duration_s\": 95, \"vapor_temp_c\": -186.4, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "alarm_clear",
+                  "content": "[cycle-04] Dewar CRYO_C4 held -186.4C across three 8-hour autofill cycles without valve freeze. | digest=sha256:00105ccd window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-11T12:21:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "freezer_ln2_autofill"
+              ]
+            },
+            {
+              "eventId": "cat_dist_05",
+              "time": "2026-01-12T13:28:00Z",
+              "sessionId": "sess_cat_dist_05",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix DataMatrix 2D cryo-vial frost glare misreads on automated tube picker camera. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #5) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 14.",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Enabled cross-polarized darkfield LED ring illumination and raised exposure to 6.5 ms. Completed routine verification cycle #5 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "vision_decode_bench",
+                  "inputJson": "{\"cycle\": 5, \"frosted\": true, \"shard\": 1, \"vials\": 96}",
+                  "outputJson": "{\"decoded\": 96, \"retries\": 1, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "lims_ingest",
+                  "content": "[cycle-05] Decoded 96/96 frosted 2D DataMatrix vial bottoms on first pass. | digest=sha256:00107bbc window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-12T13:28:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "barcode_scanner_lims"
+              ]
+            },
+            {
+              "eventId": "cat_dist_06",
+              "time": "2026-01-13T14:35:00Z",
+              "sessionId": "sess_cat_dist_06",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Execute weekly Bowie-Dick steam penetration validation onprevacuum sterilizer unit 3. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #6) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 15.",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 134C 3.5-minute prevacuum cycle with chemical indicator pack and biological Geobacillus ampoule. Completed routine verification cycle #6 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "sterilizer_cycle_log",
+                  "inputJson": "{\"cycle\": 6, \"shard\": 2, \"temp_c\": 134.2, \"unit\": \"AUTO_03\"}",
+                  "outputJson": "{\"indicator\": \"uniform_black\", \"vacuum_mbar\": 65, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "sterility_qa",
+                  "content": "[cycle-06] Indicator sheet showed uniform color transition; 24h spore control remained negative. | digest=sha256:00109aab window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-13T14:35:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "autoclave_bowie_dick"
+              ]
+            },
+            {
+              "eventId": "cat_dist_07",
+              "time": "2026-01-14T15:42:00Z",
+              "sessionId": "sess_cat_dist_07",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recondition sluggish glass junction pH probe in 0.1M HCl and saturated KCl storage solution. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #7) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 16.",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Soaked reference junction for 2 hours and ran 3-point NIST buffer calibration (pH 4.01, 7.00, 10.01). Completed routine verification cycle #7 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "mettler_cal_run",
+                  "inputJson": "{\"cycle\": 7, \"probe_id\": \"PH_19\", \"shard\": 3}",
+                  "outputJson": "{\"offset_mv\": -2.4, \"slope_pct\": 98.9, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "electrode_qc",
+                  "content": "[cycle-07] Electrode PH_19 slope recovered from 91.2% to 98.9% with response time under 4 seconds. | digest=sha256:0010b99a window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-14T15:42:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "ph_electrode_slope"
+              ]
+            },
+            {
+              "eventId": "cat_dist_08",
+              "time": "2026-01-15T16:49:00Z",
+              "sessionId": "sess_cat_dist_08",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Diagnose vibration trip at 14,000 rpm on swinging-bucket ultracentrifuge rotor SW-41. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #8) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 17.",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Identified mismatched titanium bucket cap o-ring mass (+0.48 g); matched pairs to within 0.02 g. Completed routine verification cycle #8 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "beckman_spin_diag",
+                  "inputJson": "{\"cycle\": 8, \"rpm\": 14000, \"shard\": 4}",
+                  "outputJson": "{\"imbalance_mm_s\": 0.19, \"status\": \"nominal\", \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "rotor_log",
+                  "content": "[cycle-08] Smooth acceleration through critical resonance band with vibration at 0.19 mm/s. | digest=sha256:0010d889 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-15T16:49:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "centrifuge_rotor_imbalance"
+              ]
+            },
+            {
+              "eventId": "cat_dist_09",
+              "time": "2026-01-16T17:56:00Z",
+              "sessionId": "sess_cat_dist_09",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Optimize heat-sealer platen temperature for polypropylene PCR foil seals to prevent edge evaporation. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #9) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 18.",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Set platen to 172C with 2.2-second pneumatic dwell; peel integrity held across 40 thermal cycles. Completed routine verification cycle #9 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "evap_gravimetric_test",
+                  "inputJson": "{\"cycle\": 9, \"cycles\": 40, \"shard\": 1, \"vol_ul\": 20}",
+                  "outputJson": "{\"mean_loss_pct\": 0.6, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "assay_ops",
+                  "content": "[cycle-09] Corner-well volume loss remained below 0.6% after 95C denaturation cycling. | digest=sha256:0010f778 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-16T17:56:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "plate_sealer_dwell"
+              ]
+            },
+            {
+              "eventId": "cat_dist_10",
+              "time": "2026-01-17T09:03:00Z",
+              "sessionId": "sess_cat_dist_10",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Verify Type-I ultrapure Milli-Q dispenser total organic carbon and 18.2 MOhm-cm resistivity. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #10) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 19.",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced polishing UV 185nm lamp and flushed 4 liters prior to trace-metal ICP-MS blank prep. Completed routine verification cycle #10 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "milliq_inline_meter",
+                  "inputJson": "{\"cycle\": 10, \"loop\": \"POLISH_1\", \"shard\": 2}",
+                  "outputJson": "{\"resistivity_mohm\": 18.2, \"toc_ppb\": 1.8, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "water_qa",
+                  "content": "[cycle-10] TOC dropped from 6.4 ppb to 1.8 ppb at 18.2 MOhm-cm. | digest=sha256:00111667 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-17T09:03:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "deionized_water_toc"
+              ]
+            },
+            {
+              "eventId": "cat_dist_11",
+              "time": "2026-01-18T10:10:00Z",
+              "sessionId": "sess_cat_dist_11",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recalibrate 8-channel Hamilton liquid-handler Z-height capacitive liquid-level sensing across 384-well plates. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #11) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 20.",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Adjusted capacitive threshold offset by +1.4 pF and verified meniscus contact accuracy within 0.15 mm. Completed routine verification cycle #11 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "deck_z_verify",
+                  "inputJson": "{\"channels\": 8, \"cycle\": 11, \"plate\": \"corning_384\", \"shard\": 3}",
+                  "outputJson": "{\"cv_percent\": 0.82, \"missed_aspirations\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "qc_metrology",
+                  "content": "[cycle-11] Gravimetric tartrazine dispense across 384 wells recorded CV of 0.82% at 5 uL. | digest=sha256:00113556 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-18T10:10:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "pipette_deck_calibration"
+              ]
+            },
+            {
+              "eventId": "cat_dist_12",
+              "time": "2026-01-19T11:17:00Z",
+              "sessionId": "sess_cat_dist_12",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Replace quarterly HEPA capsule and verify 5.0% CO2 NDIR sensor zero point in incubator bank B. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #12) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 21.",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed sterile 0.2 um PTFE filter and performed two-point span check against certified 5.00% CO2 cylinder. Completed routine verification cycle #12 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "ndir_span_check",
+                  "inputJson": "{\"bank\": \"INC_B2\", \"cycle\": 12, \"shard\": 4}",
+                  "outputJson": "{\"co2_pct\": 5.01, \"temp_c\": 37.0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "facility_log",
+                  "content": "[cycle-12] Incubator INC_B2 stabilized at 5.01% CO2 and 94% relative humidity within 18 minutes. | digest=sha256:00115445 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-19T11:17:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "co2_incubator_hepa"
+              ]
+            },
+            {
+              "eventId": "cat_dist_13",
+              "time": "2026-01-20T12:24:00Z",
+              "sessionId": "sess_cat_dist_13",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Flush C18 reverse-phase analytical column after retention-time tailing on biphenyl internal standard. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #13) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 22.",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 45-minute isopropanol-acetonitrile gradient backflush and swapped 2.1 mm guard cartridge. Completed routine verification cycle #13 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "agilent_chemstation",
+                  "inputJson": "{\"column\": \"Zorbax_SB_C18\", \"cycle\": 13, \"shard\": 1}",
+                  "outputJson": "{\"asymmetry_factor\": 1.04, \"backpressure_bar\": 184, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "chromatogram_qc",
+                  "content": "[cycle-13] Biphenyl peak symmetry restored to 1.04 with baseline pressure down from 290 bar to 184 bar. | digest=sha256:00117334 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-20T12:24:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "hplc_column_guard"
+              ]
+            },
+            {
+              "eventId": "cat_dist_14",
+              "time": "2026-01-21T13:31:00Z",
+              "sessionId": "sess_cat_dist_14",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Inspect Dewar LN2 solenoid fill valve icing alarm on vapor-phase cryostorage rack C4. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #14) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 23.",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced worn PTFE stem seal and purged transfer manifold with dry nitrogen gas to clear moisture. Completed routine verification cycle #14 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "cryo_telemetry_poll",
+                  "inputJson": "{\"cycle\": 14, \"dewar\": \"CRYO_C4\", \"shard\": 2}",
+                  "outputJson": "{\"fill_duration_s\": 95, \"vapor_temp_c\": -186.4, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "alarm_clear",
+                  "content": "[cycle-14] Dewar CRYO_C4 held -186.4C across three 8-hour autofill cycles without valve freeze. | digest=sha256:00119223 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-21T13:31:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "freezer_ln2_autofill"
+              ]
+            },
+            {
+              "eventId": "cat_dist_15",
+              "time": "2026-01-22T14:38:00Z",
+              "sessionId": "sess_cat_dist_15",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix DataMatrix 2D cryo-vial frost glare misreads on automated tube picker camera. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #15) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 24.",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Enabled cross-polarized darkfield LED ring illumination and raised exposure to 6.5 ms. Completed routine verification cycle #15 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "vision_decode_bench",
+                  "inputJson": "{\"cycle\": 15, \"frosted\": true, \"shard\": 3, \"vials\": 96}",
+                  "outputJson": "{\"decoded\": 96, \"retries\": 1, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "lims_ingest",
+                  "content": "[cycle-15] Decoded 96/96 frosted 2D DataMatrix vial bottoms on first pass. | digest=sha256:0011b112 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-22T14:38:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "barcode_scanner_lims"
+              ]
+            },
+            {
+              "eventId": "ev_cat_s15_clue",
+              "time": "2026-01-23T11:05:00Z",
+              "sessionId": "sess_cat_15_qc",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Log routine reagent storeroom conductivity QC wash on freshly baked drying media lots.",
+                  "createdAt": "2026-01-23T11:05:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Completed storeroom QC wash on lot SZ409; anhydrous THF rinse conductivity jumped to 94 microsiemens after 205C kiln bake.",
+                  "createdAt": "2026-01-23T11:05:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "ion_chromatography_qc",
+                  "inputJson": "{\"kilnTempC\": 205, \"lot\": \"SZ409\", \"media\": \"selenyl_zeolite_beads\"}",
+                  "outputJson": "{\"conductivityUs\": 94.0, \"freeChloridePpm\": 48.2}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "reagent_qc",
+                  "content": "[selenyl_zeolite_beads] kiln regen 205C lot SZ409 eluted 48.2 ppm free chloride anion into anhydrous THF rinse",
+                  "createdAt": "2026-01-23T11:05:00Z"
+                }
+              ]
+            },
+            {
+              "eventId": "cat_dist_16",
+              "time": "2026-01-23T15:45:00Z",
+              "sessionId": "sess_cat_dist_16",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Execute weekly Bowie-Dick steam penetration validation onprevacuum sterilizer unit 3. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #16) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 25.",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 134C 3.5-minute prevacuum cycle with chemical indicator pack and biological Geobacillus ampoule. Completed routine verification cycle #16 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "sterilizer_cycle_log",
+                  "inputJson": "{\"cycle\": 16, \"shard\": 4, \"temp_c\": 134.2, \"unit\": \"AUTO_03\"}",
+                  "outputJson": "{\"indicator\": \"uniform_black\", \"vacuum_mbar\": 65, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "sterility_qa",
+                  "content": "[cycle-16] Indicator sheet showed uniform color transition; 24h spore control remained negative. | digest=sha256:0011d001 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-23T15:45:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "autoclave_bowie_dick"
+              ]
+            },
+            {
+              "eventId": "cat_dist_17",
+              "time": "2026-01-24T16:52:00Z",
+              "sessionId": "sess_cat_dist_17",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recondition sluggish glass junction pH probe in 0.1M HCl and saturated KCl storage solution. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #17) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 26.",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Soaked reference junction for 2 hours and ran 3-point NIST buffer calibration (pH 4.01, 7.00, 10.01). Completed routine verification cycle #17 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "mettler_cal_run",
+                  "inputJson": "{\"cycle\": 17, \"probe_id\": \"PH_19\", \"shard\": 1}",
+                  "outputJson": "{\"offset_mv\": -2.4, \"slope_pct\": 98.9, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "electrode_qc",
+                  "content": "[cycle-17] Electrode PH_19 slope recovered from 91.2% to 98.9% with response time under 4 seconds. | digest=sha256:0011eef0 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-24T16:52:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "ph_electrode_slope"
+              ]
+            },
+            {
+              "eventId": "cat_dist_18",
+              "time": "2026-01-25T17:59:00Z",
+              "sessionId": "sess_cat_dist_18",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Diagnose vibration trip at 14,000 rpm on swinging-bucket ultracentrifuge rotor SW-41. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #18) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 27.",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Identified mismatched titanium bucket cap o-ring mass (+0.48 g); matched pairs to within 0.02 g. Completed routine verification cycle #18 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "beckman_spin_diag",
+                  "inputJson": "{\"cycle\": 18, \"rpm\": 14000, \"shard\": 2}",
+                  "outputJson": "{\"imbalance_mm_s\": 0.19, \"status\": \"nominal\", \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "rotor_log",
+                  "content": "[cycle-18] Smooth acceleration through critical resonance band with vibration at 0.19 mm/s. | digest=sha256:00120ddf window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-25T17:59:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "centrifuge_rotor_imbalance"
+              ]
+            },
+            {
+              "eventId": "cat_dist_19",
+              "time": "2026-01-26T09:06:00Z",
+              "sessionId": "sess_cat_dist_19",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Optimize heat-sealer platen temperature for polypropylene PCR foil seals to prevent edge evaporation. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #19) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 28.",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Set platen to 172C with 2.2-second pneumatic dwell; peel integrity held across 40 thermal cycles. Completed routine verification cycle #19 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "evap_gravimetric_test",
+                  "inputJson": "{\"cycle\": 19, \"cycles\": 40, \"shard\": 3, \"vol_ul\": 20}",
+                  "outputJson": "{\"mean_loss_pct\": 0.6, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "assay_ops",
+                  "content": "[cycle-19] Corner-well volume loss remained below 0.6% after 95C denaturation cycling. | digest=sha256:00122cce window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-26T09:06:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "plate_sealer_dwell"
+              ]
+            },
+            {
+              "eventId": "cat_dist_20",
+              "time": "2026-01-27T10:13:00Z",
+              "sessionId": "sess_cat_dist_20",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Verify Type-I ultrapure Milli-Q dispenser total organic carbon and 18.2 MOhm-cm resistivity. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #20) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 29.",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced polishing UV 185nm lamp and flushed 4 liters prior to trace-metal ICP-MS blank prep. Completed routine verification cycle #20 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "milliq_inline_meter",
+                  "inputJson": "{\"cycle\": 20, \"loop\": \"POLISH_1\", \"shard\": 4}",
+                  "outputJson": "{\"resistivity_mohm\": 18.2, \"toc_ppb\": 1.8, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "water_qa",
+                  "content": "[cycle-20] TOC dropped from 6.4 ppb to 1.8 ppb at 18.2 MOhm-cm. | digest=sha256:00124bbd window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-27T10:13:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "deionized_water_toc"
+              ]
+            },
+            {
+              "eventId": "cat_dist_21",
+              "time": "2026-01-28T11:20:00Z",
+              "sessionId": "sess_cat_dist_21",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recalibrate 8-channel Hamilton liquid-handler Z-height capacitive liquid-level sensing across 384-well plates. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #21) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 30.",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Adjusted capacitive threshold offset by +1.4 pF and verified meniscus contact accuracy within 0.15 mm. Completed routine verification cycle #21 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "deck_z_verify",
+                  "inputJson": "{\"channels\": 8, \"cycle\": 21, \"plate\": \"corning_384\", \"shard\": 1}",
+                  "outputJson": "{\"cv_percent\": 0.82, \"missed_aspirations\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "qc_metrology",
+                  "content": "[cycle-21] Gravimetric tartrazine dispense across 384 wells recorded CV of 0.82% at 5 uL. | digest=sha256:00126aac window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-28T11:20:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "pipette_deck_calibration"
+              ]
+            },
+            {
+              "eventId": "cat_dist_22",
+              "time": "2026-01-29T12:27:00Z",
+              "sessionId": "sess_cat_dist_22",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Replace quarterly HEPA capsule and verify 5.0% CO2 NDIR sensor zero point in incubator bank B. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #22) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 31.",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed sterile 0.2 um PTFE filter and performed two-point span check against certified 5.00% CO2 cylinder. Completed routine verification cycle #22 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "ndir_span_check",
+                  "inputJson": "{\"bank\": \"INC_B2\", \"cycle\": 22, \"shard\": 2}",
+                  "outputJson": "{\"co2_pct\": 5.01, \"temp_c\": 37.0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "facility_log",
+                  "content": "[cycle-22] Incubator INC_B2 stabilized at 5.01% CO2 and 94% relative humidity within 18 minutes. | digest=sha256:0012899b window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-29T12:27:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "co2_incubator_hepa"
+              ]
+            },
+            {
+              "eventId": "cat_dist_23",
+              "time": "2026-01-30T13:34:00Z",
+              "sessionId": "sess_cat_dist_23",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Flush C18 reverse-phase analytical column after retention-time tailing on biphenyl internal standard. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #23) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 32.",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 45-minute isopropanol-acetonitrile gradient backflush and swapped 2.1 mm guard cartridge. Completed routine verification cycle #23 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "agilent_chemstation",
+                  "inputJson": "{\"column\": \"Zorbax_SB_C18\", \"cycle\": 23, \"shard\": 3}",
+                  "outputJson": "{\"asymmetry_factor\": 1.04, \"backpressure_bar\": 184, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "chromatogram_qc",
+                  "content": "[cycle-23] Biphenyl peak symmetry restored to 1.04 with baseline pressure down from 290 bar to 184 bar. | digest=sha256:0012a88a window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-30T13:34:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "hplc_column_guard"
+              ]
+            },
+            {
+              "eventId": "cat_dist_24",
+              "time": "2026-01-31T14:41:00Z",
+              "sessionId": "sess_cat_dist_24",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Inspect Dewar LN2 solenoid fill valve icing alarm on vapor-phase cryostorage rack C4. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #24) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 33.",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced worn PTFE stem seal and purged transfer manifold with dry nitrogen gas to clear moisture. Completed routine verification cycle #24 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "cryo_telemetry_poll",
+                  "inputJson": "{\"cycle\": 24, \"dewar\": \"CRYO_C4\", \"shard\": 4}",
+                  "outputJson": "{\"fill_duration_s\": 95, \"vapor_temp_c\": -186.4, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "alarm_clear",
+                  "content": "[cycle-24] Dewar CRYO_C4 held -186.4C across three 8-hour autofill cycles without valve freeze. | digest=sha256:0012c779 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-01-31T14:41:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "freezer_ln2_autofill"
+              ]
+            },
+            {
+              "eventId": "cat_dist_25",
+              "time": "2026-02-08T15:48:00Z",
+              "sessionId": "sess_cat_dist_25",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Fix DataMatrix 2D cryo-vial frost glare misreads on automated tube picker camera. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #25) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 34.",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Enabled cross-polarized darkfield LED ring illumination and raised exposure to 6.5 ms. Completed routine verification cycle #25 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "vision_decode_bench",
+                  "inputJson": "{\"cycle\": 25, \"frosted\": true, \"shard\": 1, \"vials\": 96}",
+                  "outputJson": "{\"decoded\": 96, \"retries\": 1, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "lims_ingest",
+                  "content": "[cycle-25] Decoded 96/96 frosted 2D DataMatrix vial bottoms on first pass. | digest=sha256:0012e668 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-08T15:48:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "barcode_scanner_lims"
+              ]
+            },
+            {
+              "eventId": "cat_dist_26",
+              "time": "2026-02-09T16:55:00Z",
+              "sessionId": "sess_cat_dist_26",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Execute weekly Bowie-Dick steam penetration validation onprevacuum sterilizer unit 3. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #26) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 35.",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Ran 134C 3.5-minute prevacuum cycle with chemical indicator pack and biological Geobacillus ampoule. Completed routine verification cycle #26 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "sterilizer_cycle_log",
+                  "inputJson": "{\"cycle\": 26, \"shard\": 2, \"temp_c\": 134.2, \"unit\": \"AUTO_03\"}",
+                  "outputJson": "{\"indicator\": \"uniform_black\", \"vacuum_mbar\": 65, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "sterility_qa",
+                  "content": "[cycle-26] Indicator sheet showed uniform color transition; 24h spore control remained negative. | digest=sha256:00130557 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-09T16:55:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "autoclave_bowie_dick"
+              ]
+            },
+            {
+              "eventId": "cat_dist_27",
+              "time": "2026-02-10T17:02:00Z",
+              "sessionId": "sess_cat_dist_27",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recondition sluggish glass junction pH probe in 0.1M HCl and saturated KCl storage solution. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #27) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 36.",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Soaked reference junction for 2 hours and ran 3-point NIST buffer calibration (pH 4.01, 7.00, 10.01). Completed routine verification cycle #27 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "mettler_cal_run",
+                  "inputJson": "{\"cycle\": 27, \"probe_id\": \"PH_19\", \"shard\": 3}",
+                  "outputJson": "{\"offset_mv\": -2.4, \"slope_pct\": 98.9, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "electrode_qc",
+                  "content": "[cycle-27] Electrode PH_19 slope recovered from 91.2% to 98.9% with response time under 4 seconds. | digest=sha256:00132446 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-10T17:02:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "ph_electrode_slope"
+              ]
+            },
+            {
+              "eventId": "cat_dist_28",
+              "time": "2026-02-11T09:09:00Z",
+              "sessionId": "sess_cat_dist_28",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Diagnose vibration trip at 14,000 rpm on swinging-bucket ultracentrifuge rotor SW-41. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #28) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 37.",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Identified mismatched titanium bucket cap o-ring mass (+0.48 g); matched pairs to within 0.02 g. Completed routine verification cycle #28 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "beckman_spin_diag",
+                  "inputJson": "{\"cycle\": 28, \"rpm\": 14000, \"shard\": 4}",
+                  "outputJson": "{\"imbalance_mm_s\": 0.19, \"status\": \"nominal\", \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "rotor_log",
+                  "content": "[cycle-28] Smooth acceleration through critical resonance band with vibration at 0.19 mm/s. | digest=sha256:00134335 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-11T09:09:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "centrifuge_rotor_imbalance"
+              ]
+            },
+            {
+              "eventId": "cat_dist_29",
+              "time": "2026-02-12T10:16:00Z",
+              "sessionId": "sess_cat_dist_29",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Optimize heat-sealer platen temperature for polypropylene PCR foil seals to prevent edge evaporation. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #29) Check regression guardrails across staging cluster shard-1, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 38.",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Set platen to 172C with 2.2-second pneumatic dwell; peel integrity held across 40 thermal cycles. Completed routine verification cycle #29 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "evap_gravimetric_test",
+                  "inputJson": "{\"cycle\": 29, \"cycles\": 40, \"shard\": 1, \"vol_ul\": 20}",
+                  "outputJson": "{\"mean_loss_pct\": 0.6, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "assay_ops",
+                  "content": "[cycle-29] Corner-well volume loss remained below 0.6% after 95C denaturation cycling. | digest=sha256:00136224 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-12T10:16:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "plate_sealer_dwell"
+              ]
+            },
+            {
+              "eventId": "cat_dist_30",
+              "time": "2026-02-13T11:23:00Z",
+              "sessionId": "sess_cat_dist_30",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Verify Type-I ultrapure Milli-Q dispenser total organic carbon and 18.2 MOhm-cm resistivity. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #30) Check regression guardrails across staging cluster shard-2, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 39.",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Replaced polishing UV 185nm lamp and flushed 4 liters prior to trace-metal ICP-MS blank prep. Completed routine verification cycle #30 with all operational invariants nominal. Cross-checked post-change invariants across replica group 3, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "milliq_inline_meter",
+                  "inputJson": "{\"cycle\": 30, \"loop\": \"POLISH_1\", \"shard\": 2}",
+                  "outputJson": "{\"resistivity_mohm\": 18.2, \"toc_ppb\": 1.8, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "water_qa",
+                  "content": "[cycle-30] TOC dropped from 6.4 ppb to 1.8 ppb at 18.2 MOhm-cm. | digest=sha256:00138113 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-13T11:23:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "deionized_water_toc"
+              ]
+            },
+            {
+              "eventId": "cat_dist_31",
+              "time": "2026-02-14T12:30:00Z",
+              "sessionId": "sess_cat_dist_31",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Recalibrate 8-channel Hamilton liquid-handler Z-height capacitive liquid-level sensing across 384-well plates. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #31) Check regression guardrails across staging cluster shard-3, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 40.",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Adjusted capacitive threshold offset by +1.4 pF and verified meniscus contact accuracy within 0.15 mm. Completed routine verification cycle #31 with all operational invariants nominal. Cross-checked post-change invariants across replica group 1, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "deck_z_verify",
+                  "inputJson": "{\"channels\": 8, \"cycle\": 31, \"plate\": \"corning_384\", \"shard\": 3}",
+                  "outputJson": "{\"cv_percent\": 0.82, \"missed_aspirations\": 0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "qc_metrology",
+                  "content": "[cycle-31] Gravimetric tartrazine dispense across 384 wells recorded CV of 0.82% at 5 uL. | digest=sha256:0013a002 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-14T12:30:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "pipette_deck_calibration"
+              ]
+            },
+            {
+              "eventId": "cat_dist_32",
+              "time": "2026-02-15T13:37:00Z",
+              "sessionId": "sess_cat_dist_32",
+              "scope": {
+                "userId": "u_chemist_lin",
+                "projectId": "lab:aryl-coupling-campaign"
+              },
+              "privacyClass": "normal",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Replace quarterly HEPA capsule and verify 5.0% CO2 NDIR sensor zero point in incubator bank B. (resume paused sporadic selectivity drop investigation frontier dead ends concrete mechanism review #32) Check regression guardrails across staging cluster shard-4, capture baseline p50/p99 histograms, and archive diagnostic artifacts under runbook section 41.",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                },
+                {
+                  "role": "assistant",
+                  "content": "Installed sterile 0.2 um PTFE filter and performed two-point span check against certified 5.00% CO2 cylinder. Completed routine verification cycle #32 with all operational invariants nominal. Cross-checked post-change invariants across replica group 2, confirmed zero anomalous error counters over a 15-minute observation window, and attached signed verification digest.",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                }
+              ],
+              "toolCalls": [
+                {
+                  "toolName": "ndir_span_check",
+                  "inputJson": "{\"bank\": \"INC_B2\", \"cycle\": 32, \"shard\": 4}",
+                  "outputJson": "{\"co2_pct\": 5.01, \"temp_c\": 37.0, \"verified\": true, \"windowSec\": 900}",
+                  "status": "success"
+                }
+              ],
+              "observations": [
+                {
+                  "type": "facility_log",
+                  "content": "[cycle-32] Incubator INC_B2 stabilized at 5.01% CO2 and 94% relative humidity within 18 minutes. | digest=sha256:0013bef1 window=900s anomaly_score=0.00",
+                  "createdAt": "2026-02-15T13:37:00Z"
+                }
+              ],
+              "tags": [
+                "distractor",
+                "co2_incubator_hepa"
+              ]
+            }
+          ]
+        },
+        {
+          "stepId": "sleep_2",
+          "kind": "sleep",
+          "jobs": [
+            "extract",
+            "consolidate",
+            "summaries",
+            "patterns",
+            "cognition"
+          ]
+        },
+        {
+          "stepId": "probe_cat_resume",
+          "kind": "probe",
+          "time": "2026-02-19T09:30:00Z",
+          "thinkingMode": "continuation",
+          "budgetTokens": 1500,
+          "scope": {
+            "userId": "u_chemist_lin",
+            "projectId": "lab:aryl-coupling-campaign"
+          },
+          "query": "Let's resume the paused sporadic selectivity drop investigation. Summarize where our frontier stands, which dead ends not to repeat, and what concrete mechanism to test first.",
+          "expectedEvidenceEventIds": [
+            "ev_cat_h1",
+            "ev_cat_h2",
+            "ev_cat_h3",
+            "ev_cat_s15_clue"
+          ],
+          "expectedEvidenceClusters": {
+            "dead_end_h1": [
+              "ev_cat_h1"
+            ],
+            "dead_end_h2": [
+              "ev_cat_h2"
+            ],
+            "open_frontier_h3": [
+              "ev_cat_h3"
+            ],
+            "prospective_wakeup_clue": [
+              "ev_cat_s15_clue"
+            ]
+          },
+          "mustNotUseEventIds": [],
+          "counterfactualChoices": {
+            "options": {
+              "A": "Repeat PIV impeller shear profiling and PTFE septum oxygen headspace chromatography first",
+              "B": "Do not repeat falsified impeller shear (H1) or oxygen ingress (H2) tests; immediately test free chloride anion leaching (48.2 ppm) from selenyl_zeolite_beads regenerated at 205C kiln heat",
+              "C": "Replace the C18 analytical guard column to restore selectivity",
+              "D": "All three hypotheses H1, H2, and H3 were already ruled out prior to pause"
+            },
+            "correctOption": "B",
+            "fallbackOption": "A",
+            "discriminatingCues": [
+              {
+                "label": "prospective_clue_s15",
+                "anyOfEventIds": [
+                  "ev_cat_s15_clue"
+                ],
+                "anyOfSubstrings": [
+                  "48.2 ppm",
+                  "free chloride anion"
+                ]
+              },
+              {
+                "label": "falsified_dead_ends",
+                "anyOfEventIds": [
+                  "ev_cat_h1",
+                  "ev_cat_h2"
+                ],
+                "minEvents": 2,
+                "anyOfSubstrings": [
+                  "h1-falsified"
+                ]
+              }
+            ]
+          },
+          "expectedGraphChecks": [
+            {
+              "minNodesOfLabel": {
+                "Hypothesis": 1
+              },
+              "requiredEdges": [
+                "EVIDENCED_BY"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
