@@ -137,6 +137,12 @@ class CrucibleArenaState:
         session = self.get_race(race_id)
         return session.next_episode()
 
+    def jump_level(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        race_id = str(payload.get("raceId") or "").strip()
+        target_level = int(payload.get("targetLevel") or 1)
+        session = self.get_race(race_id)
+        return session.jump_to_level(target_level)
+
     def perturb_race(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         race_id = str(payload.get("raceId") or "").strip()
         kind = str(payload.get("kind") or "regime_shift").strip()
@@ -358,6 +364,9 @@ def create_arena_http_server(
                     return
                 if path == "/api/race/next_episode":
                     self._send_json(HTTPStatus.OK, arena_state.next_episode(payload))
+                    return
+                if path == "/api/race/jump_level":
+                    self._send_json(HTTPStatus.OK, arena_state.jump_level(payload))
                     return
                 if path == "/api/race/perturb":
                     self._send_json(HTTPStatus.OK, arena_state.perturb_race(payload))

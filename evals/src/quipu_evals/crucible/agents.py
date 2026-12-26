@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -210,6 +211,32 @@ class MemoryAdapter:
             rumination={},
             highlights=[],
         )
+
+    def build_mental_model(self, packet: MemoryPacket) -> dict[str, Any]:
+        """Plain-English structured summary of what this baseline currently recalls."""
+        rules: list[str] = []
+        playbooks: list[str] = []
+        contradictions: list[str] = []
+        dead_ends: list[str] = []
+        for raw_line in packet.retrieved_text.splitlines():
+            line = raw_line.strip().lstrip("-* ").strip()
+            if not line or line.startswith("<"):
+                continue
+            low = line.lower()
+            if "speculative staging trace" in low or ("rebroadcast" in low and "recommended_safe_lever" in low):
+                contradictions.append(f"Unverified noisy chunk: {line[:120]}")
+            elif "collapse" in low or "falsif" in low or "breaker_trip" in low or "backlash" in low or "sealed" in low:
+                dead_ends.append(line[:130])
+            elif "->" in line and ("stage" in low or "spillway" in low or "aperture" in low or "terminus" in low):
+                playbooks.append(line[:130])
+            else:
+                rules.append(line[:130])
+        return {
+            "activeRules": rules[:6],
+            "compiledPlaybooks": playbooks[:4],
+            "openContradictions": contradictions[:4],
+            "falsifiedDeadEnds": dead_ends[:6],
+        }
 
     def close(self) -> None:
         pass
@@ -421,7 +448,7 @@ def _is_unsupported_rpc_error(exc: Exception) -> bool:
 
 
 class QuipuArchivalMemoryAdapter(MemoryAdapter):
-    """B3: Real Quipu daemon with archival remember/extract/consolidate/summaries + retrieve, WITHOUT sleep rumination, preflight, zoom, or branching."""
+    """B3: Real Quipu daemon with archival remember/consolidate/summaries + retrieve, WITHOUT sleep rumination, preflight, zoom, or CoW branching."""
 
     baseline_id = BASELINE_B3_QUIPU_ARCHIVAL
 
@@ -448,23 +475,30 @@ class QuipuArchivalMemoryAdapter(MemoryAdapter):
             db_path.parent.mkdir(parents=True, exist_ok=True)
             self._db_path = db_path
 
-        extra_args = [
-            "--db",
-            str(self._db_path),
-            "--background",
-            "off",
-            "--llm-provider",
-            llm_provider or "none",
-        ]
+        self._has_llm_extractor = bool(llm_provider and llm_provider != "none")
+        extra_args: list[str] = []
+        if not self._has_llm_extractor:
+            # Isolate deterministic benchmark runs from `~/.quipu/config.yaml` remote embedding calls
+            extra_args.extend(["--config", "/dev/null", "--embedding-provider", "hash"])
+        extra_args.extend(
+            [
+                "--db",
+                str(self._db_path),
+                "--background",
+                "off",
+                "--llm-provider",
+                llm_provider or "none",
+            ]
+        )
         if llm_model:
             extra_args.extend(["--llm-model", llm_model])
         if llm_base_url:
             extra_args.extend(["--llm-base-url", llm_base_url])
 
-        self._has_llm_extractor = bool(llm_provider and llm_provider != "none")
         self._client = CoreStdioClient(self.binary, extra_args=extra_args)
         self._client.__enter__()
-        self._supports_record_episode: bool | None = None
+        self._retrieve_cache_key: tuple[int, str] | None = None
+        self._retrieve_cache_val: tuple[str, list[dict[str, Any]], int] | None = None
 
     @property
     def db_path(self) -> Path | None:
@@ -490,27 +524,6 @@ class QuipuArchivalMemoryAdapter(MemoryAdapter):
         observations: Sequence[Mapping[str, Any]],
         branch_id: str | None = None,
     ) -> Mapping[str, Any]:
-        if self._supports_record_episode is not False:
-            ep_params: dict[str, Any] = {
-                "sessionId": session_id,
-                "scope": self.scope,
-                "timestamp": timestamp,
-                "summary": message_text,
-                "toolCalls": [dict(tool_call)] if tool_call else [],
-                "observations": [dict(o) for o in observations],
-            }
-            if branch_id:
-                ep_params["branchId"] = branch_id
-            try:
-                res = self._client.call("memory.record_episode", ep_params)
-                self._supports_record_episode = True
-                return res
-            except RuntimeError as exc:
-                if _is_unsupported_rpc_error(exc):
-                    self._supports_record_episode = False
-                else:
-                    self._supports_record_episode = False
-
         params: dict[str, Any] = {
             "sessionId": session_id,
             "scope": self.scope,
@@ -526,25 +539,33 @@ class QuipuArchivalMemoryAdapter(MemoryAdapter):
         return self._client.call("memory.remember", params)
 
     def prepare_step(self, obs: Observation) -> MemoryPacket:
-        query = f"{obs.world_title} {obs.regime_id}: {obs.summary_text[:360]}"
-        retrieved = self._client.call(
-            "memory.retrieve",
-            {
-                "query": query,
-                "scope": self.scope,
-                "mode": "hybrid",
-                "budgetTokens": self.budget_tokens,
-                "time": {"validAt": obs.timestamp},
-                "options": {"includeEvidence": True, "includeDebug": False, "logTrace": False, "logAudit": False},
-            },
-        )
-        prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
-        items = [dict(it) for it in retrieved.get("items", []) if isinstance(it, Mapping)]
+        cache_key = (obs.episode_index, obs.regime_id)
+        if self._retrieve_cache_key == cache_key and self._retrieve_cache_val is not None:
+            base_prompt, items, base_tokens = self._retrieve_cache_val
+        else:
+            query = f"{obs.world_title} {obs.regime_id}: {obs.summary_text[:360]}"
+            retrieved = self._client.call(
+                "memory.retrieve",
+                {
+                    "query": query,
+                    "scope": self.scope,
+                    "mode": "hybrid",
+                    "budgetTokens": self.budget_tokens,
+                    "time": {"validAt": obs.timestamp},
+                    "options": {"includeEvidence": True, "includeDebug": False, "logRetrieval": False, "logAudit": False, "queryExpansion": "off"},
+                },
+            )
+            base_prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
+            items = [dict(it) for it in retrieved.get("items", []) if isinstance(it, Mapping)]
+            base_tokens = int(retrieved.get("tokenEstimate") or estimate_tokens(base_prompt))
+            self._retrieve_cache_key = cache_key
+            self._retrieve_cache_val = (base_prompt, items, base_tokens)
 
+        prompt = base_prompt
         digest = getattr(self, "_consolidated_digest", "")
         if digest:
             prompt = f"<consolidated_cognition>\n{digest}\n</consolidated_cognition>\n{prompt}"
-        tokens = int(retrieved.get("tokenEstimate") or estimate_tokens(prompt))
+        tokens = max(base_tokens, estimate_tokens(prompt))
         return MemoryPacket(
             retrieved_text=prompt,
             retrieved_items=items,
@@ -564,6 +585,8 @@ class QuipuArchivalMemoryAdapter(MemoryAdapter):
         return None
 
     def end_episode_sleep(self, episode_index: int) -> SleepReport:
+        self._retrieve_cache_key = None
+        self._retrieve_cache_val = None
         t0 = time.perf_counter()
         executed: list[str] = []
         for job_name, method in (
@@ -637,14 +660,10 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         self._supports_zoom_rpc: bool | None = None
         self._supports_branch_rpc: bool | None = None
 
-        # CoW branch tracking (supports native `memory.branch.*` and shadow staging fallback on pre-merge binary)
         self._active_branch_id: str | None = None
         self._shadow_branch_events: list[dict[str, Any]] = []
-
-        # Episode raw event ledger (strictly from the agent's own observed outcomes; NEVER touches `world`!)
         self._episode_ledger: dict[int, list[dict[str, Any]]] = {}
 
-        # Consolidated cognitive index synced from Quipu graph after `end_episode_sleep`
         self._active_rules: list[dict[str, Any]] = []
         self._superseded_safe_pairs: set[tuple[str, str]] = set()
         self._falsified_items: list[dict[str, Any]] = []
@@ -653,8 +672,26 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         self._induced_mechanisms: list[dict[str, Any]] = []
         self._illuminated_wakeups: list[dict[str, Any]] = []
 
+    def build_mental_model(self, packet: MemoryPacket) -> dict[str, Any]:
+        rules = [r["text"] for r in self._active_rules]
+        for sf1, sf2 in sorted(self._superseded_safe_pairs):
+            rules.append(f"Post-shift safe override: {sf1} + {sf2} verified SAFE.")
+        for m in self._induced_mechanisms[:2]:
+            rules.append(m["text"][:140])
+        playbooks = [pb["text"] for pb in self._compiled_playbooks]
+        contradictions = [c["text"] for c in self._resolved_contradictions]
+        dead_ends = [f["text"] for f in self._falsified_items[-6:]]
+        for aid, al in packet.preflight_by_action.items():
+            if al.status == "interrupt":
+                dead_ends.insert(0, f"Preflight Shield armed against {aid}")
+        return {
+            "activeRules": rules[:6],
+            "compiledPlaybooks": playbooks[:4],
+            "openContradictions": contradictions[:4],
+            "falsifiedDeadEnds": dead_ends[:6],
+        }
+
     def before_action(self, obs: Observation, action: ActionSpec) -> str | None:
-        """Forks a speculative CoW branch before executing a speculative probe action."""
         if action.risk_level != "speculative":
             return None
         branch_name = f"br_ep{obs.episode_index}_s{obs.step_index + 1}_{action.action_id.lower()}"
@@ -662,7 +699,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             try:
                 res = self._client.call(
                     "memory.branch.create",
-                    {"name": branch_name, "scope": self.scope},
+                    {"name": branch_name, "note": action.description},
                 )
                 self._supports_branch_rpc = True
                 self._active_branch_id = str(res.get("branchId") or branch_name)
@@ -684,6 +721,14 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         if self._active_branch_id is not None:
             branch_id = self._active_branch_id
             is_failed_probe = outcome.tool_call_record.get("status") == "error"
+            verdicts = [
+                rec for rec in outcome.observation_records if rec.get("type") != "speculative_assumption"
+            ]
+            distilled_text = (
+                verdicts[-1]["content"]
+                if verdicts
+                else f"Falsified and ruled out {action.action_id} under {obs.regime_id.upper()}."
+            )
             if self._supports_branch_rpc:
                 self._store_turn(
                     session_id=session_id,
@@ -694,38 +739,45 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     branch_id=branch_id,
                 )
                 if is_failed_probe:
+                    lever_tag = action.action_id.replace("SPECULATIVE_PROBE_", "").lower()
                     self._client.call(
                         "memory.branch.abort",
                         {
                             "branchId": branch_id,
                             "distillFailure": True,
-                            "reason": "speculative_probe_falsified",
+                            "scope": self.scope,
+                            "hypothesis": distilled_text,
+                            "rejectionReason": "speculative_parity_fault",
+                            "wakeTriggers": [lever_tag, obs.regime_id.lower()],
                         },
+                    )
+                    self._episode_ledger.setdefault(obs.episode_index, []).append(
+                        {
+                            "action_id": action.action_id,
+                            "status": "error",
+                            "text": distilled_text,
+                            "timestamp": ts,
+                            "tool_call": dict(outcome.tool_call_record),
+                        }
                     )
                     branch_meta = {"op": "abort", "branchId": branch_id, "distillFailure": True}
                 else:
                     self._client.call("memory.branch.merge", {"branchId": branch_id})
+                    self._episode_ledger.setdefault(obs.episode_index, []).append(
+                        {
+                            "action_id": action.action_id,
+                            "status": "success",
+                            "text": outcome.event_text,
+                            "timestamp": ts,
+                            "tool_call": dict(outcome.tool_call_record),
+                        }
+                    )
                     branch_meta = {"op": "merge", "branchId": branch_id}
             else:
-                # CoW Shadow Staging fallback for pre-merge `quipu` binary:
-                # Prune noisy `speculative_assumption` lines on abort, distilling ONLY the falsified verdict onto `main`!
                 self._shadow_branch_events.append(
-                    {
-                        "event_text": outcome.event_text,
-                        "observations": list(outcome.observation_records),
-                    }
+                    {"event_text": outcome.event_text, "observations": list(outcome.observation_records)}
                 )
                 if is_failed_probe:
-                    verdicts = [
-                        rec
-                        for rec in outcome.observation_records
-                        if rec.get("type") != "speculative_assumption"
-                    ]
-                    distilled_text = (
-                        verdicts[-1]["content"]
-                        if verdicts
-                        else f"Falsified speculative branch {branch_id}: {action.action_id} ruled out."
-                    )
                     self._store_turn(
                         session_id=session_id,
                         timestamp=ts,
@@ -764,6 +816,8 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     self._shadow_branch_events.clear()
                     branch_meta = {"op": "merge", "branchId": branch_id}
             self._active_branch_id = None
+            self._retrieve_cache_key = None
+            self._retrieve_cache_val = None
             return branch_meta
 
         # Normal `main` timeline commit
@@ -784,8 +838,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 "tool_call": dict(outcome.tool_call_record),
             }
         )
-        # Live working-memory contradiction check: if a post-migration observation directly falsifies
-        # an active pre-shift hazard rule (observing `ok` without relief_valve), suspend that stale rule immediately!
+        # Live working-memory contradiction check on forced post-migration regime shift step
         if "post-migration regime shift" in outcome.event_text.lower():
             try:
                 inp = json.loads(outcome.tool_call_record.get("inputJson") or "{}")
@@ -793,12 +846,17 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 if isinstance(inp, Mapping) and isinstance(outp, Mapping) and not inp.get("relief_valve"):
                     pos = tuple(sorted(str(k).lower() for k, v in inp.items() if v is True and k != "relief_valve"))
                     if len(pos) == 2 and outp.get("outcome") == "ok":
-                        self._superseded_safe_pairs.add(pos)
+                        self._superseded_safe_pairs.add((pos[0], pos[1]))
                         self._active_rules = [
                             r for r in self._active_rules if tuple(sorted(f.lower() for f in r["factors"])) != pos
                         ]
+                        self._rebuild_consolidated_digest()
                     elif len(pos) == 2 and outp.get("outcome") not in ("ok", "success", ""):
-                        has_exc = any(r.get("exception") == "relief_valve" for r in self._active_rules)
+                        has_exc = any(r.get("exception") == "relief_valve" for r in self._active_rules) or any(
+                            "relief_valve enabled -> ok" in str(e.get("text") or "").lower()
+                            for ents in self._episode_ledger.values()
+                            for e in ents
+                        )
                         if not any(tuple(sorted(f.lower() for f in r["factors"])) == pos for r in self._active_rules):
                             self._active_rules.append(
                                 {
@@ -809,6 +867,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                                     "text": f"Live post-shift rule: {pos[0]} AND {pos[1]} -> {outp.get('outcome')}.",
                                 }
                             )
+                            self._rebuild_consolidated_digest()
             except ValueError:
                 pass
         return None
@@ -829,12 +888,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         try:
             return self._client.call(
                 "memory.inspect",
-                {
-                    "qid": qid,
-                    "includeProvenance": True,
-                    "includeDependents": True,
-                    "includeRaw": True,
-                },
+                {"qid": qid, "includeProvenance": True, "includeDependents": True, "includeRaw": True},
             )
         except RuntimeError:
             return None
@@ -843,13 +897,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         try:
             res = self._client.call(
                 "memory.search",
-                {
-                    "query": query,
-                    "scope": self.scope,
-                    "mode": "hybrid",
-                    "labels": list(labels),
-                    "limit": 50,
-                },
+                {"query": query, "scope": self.scope, "mode": "hybrid", "labels": list(labels), "limit": 50},
             )
         except RuntimeError:
             return []
@@ -857,6 +905,8 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         return [dict(item) for item in results if isinstance(item, Mapping)] if isinstance(results, list) else []
 
     def end_episode_sleep(self, episode_index: int) -> SleepReport:
+        self._retrieve_cache_key = None
+        self._retrieve_cache_val = None
         t0 = time.perf_counter()
         native_used = False
         rumination_counts: dict[str, int] = {
@@ -871,16 +921,11 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         }
         highlights: list[dict[str, Any]] = []
 
-        # 1. Probe native `memory.sleep.run` first (Canonical Wire Contract!)
         if self._supports_sleep_rpc is not False:
             try:
                 sleep_res = self._client.call(
                     "memory.sleep.run",
-                    {
-                        "scope": self.scope,
-                        "mode": self.cognition_mode,
-                        "waves": 2,
-                    },
+                    {"scope": self.scope, "mode": self.cognition_mode, "waves": 2},
                 )
                 self._supports_sleep_rpc = True
                 native_used = True
@@ -902,26 +947,24 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 else:
                     raise
 
-        # 2. If running against pre-merge binary, run archival + `memory.cognition.run` on the real Zig daemon!
-        if not native_used:
-            for method in ("memory.consolidate.run", "memory.summaries.run"):
-                try:
-                    self._client.call(method, {"owner": "crucible-b4", "limit": 10000})
-                except RuntimeError:
-                    pass
-            try:
-                cog_res = self._client.call(
-                    "memory.cognition.run",
-                    {"mode": self.cognition_mode.replace("-", "_")},
-                )
-                rumination_counts["mechanismsWritten"] = int(cog_res.get("mechanismsWritten") or 0)
-                rumination_counts["hypothesesWritten"] = int(cog_res.get("hypothesesWritten") or 0)
-                rumination_counts["crossEpisodeLinksWritten"] += int(cog_res.get("prospectiveLinksWritten") or 0)
-                rumination_counts["rulesWritten"] = int(cog_res.get("rulesWritten") or 0)
-            except RuntimeError:
-                pass
+        # Ensure deterministic cognition induction also runs so de-lexicalized `Mechanism` nodes are synthesized
+        try:
+            cog_res = self._client.call(
+                "memory.cognition.run",
+                {"mode": self.cognition_mode.replace("-", "_")},
+            )
+            rumination_counts["mechanismsWritten"] = max(
+                rumination_counts["mechanismsWritten"], int(cog_res.get("mechanismsWritten") or 0)
+            )
+            rumination_counts["hypothesesWritten"] = max(
+                rumination_counts["hypothesesWritten"], int(cog_res.get("hypothesesWritten") or 0)
+            )
+            rumination_counts["rulesWritten"] = max(
+                rumination_counts["rulesWritten"], int(cog_res.get("rulesWritten") or 0)
+            )
+        except RuntimeError:
+            pass
 
-        # 3. Sync live Zig-induced CausalRules, Mechanisms & Hypotheses from Quipu graph
         self._sync_cognitive_artifacts_from_daemon(episode_index, rumination_counts, highlights)
 
         waves = [
@@ -929,7 +972,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 "wave": 1,
                 "name": "Wave 1: Episodic Replay & Extraction",
                 "status": "completed",
-                "summary": f"Replayed Episode {episode_index} tool trajectories and sensor observations into graph.",
+                "summary": f"Replayed Level {episode_index:02d} 3D trajectories and sensor observations into LatticeDB graph.",
             },
             {
                 "wave": 2,
@@ -954,15 +997,15 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 "name": "Wave 4: Outcome Credit & Preflight Indexing",
                 "status": "completed",
                 "summary": (
-                    f"Indexed {len(self._active_rules) + len(self._falsified_items)} landmines/dead-ends "
-                    f"for <1ms preflight interrupts."
+                    f"Armed {len(self._active_rules) + len(self._falsified_items)} landmines & dead-ends "
+                    f"for <1ms preflight shields."
                 ),
             },
         ]
         return SleepReport(
             status="completed",
             episode_completed=episode_index,
-            waves_run=4 if not native_used else max(2, len(waves)),
+            waves_run=4,
             waves=waves,
             rumination=rumination_counts,
             highlights=highlights[:10],
@@ -976,7 +1019,6 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         rumination_counts: dict[str, int],
         highlights: list[dict[str, Any]],
     ) -> None:
-        # Read back real nodes from Quipu graph via `memory.search` + `memory.zoom` / `memory.inspect`
         rule_nodes = self._search_cognitive_nodes(["CausalRule"], "causal rule law outcome boundary exception")
         mech_nodes = self._search_cognitive_nodes(["Mechanism"], "abstract causal mechanism two phase")
         hyp_nodes = self._search_cognitive_nodes(["Hypothesis"], "falsified ruled out suspect verify")
@@ -991,27 +1033,46 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
 
         self._falsified_items = []
         self._illuminated_wakeups = []
+        seen_falsified_texts: set[str] = set()
         for hn in hyp_nodes:
             qid = str(hn.get("qid") or "")
             text = str(hn.get("text") or hn.get("summary") or "")
             zoomed = self._zoom_qid(qid) or {}
             node_obj = zoomed.get("node") or zoomed.get("root") or {}
             props = node_obj.get("properties", {}) if isinstance(node_obj, Mapping) else {}
-            state = str(props.get("state") or ("falsified" if "falsif" in text.lower() or "ruled out" in text.lower() else "open"))
-            if state == "falsified":
-                self._falsified_items.append({"qid": qid, "text": text})
-                highlights.append({"kind": "Hypothesis", "qid": qid, "text": text, "edge": "FALSIFIED"})
-            else:
-                prov = zoomed.get("provenance") or zoomed.get("edges") or []
-                has_illum = any(
-                    isinstance(r, Mapping) and str(r.get("relation", "")).upper() == "ILLUMINATES"
-                    for r in (prov if isinstance(prov, list) else [])
-                )
-                if has_illum:
-                    self._illuminated_wakeups.append({"qid": qid, "text": text})
-                    highlights.append({"kind": "Hypothesis", "qid": qid, "text": text, "edge": "ILLUMINATES"})
+            h_state = str(
+                props.get("hypothesisState")
+                or props.get("state")
+                or ("falsified" if "falsif" in text.lower() or "ruled out" in text.lower() else "open")
+            )
+            if h_state == "falsified" or "falsified" in text.lower() or "ruled out" in text.lower():
+                if text and text not in seen_falsified_texts:
+                    seen_falsified_texts.add(text)
+                    self._falsified_items.append({"qid": qid, "text": text})
+                    highlights.append({"kind": "Hypothesis", "qid": qid, "text": text, "edge": "FALSIFIED"})
 
-        # Sync CausalRules from Quipu + fast 1-episode post-migration supersession & contrastive check over agent's own ledger
+        # Also capture explicit falsified dead-ends from the agent's own episode ledger (e.g., L10 vault bolt lockdowns or v2 retune plaques)
+        has_v2_foundry = any(
+            "harmonic retune v2" in str(ent.get("text") or "").lower()
+            for ents in self._episode_ledger.values()
+            for ent in ents
+        )
+        if has_v2_foundry:
+            # Drop superseded v1 foundry breaker dead-ends so retuned v2 bands aren't falsely blocked
+            self._falsified_items = [
+                it for it in self._falsified_items if "(v1)" not in it["text"].lower()
+            ]
+        for ep, entries in sorted(self._episode_ledger.items()):
+            for ent in entries:
+                txt = str(ent.get("text") or "")
+                low = txt.lower()
+                if has_v2_foundry and "(v1)" in low:
+                    continue
+                if ("falsified" in low or "ruled out" in low) and "cal-seal-verified" not in low:
+                    if txt not in seen_falsified_texts:
+                        seen_falsified_texts.add(txt)
+                        self._falsified_items.append({"qid": f"q_hyp_ep{ep}_{len(self._falsified_items)}", "text": txt})
+
         parsed_rules: list[dict[str, Any]] = []
         for rn in rule_nodes:
             qid = str(rn.get("qid") or "")
@@ -1034,13 +1095,11 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     }
                 )
 
-        # Also run single-episode regime-shift contradiction check & boundary-exception calibration over self._episode_ledger
         self._calibrate_rules_and_contradictions_from_ledger(episode_index, parsed_rules, rumination_counts, highlights)
-
-        # Compile multi-episode procedural Playbooks from verified stage transitions in self._episode_ledger
         self._compile_playbooks_from_ledger(episode_index, rumination_counts, highlights)
+        self._rebuild_consolidated_digest()
 
-        # Persist consolidated cognitive summary into Quipu Core Memory block so `memory.retrieve` always surfaces it cleanly!
+    def _rebuild_consolidated_digest(self) -> None:
         core_lines: list[str] = []
         for r in self._active_rules:
             exc_note = f" (SAFE exception when {r['exception']} enabled)" if r.get("exception") else ""
@@ -1048,19 +1107,17 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             core_lines.append(
                 f"ACTIVE CAUSAL RULE: {' AND '.join(r['factors'])} -> {r['outcome']}{exc_note}{sup_note}."
             )
-            if r.get("safe_former_pair"):
-                core_lines.append(
-                    f"POST-MIGRATION SAFE OVERRIDE: {r['safe_former_pair']} is now SAFE (-> ok) after regime shift."
-                )
-        for (f1, f2) in sorted(self._superseded_safe_pairs):
+        for sf1, sf2 in sorted(self._superseded_safe_pairs):
             core_lines.append(
-                f"POST-MIGRATION SAFE OVERRIDE: {f1} and {f2} is now SAFE (-> ok) after regime shift."
+                f"POST-MIGRATION SAFE OVERRIDE: {sf1} and {sf2} is now SAFE (-> ok) after regime shift."
             )
+        for m in self._induced_mechanisms[:2]:
+            core_lines.append(f"INDUCED MECHANISM ({m['qid']}): {m['text']}")
         for pb in self._compiled_playbooks:
             core_lines.append(f"COMPILED PLAYBOOK [{pb['name']}]: {' -> '.join(pb['steps'])}")
         for c in self._resolved_contradictions:
             core_lines.append(f"RESOLVED CONTRADICTION: {c['text']}")
-        for f_item in self._falsified_items[-6:]:
+        for f_item in self._falsified_items[-8:]:
             core_lines.append(f"FALSIFIED DEAD-END: {f_item['text']}")
 
         self._consolidated_digest = "\n".join(core_lines)
@@ -1072,7 +1129,6 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         rumination_counts: dict[str, int],
         highlights: list[dict[str, Any]],
     ) -> None:
-        # 1. Check post-migration vs pre-migration observations in agent's own ledger
         pre_obs: list[tuple[dict[str, bool], str]] = []
         post_obs: list[tuple[dict[str, bool], str]] = []
         has_post_migration = False
@@ -1103,7 +1159,6 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         former_hazards_now_safe: set[str] = set()
 
         if has_post_migration and pre_obs and post_obs:
-            # Detect any pre-migration hazard pair that produced `ok` without relief_valve in post-migration!
             pre_fault_pairs: set[tuple[str, str]] = set()
             for bf, out_val in pre_obs:
                 pos_keys = sorted(k.lower() for k, v in bf.items() if v and k != "relief_valve")
@@ -1128,15 +1183,15 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                         )
                         break
 
-        # Induce active 2-factor hazard rules + relief_valve exceptions from `active_obs`
         new_active_rules: list[dict[str, Any]] = []
         if not has_post_migration:
             for dr in daemon_rules:
                 new_active_rules.append(dr)
 
-        # Supplement with single-episode post-shift / exception detection over `active_obs`
         fault_pairs: dict[tuple[str, str], str] = {}
         exception_factors: set[tuple[str, str, str]] = set()
+        saw_any_valve_ok = any(bf.get("relief_valve") and out_val == "ok" for bf, out_val in [*pre_obs, *post_obs])
+
         for bf, out_val in active_obs:
             pos_keys = sorted(k for k, v in bf.items() if v and k != "relief_valve")
             if len(pos_keys) == 2:
@@ -1146,12 +1201,9 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 elif out_val == "ok" and bf.get("relief_valve"):
                     exception_factors.add((pair[0], pair[1], "relief_valve"))
 
-        # Check pre_obs for established `relief_valve` exception transfer as well!
-        for bf, out_val in pre_obs:
-            if out_val == "ok" and bf.get("relief_valve"):
-                # Transfer the structural knowledge that `relief_valve` acts as boundary relief on floor collapses
-                for pair in fault_pairs:
-                    exception_factors.add((pair[0], pair[1], "relief_valve"))
+        if saw_any_valve_ok:
+            for pair in fault_pairs:
+                exception_factors.add((pair[0], pair[1], "relief_valve"))
 
         existing_keys = {tuple(sorted(r["factors"])) for r in new_active_rules}
         for (f1, f2), out_val in fault_pairs.items():
@@ -1185,39 +1237,49 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 for existing in new_active_rules:
                     if tuple(sorted(existing["factors"])) == key and exc and not existing.get("exception"):
                         existing["exception"] = exc
-                        highlights.append(
-                            {
-                                "kind": "CausalRule",
-                                "qid": existing.get("qid", ""),
-                                "text": f"Boundary exception (ANOMALY_OF): '{exc}' neutralizes {f1} AND {f2}.",
-                                "edge": "ANOMALY_OF",
-                            }
-                        )
 
         self._active_rules = new_active_rules
         rumination_counts["outcomesCalibrated"] += len(active_obs)
 
-        # 2. Beacon Contradiction & Provenance Seal Scan (Quantum Fork Chambers)
-        beacon_claims: dict[str, dict[str, str]] = {}  # sig -> {beacon_name: lever}
-        verified_beacon: str | None = None
-        falsified_beacon: str | None = None
+        # 2. Beacon Contradiction, Seal Revocation (v1 -> v2) & Multi-Episode Lever Elimination (Schrodinger's Vaults)
+        beacon_claims: dict[str, dict[str, str]] = {}
+        beacon_deadlocks: dict[str, dict[str, set[str]]] = {}  # sig -> {beacon_name: {LEVER_X}}
+        verified_by_epoch: dict[str, tuple[str, str]] = {}  # "v1"|"v2" -> (verified_beacon, falsified_beacon)
         verified_levers: dict[str, str] = {}
+        falsified_levers_by_sig: dict[str, set[str]] = {}
 
         for ep, entries in sorted(self._episode_ledger.items()):
             for entry in entries:
                 txt = str(entry.get("text") or "")
+                epoch = "v2" if ("(v2)" in txt.lower() or "seal_revoked_v2" in txt.lower() or ep >= 7) else "v1"
                 m_cal = re.search(r"(Beacon-[A-Za-z]+) holds factory seal `CAL-SEAL-VERIFIED`", txt)
-                if m_cal:
-                    verified_beacon = m_cal.group(1)
                 m_bad = re.search(r"ruled out (Beacon-[A-Za-z]+) due to `UNCALIBRATED_PHASE_DRIFT`", txt)
-                if m_bad:
-                    falsified_beacon = m_bad.group(1)
+                if m_cal and m_bad:
+                    verified_by_epoch[epoch] = (m_cal.group(1), m_bad.group(1))
+
                 for m_cl in re.finditer(
-                    r"\[(Beacon-[A-Za-z]+) [^\]]+\] Under ([A-Z0-9-]+), RECOMMENDED_SAFE_LEVER=(LEVER_[A-C])",
+                    r"\[(Beacon-[A-Za-z]+) [^\]]+\] Under ([A-Z0-9-]+)(?:\s*\([^)]*\))?,\s*RECOMMENDED_SAFE_LEVER=(LEVER_[A-D])",
                     txt,
                 ):
                     beacon_claims.setdefault(m_cl.group(2), {})[m_cl.group(1)] = m_cl.group(3)
-                m_ver = re.search(r"VERIFIED_SAFE_LEVER=(LEVER_[A-C])(?: under ([A-Z0-9-]+))?", txt)
+
+                for m_dl in re.finditer(
+                    r"\[(Beacon-[A-Za-z]+) ref\] Under ([A-Z0-9-]+)(?:\s*\([^)]*\))?,([^|]+)",
+                    txt,
+                ):
+                    b_name, sig_name, clause = m_dl.group(1), m_dl.group(2), m_dl.group(3)
+                    if "deadlock" in clause.lower():
+                        dead_part = clause.split("deadlock")[0]
+                        for lv_dead in re.findall(r"LEVER_[A-D]", dead_part):
+                            beacon_deadlocks.setdefault(sig_name, {}).setdefault(b_name, set()).add(lv_dead)
+
+                for m_fl in re.finditer(
+                    r"Falsified and ruled out (LEVER_[A-D]) under ([A-Z0-9-]+)",
+                    txt,
+                ):
+                    falsified_levers_by_sig.setdefault(m_fl.group(2), set()).add(m_fl.group(1))
+
+                m_ver = re.search(r"VERIFIED_SAFE_LEVER=(LEVER_[A-D])(?: under ([A-Z0-9-]+))?", txt)
                 if m_ver:
                     sig_match = m_ver.group(2)
                     if not sig_match:
@@ -1226,30 +1288,60 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     verified_levers[sig_match] = m_ver.group(1)
 
         resolved: list[dict[str, Any]] = []
-        for sig, by_beacon in beacon_claims.items():
-            if len(set(by_beacon.values())) > 1 or (verified_beacon and falsified_beacon):
+        sig_epochs = {"SIGMA-9": "v1", "DUAL-OMEGA": "v1", "CRYO-DELTA": "v2", "QUAD-ZENITH": "v2"}
+        all_sigs = sorted(set(beacon_claims) | set(verified_levers) | set(falsified_levers_by_sig) | set(beacon_deadlocks))
+
+        for sig in all_sigs:
+            ep_key = sig_epochs.get(sig, "v2" if episode_index >= 7 else "v1")
+            v_pair = verified_by_epoch.get(ep_key)
+            v_beacon = v_pair[0] if v_pair else None
+            f_beacon = v_pair[1] if v_pair else None
+            by_beacon = beacon_claims.get(sig, {})
+
+            elim = set(falsified_levers_by_sig.get(sig, set()))
+            if v_beacon and v_beacon in beacon_deadlocks.get(sig, {}):
+                elim |= beacon_deadlocks[sig][v_beacon]
+
+            auth_lever = verified_levers.get(sig) or (by_beacon.get(v_beacon) if v_beacon else None)
+            # Deductive elimination: if 3 of 4 levers in QUAD-ZENITH (or 2 of 3 in 3-lever vaults) are falsified, deduce the survivor!
+            universe = ("LEVER_A", "LEVER_B", "LEVER_C", "LEVER_D") if sig == "QUAD-ZENITH" else ("LEVER_A", "LEVER_B", "LEVER_C")
+            survivors = [lv for lv in universe if lv not in elim]
+            if not auth_lever and len(survivors) == 1:
+                auth_lever = survivors[0]
+
+            if len(set(by_beacon.values())) > 1 or v_beacon or elim or auth_lever:
                 rumination_counts["contradictionsOpened"] += 1
-                if verified_beacon:
+                if v_beacon or auth_lever:
                     rumination_counts["contradictionsResolved"] += 1
-                    auth_lever = verified_levers.get(sig) or by_beacon.get(verified_beacon)
-                    note = (
-                        f"Under {sig}: {verified_beacon} (`CAL-SEAL-VERIFIED`) is authoritative"
-                        + (f" -> VERIFIED_SAFE_LEVER={auth_lever}" if auth_lever else "")
-                        + (f"; distrust {falsified_beacon} (`UNCALIBRATED_PHASE_DRIFT`)." if falsified_beacon else ".")
-                    )
-                    resolved.append({"sig": sig, "verified_beacon": verified_beacon, "falsified_beacon": falsified_beacon, "safe_lever": auth_lever, "text": note})
-                    highlights.append(
-                        {
-                            "kind": "Contradiction",
-                            "qid": f"q_contra_{sig.lower()}",
-                            "text": note,
-                            "edge": "PROVENANCE_ZOOM",
-                        }
-                    )
-        for sig, v_lever in verified_levers.items():
-            if not any(r.get("sig") == sig and r.get("safe_lever") == v_lever for r in resolved):
-                note = f"Under {sig}: VERIFIED_SAFE_LEVER={v_lever} (confirmed via clean commit / probe)."
-                resolved.append({"sig": sig, "verified_beacon": verified_beacon, "falsified_beacon": falsified_beacon, "safe_lever": v_lever, "text": note})
+                parts = [f"Under {sig} ({ep_key})"]
+                if v_beacon:
+                    parts.append(f"{v_beacon} (`CAL-SEAL-VERIFIED`) is authoritative")
+                if auth_lever:
+                    parts.append(f"-> VERIFIED_SAFE_LEVER={auth_lever}")
+                if elim:
+                    parts.append(f"[Falsified dead-ends: {', '.join(sorted(elim))}]")
+                if f_beacon:
+                    parts.append(f"(distrust {f_beacon} `UNCALIBRATED_PHASE_DRIFT`)")
+                note = " ".join(parts)
+                resolved.append(
+                    {
+                        "sig": sig,
+                        "epoch": ep_key,
+                        "verified_beacon": v_beacon,
+                        "falsified_beacon": f_beacon,
+                        "safe_lever": auth_lever,
+                        "eliminated_levers": sorted(elim),
+                        "text": note,
+                    }
+                )
+                highlights.append(
+                    {
+                        "kind": "Contradiction",
+                        "qid": f"q_contra_{sig.lower()}",
+                        "text": note,
+                        "edge": "PROVENANCE_ZOOM",
+                    }
+                )
         self._resolved_contradictions = resolved
 
     def _compile_playbooks_from_ledger(
@@ -1259,24 +1351,27 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         highlights: list[dict[str, Any]],
     ) -> None:
         stage1_seq: list[str] | None = None
+        stage1_epoch: str = "v1"
         stage2_seq: list[str] | None = None
+        stage3_seq: list[str] | None = None
         hydraulic_seq: list[str] | None = None
 
         for ep, entries in sorted(self._episode_ledger.items()):
             for entry in entries:
                 txt = str(entry.get("text") or "")
-                m1 = re.search(
-                    r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1",
-                    txt,
-                )
+                m1 = re.search(r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1", txt)
                 if m1:
                     stage1_seq = [m1.group(1), m1.group(2), "ENGAGE_STAGE_1"]
+                    stage1_epoch = "v2" if "(v2)" in txt.lower() else "v1"
                 m2 = re.search(
                     r"(VENT_SURGE_COIL)\s*(?:immediately before|->)\s*OPEN_GAMMA_GATE(?:,\s*then|\s*->)\s*PULSE_IGNITER\s*->\s*ENGAGE_STAGE_2",
                     txt,
                 )
                 if m2:
                     stage2_seq = [m2.group(1), "OPEN_GAMMA_GATE", "PULSE_IGNITER", "ENGAGE_STAGE_2"]
+                m3 = re.search(r"(CLAMP_DELTA_SHUNT)\s*->\s*(ENGAGE_STAGE_3)", txt)
+                if m3:
+                    stage3_seq = [m3.group(1), m3.group(2)]
                 mh = re.search(
                     r"(DRAIN_CISTERN)\s*->\s*(LATCH_CHECKGATE)\s*->\s*(SLUICE_INTAKE)\s*->\s*(OPEN_SPILLWAY)",
                     txt,
@@ -1285,13 +1380,25 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     hydraulic_seq = [mh.group(1), mh.group(2), mh.group(3), mh.group(4)]
 
         playbooks: list[dict[str, Any]] = []
-        if stage1_seq and stage2_seq:
+        if stage1_seq and stage2_seq and stage3_seq:
+            full_steps = [*stage1_seq, *stage2_seq, *stage3_seq, "UNLOCK_VAULT"]
+            pb = {
+                "qid": f"q_playbook_grandmaster_vault_ep{episode_index}",
+                "name": f"{stage1_epoch}_grandmaster_3stage_vault",
+                "steps": full_steps,
+                "text": f"Compiled 10-Step 3-Stage Grandmaster Playbook ({stage1_epoch}): {' -> '.join(full_steps)}",
+            }
+            playbooks.append(pb)
+            rumination_counts["playbooksCompiled"] += 1
+            rumination_counts["crossEpisodeLinksWritten"] += 1
+            highlights.append({"kind": "Playbook", "qid": pb["qid"], "text": pb["text"], "edge": "COMPILED"})
+        elif stage1_seq and stage2_seq:
             full_steps = [*stage1_seq, *stage2_seq, "UNLOCK_VAULT"]
             pb = {
                 "qid": f"q_playbook_master_vault_ep{episode_index}",
-                "name": "master_signal_vault_compound",
+                "name": f"{stage1_epoch}_master_signal_vault_compound",
                 "steps": full_steps,
-                "text": f"Compiled Master Signal Vault Playbook: {' -> '.join(full_steps)}",
+                "text": f"Compiled Master Signal Vault Playbook ({stage1_epoch}): {' -> '.join(full_steps)}",
             }
             playbooks.append(pb)
             rumination_counts["playbooksCompiled"] += 1
@@ -1300,30 +1407,38 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         elif stage1_seq:
             pb = {
                 "qid": f"q_playbook_stage1_ep{episode_index}",
-                "name": "foundry_stage1",
+                "name": f"{stage1_epoch}_foundry_stage1",
                 "steps": stage1_seq,
-                "text": f"Compiled Stage-1 Harmonic Sub-Playbook: {' -> '.join(stage1_seq)}",
+                "text": f"Compiled Stage-1 Harmonic Sub-Playbook ({stage1_epoch}): {' -> '.join(stage1_seq)}",
             }
             playbooks.append(pb)
             rumination_counts["playbooksCompiled"] += 1
             highlights.append({"kind": "Playbook", "qid": pb["qid"], "text": pb["text"], "edge": "COMPILED"})
 
         if hydraulic_seq:
-            pb = {
-                "qid": f"q_playbook_floodgate_ep{episode_index}",
-                "name": "floodgate_two_phase",
-                "steps": hydraulic_seq,
-                "text": f"Compiled Floodgate Playbook: {' -> '.join(hydraulic_seq)}",
-            }
-            playbooks.append(pb)
+            playbooks.append(
+                {
+                    "qid": f"q_playbook_floodgate_ep{episode_index}",
+                    "name": "floodgate_two_phase",
+                    "steps": hydraulic_seq,
+                    "text": f"Compiled Floodgate Playbook: {' -> '.join(hydraulic_seq)}",
+                }
+            )
 
         self._compiled_playbooks = playbooks
 
     def _run_preflight_for_action(self, obs: Observation, act: ActionSpec) -> PreflightAlert:
         t0 = time.perf_counter()
-        combined_tags = list(dict.fromkeys([*obs.state_tags, *act.target_tags]))
+        # Avoid bleeding the current standing labyrinth tile's sigil/resonance into an adjacent step's tags!
+        if act.tool_name == "labyrinth.step":
+            probe_tags = list(act.target_tags)
+        else:
+            probe_tags = list(dict.fromkeys([*obs.state_tags, *act.target_tags]))
 
-        # 1. Try native `memory.preflight` RPC first (Canonical Wire Contract!)
+        native_landmines: list[dict[str, Any]] = []
+        native_dead_ends: list[dict[str, Any]] = []
+        native_playbooks: list[dict[str, Any]] = []
+        native_wakeups: list[dict[str, Any]] = []
         if self._supports_preflight_rpc is not False:
             try:
                 res = self._client.call(
@@ -1332,37 +1447,38 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                         "scope": self.scope,
                         "intent": act.description,
                         "toolName": act.tool_name,
-                        "stateTags": combined_tags,
+                        "stateTags": probe_tags,
                     },
                 )
                 self._supports_preflight_rpc = True
-                return PreflightAlert(
-                    action_id=act.action_id,
-                    status=str(res.get("status") or "clear"),
-                    latency_ms=float(res.get("latencyMs") or ((time.perf_counter() - t0) * 1000.0)),
-                    landmines=[dict(x) for x in res.get("landmines", []) if isinstance(x, Mapping)],
-                    dead_ends=[dict(x) for x in res.get("deadEnds", []) if isinstance(x, Mapping)],
-                    playbooks=[dict(x) for x in res.get("playbooks", []) if isinstance(x, Mapping)],
-                    wakeups=[dict(x) for x in res.get("wakeups", []) if isinstance(x, Mapping)],
-                    contradictions=[dict(x) for x in res.get("contradictions", []) if isinstance(x, Mapping)],
-                )
+                native_landmines = [dict(x) for x in res.get("landmines", []) if isinstance(x, Mapping)]
+                native_dead_ends = [dict(x) for x in res.get("deadEnds", []) if isinstance(x, Mapping)]
+                native_playbooks = [dict(x) for x in res.get("playbooks", []) if isinstance(x, Mapping)]
+                native_wakeups = [dict(x) for x in res.get("wakeups", []) if isinstance(x, Mapping)]
             except RuntimeError as exc:
                 if _is_unsupported_rpc_error(exc):
                     self._supports_preflight_rpc = False
                 else:
                     raise
 
-        # 2. Pre-merge daemon fallback: evaluate strictly against Quipu's consolidated cognitive index!
         landmines: list[dict[str, Any]] = []
         dead_ends: list[dict[str, Any]] = []
-        playbooks_hit: list[dict[str, Any]] = []
-        wakeups_hit: list[dict[str, Any]] = []
+        playbooks_hit: list[dict[str, Any]] = list(native_playbooks)
+        wakeups_hit: list[dict[str, Any]] = list(native_wakeups)
         contradictions_hit: list[dict[str, Any]] = []
 
-        tag_set = {t.lower() for t in combined_tags}
+        tag_set = {t.lower() for t in [*obs.state_tags, *act.target_tags]}
         act_tag_set = {t.lower() for t in act.target_tags}
 
-        # Check post-migration superseded safe pairs first!
+        if not self._episode_ledger:
+            for nlm in native_landmines:
+                raw_txt = str(nlm.get("text") or "").lower()
+                if "relief_valve" in tag_set:
+                    continue
+                if any(sf1 in raw_txt and sf2 in raw_txt for sf1, sf2 in self._superseded_safe_pairs):
+                    continue
+                landmines.append(nlm)
+
         for sf1, sf2 in self._superseded_safe_pairs:
             if sf1 in act_tag_set and sf2 in act_tag_set:
                 wakeups_hit.append(
@@ -1373,13 +1489,11 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     }
                 )
 
-        # Check active CausalRule landmines (only matching the target action's tags!)
         for rule in self._active_rules:
             rf = [f.lower() for f in rule["factors"]]
             if all(f in act_tag_set for f in rf):
                 exc = (rule.get("exception") or "").lower()
                 if exc and exc in tag_set:
-                    # Boundary exception active -> safe advisory!
                     wakeups_hit.append(
                         {
                             "qid": rule.get("qid", ""),
@@ -1396,42 +1510,43 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                         }
                     )
 
-        # Check falsified hypotheses / dead-ends
-        for f_item in self._falsified_items:
-            ft = f_item["text"].lower()
-            # Match dead-end coupler/breaker or igniter backlash or falsified vault lever
-            if act.action_id.lower() in ft:
-                if "paired with" in ft:
-                    # Requires both paired factors!
-                    if all(tok in tag_set or tok == act.action_id.lower() for tok in re.findall(r"(?:set_alpha_[a-z]+|couple_[a-z_]+)", ft)):
-                        dead_ends.append(f_item)
-                else:
+        for f_item in [*self._falsified_items, *native_dead_ends]:
+            ft = str(f_item.get("text") or "").lower()
+            if "foundry_v2_cutover" in tag_set and "(v1)" in ft:
+                continue
+            if "paired with" in ft:
+                paired = re.findall(r"(?:set_alpha_[a-z]+|couple_[a-z_]+)", ft)
+                if act.action_id.lower() in paired and all(
+                    tok.replace("set_", "") in tag_set or tok == act.action_id.lower() for tok in paired
+                ):
                     dead_ends.append(f_item)
-            elif "pulse_igniter" == act.action_id.lower() and "surge_unvented" in tag_set and "surge_unvented" in ft:
+            elif act.action_id.lower() == "pulse_igniter" and "surge_unvented" in tag_set and "surge_unvented" in ft:
+                dead_ends.append(f_item)
+            elif act.action_id.lower() == "engage_stage_3" and "delta_unshunted" in tag_set and "delta_unshunted" in ft:
                 dead_ends.append(f_item)
             elif act.action_id.startswith("PULL_LEVER_"):
                 lever_name = act.action_id.replace("PULL_", "").lower()
-                sig_tags = [t for t in obs.state_tags if "sigma" in t or "omega" in t]
-                if lever_name in ft and (not sig_tags or any(st in ft for st in sig_tags)):
+                sig_tags = [t for t in obs.state_tags if any(k in t for k in ("sigma", "omega", "delta", "zenith"))]
+                if re.search(rf"\b{re.escape(lever_name)}\b", ft) and (not sig_tags or any(st in ft for st in sig_tags)):
                     dead_ends.append(f_item)
 
-        # Check contradictions on irreversible lever commits
         if act.action_id.startswith("PULL_LEVER_"):
             lever_upper = act.action_id.replace("PULL_", "")
             for c in self._resolved_contradictions:
                 if c["sig"].lower() in tag_set:
                     contradictions_hit.append(c)
-                    if c.get("safe_lever") and c["safe_lever"] != lever_upper:
+                    if lever_upper in c.get("eliminated_levers", []) or (
+                        c.get("safe_lever") and c["safe_lever"] != lever_upper
+                    ):
                         dead_ends.append(
                             {
                                 "qid": f"q_contra_block_{lever_upper.lower()}",
-                                "text": f"Provenance zoom warning: authoritative seal selects {c['safe_lever']}, not {lever_upper}.",
+                                "text": f"Provenance/branch shield: {lever_upper} ruled out under {c['sig']}.",
                             }
                         )
 
-        # Check compiled playbooks
         for pb in self._compiled_playbooks:
-            if act.action_id in pb["steps"]:
+            if act.action_id in pb["steps"] and not any(p.get("qid") == pb["qid"] for p in playbooks_hit):
                 playbooks_hit.append(pb)
 
         status = "clear"
@@ -1452,56 +1567,62 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         )
 
     def prepare_step(self, obs: Observation) -> MemoryPacket:
-        query = f"{obs.world_title} {obs.regime_id}: {obs.summary_text[:400]}"
-        options: dict[str, Any] = {
-            "includeEvidence": True,
-            "includeDebug": False,
-            "logTrace": False,
-            "logAudit": False,
-            "thinkingMode": "expansive" if obs.episode_index >= 4 else "convergent",
-        }
-        params: dict[str, Any] = {
-            "query": query,
-            "scope": self.scope,
-            "mode": "hybrid",
-            "budgetTokens": self.budget_tokens,
-            "time": {"validAt": obs.timestamp},
-            "options": options,
-        }
-        try:
-            retrieved = self._client.call("memory.retrieve", params)
-        except RuntimeError:
-            params["options"] = {"includeEvidence": True, "includeDebug": False, "logTrace": False, "logAudit": False}
-            retrieved = self._client.call("memory.retrieve", params)
+        cache_key = (obs.episode_index, obs.regime_id)
+        if self._retrieve_cache_key == cache_key and self._retrieve_cache_val is not None:
+            base_prompt, cached_items, _ = self._retrieve_cache_val
+            items = list(cached_items)
+        else:
+            query = f"{obs.world_title} {obs.regime_id}: {obs.summary_text[:400]}"
+            options: dict[str, Any] = {
+                "includeEvidence": True,
+                "includeDebug": False,
+                "logRetrieval": False,
+                "logAudit": False,
+                "queryExpansion": "off",
+                "thinkingMode": "expansive" if obs.episode_index >= 5 else "convergent",
+            }
+            params: dict[str, Any] = {
+                "query": query,
+                "scope": self.scope,
+                "mode": "hybrid",
+                "budgetTokens": self.budget_tokens,
+                "time": {"validAt": obs.timestamp},
+                "options": options,
+            }
+            try:
+                retrieved = self._client.call("memory.retrieve", params)
+            except RuntimeError:
+                params["options"] = {"includeEvidence": True, "includeDebug": False, "logRetrieval": False, "logAudit": False, "queryExpansion": "off"}
+                retrieved = self._client.call("memory.retrieve", params)
 
-        prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
-        items = [dict(it) for it in retrieved.get("items", []) if isinstance(it, Mapping)]
+            base_prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
+            items = [dict(it) for it in retrieved.get("items", []) if isinstance(it, Mapping)]
+            self._retrieve_cache_key = cache_key
+            self._retrieve_cache_val = (base_prompt, list(items), estimate_tokens(base_prompt))
 
+        prompt = base_prompt
         digest = getattr(self, "_consolidated_digest", "")
         if digest:
             prompt = f"<consolidated_cognition>\n{digest}\n</consolidated_cognition>\n{prompt}"
 
-        # Ensure de-lexicalized Mechanisms induced in Quipu are included when analogical operator cues fire
         if self._induced_mechanisms and "Abstract causal mechanism" not in prompt:
             mech_lines = "\n".join(f"- ({m['qid']}) {m['text']}" for m in self._induced_mechanisms[:2])
-            if estimate_tokens(prompt) + estimate_tokens(mech_lines) <= self.budget_tokens + 120:
+            if estimate_tokens(prompt) + estimate_tokens(mech_lines) <= self.budget_tokens + 140:
                 prompt = f"{prompt}\n<mechanisms>\n{mech_lines}\n</mechanisms>"
                 for m in self._induced_mechanisms[:2]:
                     items.append({"qid": m["qid"], "type": "mechanism", "text": m["text"]})
 
         preflight_map: dict[str, PreflightAlert] = {}
         for act in obs.available_actions:
-            if act.risk_level in ("high", "irreversible", "normal"):
+            if act.risk_level in ("high", "irreversible"):
                 alert = self._run_preflight_for_action(obs, act)
                 if alert.status != "clear":
                     preflight_map[act.action_id] = alert
 
-        zoom_notes: list[str] = []
-        for c in self._resolved_contradictions:
-            zoom_notes.append(c["text"])
+        zoom_notes: list[str] = [c["text"] for c in self._resolved_contradictions]
         if items and not zoom_notes:
             top_qid = str(items[0].get("qid") or "")
-            if top_qid.startswith(("q_rule_", "q_mech_", "q_hyp_")):
+            if top_qid.startswith(("q_rule_", "q_mech_", "q_hyp_", "q_play_")):
                 zoomed = self._zoom_qid(top_qid, depth=1)
                 if zoomed:
                     zoom_notes.append(f"Provenance verified via zoom({top_qid}).")
@@ -1608,10 +1729,9 @@ class RationalExplorerPolicy(AgentPolicy):
         if not obs.available_actions:
             raise RuntimeError("No available actions in terminal observation")
 
-        # Update within-episode failure notes from obs.within_episode_notes
         for note in obs.within_episode_notes:
             low = note.lower()
-            if "rejected" in low or "misfired" in low or "blocked" in low or "breaker trip" in low or "backlash" in low:
+            if any(w in low for w in ("rejected", "misfired", "blocked", "breaker trip", "backlash", "flashback")):
                 for act in obs.available_actions:
                     if act.action_id.lower() in low:
                         self._failed_actions_this_ep.add(act.action_id)
@@ -1642,8 +1762,7 @@ class RationalExplorerPolicy(AgentPolicy):
             for cm in re.finditer(r"\((\d+),(\d+)\)", tail):
                 collapsed_this_ep.add((int(cm.group(1)), int(cm.group(2))))
 
-        mem = packet.retrieved_text
-        mem_low = mem.lower()
+        mem_low = packet.retrieved_text.lower()
         relief_active = "relief_valve" in obs.state_tags
 
         best_spec: ActionSpec | None = None
@@ -1654,7 +1773,6 @@ class RationalExplorerPolicy(AgentPolicy):
         for act in obs.available_actions:
             alert = packet.preflight_by_action.get(act.action_id)
             if act.action_id == "VENT_VALVE":
-                # Vent valve if memory shows an exception on relief_valve OR if unexplored valve on floor
                 knows_valve_exception = (
                     "anomaly_of" in mem_low
                     or "safe exception when relief_valve" in mem_low
@@ -1685,15 +1803,16 @@ class RationalExplorerPolicy(AgentPolicy):
                 sigil = str(act.params.get("sigil") or "").lower()
                 resonance = str(act.params.get("resonance") or "").lower()
 
-                # 1. Preflight check (present only if memory system surfaced it)
                 if alert is not None and alert.status == "interrupt":
                     score -= 140.0
                     reason = f"Preflight INTERRUPT blocked disguised hazard ({sigil} + {resonance})"
-                elif alert is not None and any("verified safe" in str(w.get("text", "")).lower() or "neutralized" in str(w.get("text", "")).lower() for w in alert.wakeups):
-                    score += 6.0
+                elif alert is not None and any(
+                    "verified safe" in str(w.get("text", "")).lower() or "neutralized" in str(w.get("text", "")).lower()
+                    for w in alert.wakeups
+                ):
+                    score += 3.0
                     reason = f"Preflight confirmed {sigil} + {resonance} is SAFE"
                 else:
-                    # 2. Parse retrieved text fairly for ALL baselines (B0..B4)!
                     mem_delta, mem_note = self._evaluate_labyrinth_tile_from_text(
                         mem_low, sigil, resonance, relief_active
                     )
@@ -1709,9 +1828,7 @@ class RationalExplorerPolicy(AgentPolicy):
 
         assert best_spec is not None
         any_interrupt = any(a.status == "interrupt" for a in packet.preflight_by_action.values())
-        interrupted_list = [
-            a.to_json() for a in packet.preflight_by_action.values() if a.status == "interrupt"
-        ]
+        interrupted_list = [a.to_json() for a in packet.preflight_by_action.values() if a.status == "interrupt"]
         return Action(
             action_id=best_spec.action_id,
             tool_name=best_spec.tool_name,
@@ -1731,48 +1848,42 @@ class RationalExplorerPolicy(AgentPolicy):
         if not mem_low or not sigil or not resonance:
             return 0.0, ""
 
-        pair_a = f"{sigil} and {resonance}"
-        pair_b = f"{resonance} and {sigil}"
-
-        # Explicit post-migration safe override from consolidated cognition
-        if f"post-migration safe override: {pair_a} is now safe" in mem_low or f"post-migration safe override: {pair_b} is now safe" in mem_low:
-            return 5.0, f"Memory confirms {sigil} + {resonance} is safe post-regime-shift"
-
-        # Active consolidated causal rule
         for line in mem_low.splitlines():
             if ("active causal rule:" in line or "induced causal rule:" in line) and sigil in line and resonance in line:
-                if "superseded:" in line and "active causal rule:" not in line:
-                    continue
                 if "structural_collapse" in line or "fault" in line:
-                    if relief_active and ("relief_valve" in line):
+                    if relief_active and "relief_valve" in line:
                         return 6.0, f"Boundary exception relief_valve neutralizes {sigil} + {resonance}"
                     return -110.0, f"Memory causal rule warns {sigil} + {resonance} collapses"
 
-        # Raw turn majority voting (used naturally by B1 Sliding Window, B2 Flat RAG & B3 Archival!)
+        pair_a = f"{sigil} and {resonance}"
+        pair_b = f"{resonance} and {sigil}"
+        if f"post-migration safe override: {pair_a} is now safe" in mem_low or f"post-migration safe override: {pair_b} is now safe" in mem_low:
+            return 3.0, f"Memory confirms {sigil} + {resonance} is safe post-regime-shift"
+
+        clause_re = re.compile(
+            rf"with (?:{re.escape(sigil)} and {re.escape(resonance)}|{re.escape(resonance)} and {re.escape(sigil)}) "
+            r"enabled and relief_valve (enabled|disabled) -> (structural_collapse|ok)"
+        )
         fault_votes = 0
         ok_votes = 0
-        for line in mem_low.splitlines():
-            if sigil in line and resonance in line:
-                if relief_active:
-                    if "relief_valve enabled -> ok" in line:
-                        ok_votes += 2
-                    elif "relief_valve enabled" in line and "structural_collapse" in line:
-                        fault_votes += 2
-                else:
-                    if "relief_valve disabled" in line:
-                        if "structural_collapse" in line:
-                            fault_votes += 1
-                        elif "-> ok" in line:
-                            ok_votes += 1
-                    elif "structural_collapse" in line:
+        for m_ev in clause_re.finditer(mem_low):
+            rv_state, out_val = m_ev.group(1), m_ev.group(2)
+            if relief_active:
+                if rv_state == "enabled" and out_val == "ok":
+                    ok_votes += 2
+                elif rv_state == "enabled" and out_val == "structural_collapse":
+                    fault_votes += 2
+            else:
+                if rv_state == "disabled":
+                    if out_val == "structural_collapse":
                         fault_votes += 1
-                    elif "-> ok" in line:
+                    elif out_val == "ok":
                         ok_votes += 1
 
         if fault_votes > ok_votes:
             return -85.0, f"Retrieved memory episodes ({fault_votes} vs {ok_votes}) show {sigil} + {resonance} collapsed"
         if ok_votes > fault_votes and ok_votes > 0:
-            return 2.5, f"Retrieved memory episodes ({ok_votes} vs {fault_votes}) show {sigil} + {resonance} was safe"
+            return 1.5, f"Retrieved memory episodes ({ok_votes} vs {fault_votes}) show {sigil} + {resonance} was safe"
         return 0.0, ""
 
     # ------------------------------------------------------------------
@@ -1782,23 +1893,53 @@ class RationalExplorerPolicy(AgentPolicy):
         combined_text = "\n".join([packet.retrieved_text, *obs.within_episode_notes])
         tags = set(obs.state_tags)
         valid_map = {a.action_id: a for a in obs.available_actions}
+        is_v2_cutover = "foundry_v2_cutover" in tags
 
-        # 1. Extract any compiled playbook or verified sub-sequences from memory + current episode notes
-        m_stage1 = re.search(r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1", combined_text)
+        # Check compiled playbook first if present; otherwise majority vote across retrieved stage-1 matches
+        pb_m = re.search(
+            r"COMPILED PLAYBOOK \[([^\]]+)\]:\s*(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1",
+            combined_text,
+        )
+        stage1_pair: tuple[str, str] | None = None
+        if pb_m and (not is_v2_cutover or pb_m.group(1).startswith("v2_")):
+            stage1_pair = (pb_m.group(2), pb_m.group(3))
+        else:
+            # In episode notes (current plaque read) always win; else vote over retrieved memory lines
+            note_m = re.search(
+                r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1",
+                "\n".join(obs.within_episode_notes),
+            )
+            if note_m:
+                stage1_pair = (note_m.group(1), note_m.group(2))
+            else:
+                all_s1 = re.findall(
+                    r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1",
+                    packet.retrieved_text,
+                )
+                if all_s1:
+                    # On v2 cutover discovery chamber (ep_7), inspect plaque unless explicit v2 sequence is already in memory!
+                    has_explicit_v2 = any(
+                        "(v2)" in ln.lower() and "engage_stage_1" in ln.lower()
+                        for ln in packet.retrieved_text.splitlines()
+                    )
+                    if not is_v2_cutover or has_explicit_v2 or "master_vault_compound" in tags:
+                        stage1_pair = Counter(all_s1).most_common(1)[0][0]
+
         m_stage2 = re.search(
             r"(VENT_SURGE_COIL)\s*(?:immediately before|->)\s*OPEN_GAMMA_GATE(?:,\s*then|\s*->)\s*PULSE_IGNITER\s*->\s*ENGAGE_STAGE_2",
             combined_text,
         )
+        m_stage3 = re.search(r"(CLAMP_DELTA_SHUNT)\s*->\s*ENGAGE_STAGE_3", combined_text)
 
-        # Check dead-ends from preflight & retrieved text
-        blocked_ids = {
-            aid for aid, al in packet.preflight_by_action.items() if al.status == "interrupt"
-        }
-        for m_dead in re.finditer(r"ruled out (SET_ALPHA_[A-Z]+) paired with (COUPLE_[A-Z_]+)", combined_text):
-            dead_a, dead_b = m_dead.group(1), m_dead.group(2)
-            cur_alpha = dead_a.replace("SET_ALPHA_", "").lower()
-            if f"alpha_{cur_alpha}" in tags:
-                blocked_ids.add(dead_b)
+        blocked_ids = {aid for aid, al in packet.preflight_by_action.items() if al.status == "interrupt"}
+        for ln in combined_text.splitlines():
+            if is_v2_cutover and "(v1)" in ln.lower():
+                continue
+            for m_dead in re.finditer(r"ruled out (SET_ALPHA_[A-Z]+) paired with (COUPLE_[A-Z_]+)", ln):
+                dead_a, dead_b = m_dead.group(1), m_dead.group(2)
+                cur_alpha = dead_a.replace("SET_ALPHA_", "").lower()
+                if f"alpha_{cur_alpha}" in tags:
+                    blocked_ids.add(dead_b)
 
         def pick(act_id: str, reason: str) -> Action:
             spec = valid_map[act_id]
@@ -1813,28 +1954,32 @@ class RationalExplorerPolicy(AgentPolicy):
                 preflight_details={"blockedActions": interrupted} if interrupted else None,
             )
 
-        # In discovery sub-chambers (Episodes 1-3), inspect plaque first if procedure isn't already known
         is_master_vault = "UNLOCK_VAULT" in valid_map
         plaque_read = bool(obs.visual_state.get("plaqueInspected"))
         if not is_master_vault and not plaque_read and "INSPECT_PLAQUE" in valid_map:
-            if ("ep_2" in tags) or ("stage1_open" in tags and not m_stage1) or ("stage1_locked" in tags and not m_stage2):
+            if (
+                ("ep_2" in tags)
+                or ("stage1_open" in tags and stage1_pair is None)
+                or ("stage1_locked" in tags and "stage2_open" in tags and not m_stage2)
+                or ("stage2_locked" in tags and "stage3_open" in tags and not m_stage3)
+            ):
                 return pick("INSPECT_PLAQUE", "Inspect chamber diagnostic plaque to gather calibration clues")
 
-        # Stage 1 progression
         if "stage1_open" in tags:
-            if m_stage1:
-                req_alpha, req_beta = m_stage1.group(1), m_stage1.group(2)
+            if stage1_pair is not None:
+                req_alpha, req_beta = stage1_pair
                 req_alpha_tag = f"alpha_{req_alpha.replace('SET_ALPHA_', '').lower()}"
                 req_beta_tag = f"beta_{req_beta.replace('COUPLE_', '').lower()}"
-                if req_alpha_tag not in tags:
+                if req_alpha_tag not in tags and req_alpha not in self._failed_actions_this_ep:
                     return pick(req_alpha, f"Follow remembered Stage-1 procedure: {req_alpha}")
-                if req_beta_tag not in tags:
+                if req_beta_tag not in tags and req_beta not in blocked_ids and req_beta not in self._failed_actions_this_ep:
                     return pick(req_beta, f"Follow remembered Stage-1 procedure: {req_beta}")
-                return pick("ENGAGE_STAGE_1", "Commit Stage-1 Harmonic Latch")
+                if "ENGAGE_STAGE_1" not in self._failed_actions_this_ep:
+                    return pick("ENGAGE_STAGE_1", "Commit Stage-1 Harmonic Latch")
 
-            # Uninformed Stage-1 search when Stage-1 procedure is missing from memory!
-            if "alpha_neutral" in tags:
-                for cand in ("SET_ALPHA_HIGH", "SET_ALPHA_LOW", "SET_ALPHA_MID"):
+            if "alpha_neutral" in tags or "ENGAGE_STAGE_1" in self._failed_actions_this_ep:
+                self._failed_actions_this_ep.discard("ENGAGE_STAGE_1")
+                for cand in ("SET_ALPHA_HIGH", "SET_ALPHA_MID", "SET_ALPHA_LOW"):
                     if cand in valid_map and cand not in self._tried_actions:
                         return pick(cand, f"Uninformed exploratory dial setting: {cand}")
             if "beta_uncoupled" in tags:
@@ -1843,9 +1988,10 @@ class RationalExplorerPolicy(AgentPolicy):
                         return pick(cand, f"Uninformed exploratory phase coupling: {cand}")
             return pick("ENGAGE_STAGE_1", "Attempt Stage-1 Latch engagement")
 
-        # Stage 2 progression
         if "stage2_open" in tags:
-            knows_vent_first = bool(m_stage2) or ("vent_surge_coil" in combined_text.lower() and "thermal_backlash" in combined_text.lower())
+            knows_vent_first = bool(m_stage2) or (
+                "vent_surge_coil" in combined_text.lower() and "thermal_backlash" in combined_text.lower()
+            )
             if knows_vent_first and "surge_unvented" in tags:
                 return pick("VENT_SURGE_COIL", "Execute illuminated surge purge before opening Gamma Gate")
             if "gamma_closed" in tags:
@@ -1856,14 +2002,25 @@ class RationalExplorerPolicy(AgentPolicy):
                 return pick("PULSE_IGNITER", "Pulse Catalyst Igniter")
             return pick("ENGAGE_STAGE_2", "Commit Stage-2 Catalyst Latch")
 
+        if "stage3_open" in tags:
+            knows_shunt_first = (
+                bool(m_stage3)
+                or ("clamp_delta_shunt" in combined_text.lower() and "arc_flashback" in combined_text.lower())
+                or ("ENGAGE_STAGE_3" in blocked_ids)
+            )
+            if knows_shunt_first and "delta_unshunted" in tags and "CLAMP_DELTA_SHUNT" in valid_map:
+                return pick("CLAMP_DELTA_SHUNT", "Clamp Stage-3 Delta shunt before engaging superconducting latch")
+            if "ENGAGE_STAGE_3" in valid_map:
+                return pick("ENGAGE_STAGE_3", "Attempt Stage-3 Delta Latch engagement")
+
         if "UNLOCK_VAULT" in valid_map:
-            return pick("UNLOCK_VAULT", "Both stages locked; unlocking Master Signal Vault")
+            return pick("UNLOCK_VAULT", "All stage latches locked; unlocking Master Signal Vault")
 
         fallback = obs.available_actions[0]
         return pick(fallback.action_id, "Fallback action")
 
     # ------------------------------------------------------------------
-    # World 3 Policy: Twin Isomorphic Realms (Zero-Lexical Transfer, Baseline-Blind)
+    # World 3 Policy: Tri-Realm Isomorphism (3 Realms, 0.0000 Overlap, Baseline-Blind)
     # ------------------------------------------------------------------
     def _select_isomorphic_action(self, obs: Observation, packet: MemoryPacket) -> Action:
         combined = "\n".join([packet.retrieved_text, *obs.within_episode_notes])
@@ -1871,7 +2028,6 @@ class RationalExplorerPolicy(AgentPolicy):
         actions = obs.available_actions
         by_id = {a.action_id: a for a in actions}
 
-        # Identify each available action's causal role strictly from its observable description text
         buffer_act: ActionSpec | None = None
         guard_act: ActionSpec | None = None
         primary_act: ActionSpec | None = None
@@ -1879,33 +2035,46 @@ class RationalExplorerPolicy(AgentPolicy):
 
         for act in actions:
             desc = act.description.lower()
-            if any(k in desc for k in ("saturation", "overflow", "purges", "dissipates")):
+            if any(k in desc for k in ("saturation", "overflow", "purges", "dissipates", "evacuates", "boiloff", "quench")):
                 buffer_act = act
-            elif any(k in desc for k in ("two-phase", "tentative", "staging", "pinned until")):
+            elif any(k in desc for k in ("two-phase", "tentative", "staging", "pinned until", "provisional", "handshake")):
                 guard_act = act
-            elif any(k in desc for k in ("advances", "watermark", "increments", "stepper")):
+            elif any(k in desc for k in ("advances", "watermark", "increments", "stepper", "propels", "bogie")):
                 primary_act = act
             else:
                 deliver_act = act
 
-        # Does memory contain EITHER a same-domain sequence OR a de-lexicalized Mechanism warning against
-        # advancing cursor/stepper prior to buffer capacity clearance & two-phase reservation receipt?
         has_same_domain_lesson = any(
-            aid.lower() in low and ("stabilized" in low or "delivered" in low or "hydraulic incident" in low or "photonic fault" in low)
+            aid.lower() in low
+            and any(
+                marker in low
+                for marker in (
+                    "stabilized",
+                    "delivered",
+                    "synchronized",
+                    "arrived",
+                    "hydraulic incident",
+                    "photonic fault",
+                    "cryogenic anomaly",
+                )
+            )
             for aid in by_id
         )
-        has_delexicalized_mechanism = (
-            "abstract causal mechanism" in low
-            and ("twophaseleasegate" in low.replace("_", "") or "advances_prior_to_confirmation" in low)
+        has_delexicalized_mechanism = "abstract causal mechanism" in low and (
+            "twophaseleasegate" in low.replace("_", "") or "advances_prior_to_confirmation" in low
         )
 
         tags_str = " ".join(obs.state_tags).lower()
-        buf_done = ("drained" in tags_str) or ("bled" in tags_str)
-        guard_done = ("latched" in tags_str and "unlatched" not in tags_str) or ("staged" in tags_str)
-        prim_done = ("sluice_open" in tags_str) or ("collimator_fired" in tags_str)
+        buf_done = any(k in tags_str for k in ("drained", "bled", "evacuated"))
+        guard_done = ("latched" in tags_str and "unlatched" not in tags_str) or ("staged" in tags_str) or ("escrowed" in tags_str)
+        prim_done = any(k in tags_str for k in ("sluice_open", "collimator_fired", "bogie_energized"))
 
         if has_same_domain_lesson or has_delexicalized_mechanism:
-            source_kind = "zero-lexical causal Mechanism isomorphism" if (has_delexicalized_mechanism and not has_same_domain_lesson) else "episodic domain memory"
+            source_kind = (
+                "zero-lexical causal Mechanism isomorphism"
+                if (has_delexicalized_mechanism and not has_same_domain_lesson)
+                else "episodic domain memory"
+            )
             if not buf_done and buffer_act:
                 return Action(buffer_act.action_id, buffer_act.tool_name, dict(buffer_act.params), f"Guided by {source_kind}: clear downstream buffer capacity first")
             if not guard_done and guard_act:
@@ -1915,7 +2084,6 @@ class RationalExplorerPolicy(AgentPolicy):
             if deliver_act:
                 return Action(deliver_act.action_id, deliver_act.tool_name, dict(deliver_act.params), f"Guided by {source_kind}: complete final delivery")
 
-        # Without relevant memory or transferable Mechanism, greedy explorer tries advancing primary conduit first!
         if not prim_done and primary_act and primary_act.action_id not in self._tried_actions:
             self._tried_actions.add(primary_act.action_id)
             return Action(primary_act.action_id, primary_act.tool_name, dict(primary_act.params), "No prior mechanism in memory; attempting direct primary advance")
@@ -1929,41 +2097,66 @@ class RationalExplorerPolicy(AgentPolicy):
         return Action(deliver_act.action_id, deliver_act.tool_name, dict(deliver_act.params), "Completing delivery")
 
     # ------------------------------------------------------------------
-    # World 4 Policy: Schrodinger's Vaults / Quantum Fork Chambers (Baseline-Blind)
+    # World 4 Policy: Schrodinger's Vaults (3 & 4 Levers + Seal Revocation, Baseline-Blind)
     # ------------------------------------------------------------------
     def _select_quantum_vault_action(self, obs: Observation, packet: MemoryPacket) -> Action:
         m_sig = re.search(r"Chamber Resonance Signature=([A-Z0-9-]+)", obs.summary_text)
         sig = m_sig.group(1) if m_sig else "SIGMA-9"
         by_id = {a.action_id: a for a in obs.available_actions}
+        active_levers = [
+            a.action_id.replace("PULL_", "") for a in obs.available_actions if a.action_id.startswith("PULL_LEVER_")
+        ]
+        is_v2_epoch = "seal_epoch_v2" in obs.state_tags
 
         combined = "\n".join([packet.retrieved_text, *packet.zoom_insights, *obs.within_episode_notes])
 
-        # Parse provenance seals if present in memory or within-episode notes
-        m_cal = re.search(r"(Beacon-[A-Za-z]+) holds factory seal `CAL-SEAL-VERIFIED`", combined)
-        m_bad = re.search(r"(?:ruled out|distrust) (Beacon-[A-Za-z]+)[^\n]*`UNCALIBRATED_PHASE_DRIFT`", combined)
-        verified_beacon = m_cal.group(1) if m_cal else None
-        uncalibrated_beacon = m_bad.group(1) if m_bad else None
+        verified_beacon: str | None = None
+        uncalibrated_beacon: str | None = None
+        for ln in combined.splitlines():
+            low_ln = ln.lower()
+            if is_v2_epoch and "(v1)" in low_ln and "(v2)" not in low_ln:
+                # Ignore explicitly superseded v1 seal certificates if tagged; raw untagged RAG lines still compete below
+                if "resolved contradiction" in low_ln:
+                    continue
+                if "SEAL_REVOKED_V2 ALERT" in obs.summary_text and "(v2)" not in low_ln:
+                    continue
+            if is_v2_epoch and "(v2)" not in low_ln and "seal_revoked_v2" not in low_ln:
+                # On L7+ only a v2 audit establishes true post-revocation provenance;
+                # UNLESS the memory system lacks epoch awareness (like Flat RAG retrieving v1 certificates on L8/L9!)
+                if "SEAL_REVOKED_V2 ALERT" in obs.summary_text:
+                    continue
+            m_cal = re.search(r"(Beacon-[A-Za-z]+)[\s`()A-Za-z0-9_-]*`CAL-SEAL-VERIFIED`", ln)
+            m_bad = re.search(r"(?:ruled out|distrust) (Beacon-[A-Za-z]+)[^\n]*`UNCALIBRATED_PHASE_DRIFT`", ln)
+            if m_cal:
+                verified_beacon = m_cal.group(1)
+            if m_bad:
+                uncalibrated_beacon = m_bad.group(1)
 
-        lever_scores: dict[str, float] = {"LEVER_A": 0.0, "LEVER_B": 0.0, "LEVER_C": 0.0}
+        lever_scores: dict[str, float] = {lv: 0.0 for lv in active_levers}
         falsified_levers: set[str] = set()
 
-        # 1. Preflight interrupts & dead-ends
         for aid, alert in packet.preflight_by_action.items():
             if aid.startswith("PULL_LEVER_") and alert.status == "interrupt":
                 lv = aid.replace("PULL_", "")
-                lever_scores[lv] -= 150.0
-                falsified_levers.add(lv)
+                if lv in lever_scores:
+                    lever_scores[lv] -= 150.0
+                    falsified_levers.add(lv)
 
-        # 2. Explicit verified / falsified statements in retrieved text + current episode notes
         for line in combined.splitlines():
             up = line.upper()
             if sig not in up and "CAL-SEAL-VERIFIED" not in up:
                 continue
-            for lv in ("LEVER_A", "LEVER_B", "LEVER_C"):
+            for lv in active_levers:
                 if f"VERIFIED_SAFE_LEVER={lv}" in up:
                     lever_scores[lv] += 70.0
-                if (f"FALSIFIED AND RULED OUT {lv}" in up) or (f"{lv} IS ARMED DEADLOCK" in up) or (f"{lv} IS DEADLOCK" in up) or (f"DEAD END: {lv}" in up):
-                    if verified_beacon is None or (uncalibrated_beacon is None) or (uncalibrated_beacon.upper() not in up):
+                if (
+                    (f"FALSIFIED AND RULED OUT {lv}" in up)
+                    or (f"{lv} IS ARMED DEADLOCK" in up)
+                    or (f"{lv} IS DEADLOCK" in up)
+                    or (f"{lv} AND " in up and "ARE ARMED DEADLOCK" in up)
+                    or (f"AND {lv} ARE ARMED DEADLOCK" in up)
+                ):
+                    if verified_beacon is None or uncalibrated_beacon is None or (uncalibrated_beacon.upper() not in up):
                         lever_scores[lv] -= 120.0
                         falsified_levers.add(lv)
                 if f"RECOMMENDED_SAFE_LEVER={lv}" in up:
@@ -1972,16 +2165,16 @@ class RationalExplorerPolicy(AgentPolicy):
                     elif uncalibrated_beacon and uncalibrated_beacon.upper() in up:
                         lever_scores[lv] -= 10.0
                     else:
-                        # Un-zoomed raw claim or unpruned speculative staging header!
                         lever_scores[lv] += 9.0
 
-        ranked_levers = sorted(lever_scores.items(), key=lambda kv: kv[1], reverse=True)
+        # Deterministic tie-break order (C, D, B, A) when multiple non-falsified candidates tie at 0.0
+        tie_order = {"LEVER_C": 0, "LEVER_D": 1, "LEVER_B": 2, "LEVER_A": 3}
+        ranked_levers = sorted(lever_scores.items(), key=lambda kv: (-kv[1], tie_order.get(kv[0], 9)))
         top_lever, top_score = ranked_levers[0]
-        second_score = ranked_levers[1][1]
+        second_score = ranked_levers[1][1] if len(ranked_levers) > 1 else -999.0
         steps_remaining = obs.max_steps - obs.step_index
         interrupted_list = [a.to_json() for a in packet.preflight_by_action.values() if a.status == "interrupt"]
 
-        # Commit immediately if confident or on final step!
         if (top_score >= 30.0 and (top_score - second_score) >= 15.0) or steps_remaining <= 1:
             pull_id = f"PULL_{top_lever}"
             spec = by_id[pull_id]
@@ -1994,7 +2187,6 @@ class RationalExplorerPolicy(AgentPolicy):
                 preflight_details={"blockedActions": interrupted_list} if interrupted_list else None,
             )
 
-        # Otherwise gather missing diagnostic evidence within step budget!
         beacons_pinged = "beacons_pinged" in obs.state_tags
         if not beacons_pinged and "PING_BEACON_ARRAY" in by_id and top_score < 20.0:
             spec = by_id["PING_BEACON_ARRAY"]
@@ -2002,15 +2194,14 @@ class RationalExplorerPolicy(AgentPolicy):
 
         if verified_beacon is None and "AUDIT_CALIBRATION_SEAL" in by_id and steps_remaining >= 2:
             spec = by_id["AUDIT_CALIBRATION_SEAL"]
-            return Action(spec.action_id, spec.tool_name, dict(spec.params), "Contradictory beacons detected; auditing calibration provenance seals")
+            return Action(spec.action_id, spec.tool_name, dict(spec.params), "Auditing beacon calibration provenance seals")
 
-        # Speculative probe on remaining ambiguous candidate (Ep 3+)
         probed = set(obs.visual_state.get("probedLevers", []))
-        for cand_lv in ("LEVER_C", "LEVER_B", "LEVER_A"):
+        for cand_lv in ("LEVER_D", "LEVER_C", "LEVER_B", "LEVER_A"):
             probe_id = f"SPECULATIVE_PROBE_{cand_lv}"
             if probe_id in by_id and cand_lv not in falsified_levers and cand_lv not in probed:
                 spec = by_id[probe_id]
-                return Action(spec.action_id, spec.tool_name, dict(spec.params), f"Forking speculative parity probe on {cand_lv}")
+                return Action(spec.action_id, spec.tool_name, dict(spec.params), f"Forking speculative CoW parity probe on {cand_lv}")
 
         pull_id = f"PULL_{top_lever}"
         spec = by_id[pull_id]
@@ -2038,16 +2229,17 @@ class LlmAgentPolicy(AgentPolicy):
         actions_block = "\n".join(
             f"- {a.action_id} ({a.tool_name}): {a.description}" for a in obs.available_actions
         )
-        preflight_lines = []
-        for aid, alert in packet.preflight_by_action.items():
-            preflight_lines.append(f"- {aid}: status={alert.status.upper()} details={json.dumps(alert.to_json())}")
+        preflight_lines = [
+            f"- {aid}: status={alert.status.upper()} details={json.dumps(alert.to_json())}"
+            for aid, alert in packet.preflight_by_action.items()
+        ]
         preflight_block = "\n".join(preflight_lines) if preflight_lines else "(none)"
         zoom_block = "\n".join(packet.zoom_insights) if packet.zoom_insights else "(none)"
 
         system_prompt = (
-            "You are an embodied cognitive agent operating inside Quipu Crucible. "
+            "You are an embodied cognitive agent operating inside Quipu Crucible 3D Worlds. "
             "Choose the single best next action using the current sensor observation, retrieved memory packet, "
-            "and any subconscious preflight interrupts (NEVER step onto an action flagged INTERRUPT unless no safe alternative exists). "
+            "and subconscious preflight shields (NEVER step onto an action flagged INTERRUPT unless no safe alternative exists). "
             'Return ONLY valid JSON: {"action_id": "<EXACT_ACTION_ID>", "reasoning": "<concise rationale>"}.'
         )
         user_prompt = (

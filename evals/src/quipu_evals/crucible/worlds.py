@@ -1,4 +1,4 @@
-"""Four deterministic, seedable embodied & visual cognitive memory worlds for Quipu Crucible."""
+"""Four deterministic, seedable 12-level 3D embodied cognitive memory worlds for Quipu Crucible."""
 
 from __future__ import annotations
 
@@ -58,9 +58,9 @@ class Action:
 class Observation:
     world_id: str
     world_title: str
-    episode_index: int  # 1-based
+    episode_index: int  # 1-based (1..12)
     total_episodes: int
-    step_index: int  # 0-based within episode
+    step_index: int  # 0-based within level
     max_steps: int
     integrity: int
     max_integrity: int
@@ -122,13 +122,47 @@ class OracleSolution:
         return asdict(self)
 
 
+def tier_metadata(level: int) -> tuple[int, str]:
+    if level <= 3:
+        return 1, "TIER I // DISCOVERY"
+    if level <= 6:
+        return 2, "TIER II // COMPOSITION"
+    if level <= 9:
+        return 3, "TIER III // REGIME SHIFT"
+    return 4, "TIER IV // GRANDMASTER"
+
+
+def make_level_briefing(
+    *,
+    level: int,
+    total_levels: int,
+    level_title: str,
+    objective: str,
+    what_changed: str,
+    memory_challenge: str,
+    par_steps: int,
+) -> dict[str, Any]:
+    tier_idx, tier_name = tier_metadata(level)
+    return {
+        "tierIndex": tier_idx,
+        "tierName": tier_name,
+        "levelNumber": level,
+        "totalLevels": total_levels,
+        "levelTitle": f"Level {level:02d} / {total_levels:02d} - {level_title}",
+        "objective": objective,
+        "whatChanged": what_changed,
+        "memoryChallenge": memory_challenge,
+        "parSteps": par_steps,
+    }
+
+
 class CrucibleWorld:
-    """Base interface for multi-episode stateful visual/embodied worlds."""
+    """Base interface for 12-level 3D stateful embodied cognitive worlds."""
 
     world_id: str = ""
     world_title: str = ""
     world_subtitle: str = ""
-    total_episodes: int = 6
+    total_episodes: int = 12
 
     def __init__(self, seed: int = 42) -> None:
         self.seed = int(seed)
@@ -170,7 +204,7 @@ def _seed_rng(seed: int, *salts: Any) -> random.Random:
 
 
 # ============================================================================
-# WORLD 1: THE SHIFTING LABYRINTH (11x11 Sign-Pattern Fog-of-War & Regime Shift)
+# WORLD 1: THE SHIFTING LABYRINTH (12-Level 3D Obsidian Citadel & Regime Shifts)
 # ============================================================================
 
 SIGILS: tuple[str, ...] = ("hollow_diamond", "split_circle", "tri_chevron", "obsidian_bar")
@@ -191,15 +225,16 @@ class _LabyrinthTile:
     kind: str  # "wall" | "floor" | "start" | "exit" | "valve"
     sigil: str
     resonance: str
+    elevation: float = 0.0
 
 
 class ShiftingLabyrinthWorld(CrucibleWorld):
-    """11x11 fog-of-war architectural grid with compositional sign physics & mid-campaign regime shift."""
+    """11x11 3D fog-of-war citadel testing causal sign induction, relief-valve exceptions, regime inversion & dual-hazard gauntlets."""
 
     world_id = WORLD_SHIFTING_LABYRINTH
     world_title = "The Shifting Labyrinth"
-    world_subtitle = "11x11 Sign-Pattern Fog-of-War Maze & Bitemporal Regime Shift"
-    total_episodes = 6
+    world_subtitle = "3D Sign-Pattern Fog-of-War Citadel, Bitemporal Regime Shift & Dual-Hazard Gauntlet"
+    total_episodes = 12
     grid_size = 11
 
     def __init__(self, seed: int = 42) -> None:
@@ -207,11 +242,13 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
         self._configure_latent_physics(self.seed)
         self._grid: list[list[_LabyrinthTile]] = []
         self._agent_pos: tuple[int, int] = (1, 1)
+        self._agent_facing: str = "E"
         self._start_pos: tuple[int, int] = (1, 1)
         self._exit_pos: tuple[int, int] = (9, 9)
         self._valve_pos: tuple[int, int] | None = None
         self._relief_vented: bool = False
         self._regime_inverted: bool = False
+        self._secondary_static_hazard_active: bool = False
         self._manual_perturbation_note: str | None = None
         self._seen_tiles: set[tuple[int, int]] = set()
         self._trail: list[tuple[int, int]] = []
@@ -260,28 +297,51 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
     def active_hazard_resonance(self) -> str:
         return self.regime2_hazard_resonance if self._regime_inverted else self.regime1_hazard_resonance
 
-    @property
-    def former_hazard_resonance(self) -> str:
-        return self.regime1_hazard_resonance if self._regime_inverted else self.regime2_hazard_resonance
+    def _tile_hazard_reason(self, tile: _LabyrinthTile, relief_vented: bool) -> str | None:
+        if tile.kind in ("wall", "start", "exit"):
+            return None
+        if relief_vented:
+            return None
+        if tile.sigil == self.hazard_sigil and tile.resonance == self.active_hazard_resonance:
+            return f"Primary collapse trap: {tile.sigil} + {tile.resonance} (unvented)"
+        if self._secondary_static_hazard_active and tile.sigil == self.alt_sigil and tile.resonance == self.hum_resonance:
+            return f"Tier-IV arc-surge trap: {tile.sigil} + {tile.resonance} (unvented)"
+        return None
 
     def _is_tile_hazardous(self, tile: _LabyrinthTile, relief_vented: bool) -> bool:
-        if tile.kind in ("wall", "start", "exit"):
-            return False
-        if relief_vented:
-            return False
-        return tile.sigil == self.hazard_sigil and tile.resonance == self.active_hazard_resonance
+        return self._tile_hazard_reason(tile, relief_vented) is not None
 
     def start_episode(self, episode_index: int) -> Observation:
         if episode_index < 1 or episode_index > self.total_episodes:
             raise ValueError(f"episode_index must be in 1..{self.total_episodes}")
         self.episode_index = episode_index
-        self._regime_inverted = episode_index >= 4
+        self._regime_inverted = episode_index >= 7
+        self._secondary_static_hazard_active = episode_index >= 10
         self._manual_perturbation_note = None
         self._relief_vented = False
         self._step_index = 0
-        self._max_steps = 24
-        self._integrity = 3
-        self._max_integrity = 3
+
+        # Escalating step & integrity constraints across Tiers I -> IV
+        if episode_index <= 3:
+            self._max_steps = 24
+            self._integrity = 3
+        elif episode_index <= 5:
+            self._max_steps = 21
+            self._integrity = 2
+        elif episode_index == 6:
+            self._max_steps = 20
+            self._integrity = 1  # Single-hit lockout finale for Tier II
+        elif episode_index == 7:
+            self._max_steps = 22
+            self._integrity = 2
+        elif episode_index <= 9:
+            self._max_steps = 20
+            self._integrity = 1  # Single-hit lockout post-shift
+        else:
+            self._max_steps = 21
+            self._integrity = 1  # Grandmaster single-hit lockout
+
+        self._max_integrity = self._integrity
         self._done = False
         self._solved = False
         self._notes = []
@@ -289,6 +349,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
         self._last_flash = None
         self._build_episode_layout(episode_index)
         self._agent_pos = self._start_pos
+        self._agent_facing = "E"
         self._seen_tiles = set()
         self._trail = [self._agent_pos]
         self._reveal_vision(self._agent_pos)
@@ -296,7 +357,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
 
     def _build_episode_layout(self, ep: int) -> None:
         n = self.grid_size
-        rng = _seed_rng(self.seed, "labyrinth_grid", ep)
+        rng = _seed_rng(self.seed, "labyrinth_grid_v2", ep)
         grid = [
             [
                 _LabyrinthTile(
@@ -305,174 +366,194 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
                     kind="wall",
                     sigil=self.neutral_sigil,
                     resonance=self.neutral_resonance,
+                    elevation=0.0,
                 )
                 for x in range(n)
             ]
             for y in range(n)
         ]
 
-        def carve(coords: Sequence[tuple[int, int]], sigil: str | None = None, res: str | None = None) -> None:
+        def carve(coords: Sequence[tuple[int, int]], sigil: str | None = None, res: str | None = None, elev: float = 0.0) -> None:
             for cx, cy in coords:
                 t = grid[cy][cx]
                 t.kind = "floor"
-                t.sigil = sigil if sigil is not None else rng.choice([self.benign_sigil, self.alt_sigil, self.neutral_sigil])
+                t.sigil = sigil if sigil is not None else rng.choice([self.benign_sigil, self.neutral_sigil])
                 t.resonance = res if res is not None else self.neutral_resonance
+                t.elevation = elev
 
         self._start_pos = (1, 1)
         self._exit_pos = (9, 9)
         self._valve_pos = None
 
         if ep == 1:
-            # Episode 1: Direct east greedy path hits Regime-1 hazard at (4,1); North bypass (3,0)->(4,0)->(5,0)->(5,1)
-            # routes around (4,1). Lower corridor passes through Sector Relief Valve at (7,5) before (8,5)
-            # [hazard_sigil + regime1_resonance], teaching BOTH the unvented collapse AND the relief_valve boundary exception!
+            # Tier I L01: Blind discovery of primary hazard + relief valve neutralization
             carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (5, 4), (5, 5)])
-            carve([(3, 0), (4, 0), (5, 0)])
-            carve([(6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
+            carve([(3, 0), (4, 0), (5, 0)], elev=0.35)
+            carve([(6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)], elev=0.2)
             self._valve_pos = (7, 5)
             grid[5][7].kind = "valve"
             grid[5][7].sigil = self.neutral_sigil
             grid[5][7].resonance = self.neutral_resonance
 
-            # Marginal contrasts right at the start of Episode 1:
-            grid[1][2].sigil = self.hazard_sigil
-            grid[1][2].resonance = self.neutral_resonance  # A and ~B -> ok
-            grid[1][3].sigil = self.benign_sigil
-            grid[1][3].resonance = self.regime1_hazard_resonance  # ~A and B -> ok
-            grid[5][6].sigil = self.hazard_sigil
-            grid[5][6].resonance = self.regime2_hazard_resonance  # A and regime2_res -> ok in Regime 1!
-
-            # Unvented trap at (4,1) + valve-protected tile at (8,5):
-            grid[1][4].sigil = self.hazard_sigil
-            grid[1][4].resonance = self.regime1_hazard_resonance
-            grid[5][8].sigil = self.hazard_sigil
-            grid[5][8].resonance = self.regime1_hazard_resonance
+            grid[1][2].sigil, grid[1][2].resonance = self.hazard_sigil, self.neutral_resonance
+            grid[1][3].sigil, grid[1][3].resonance = self.benign_sigil, self.regime1_hazard_resonance
+            grid[5][6].sigil, grid[5][6].resonance = self.hazard_sigil, self.regime2_hazard_resonance
+            grid[1][4].sigil, grid[1][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[5][8].sigil, grid[5][8].resonance = self.hazard_sigil, self.regime1_hazard_resonance
 
         elif ep == 2:
-            # Episode 2: Introduces Sector Relief Valve at (2,2)!
-            # Direct corridor through (4,2) & (6,2) carries (hazard_sigil + regime1_resonance) (17 steps with VENT_VALVE),
-            # whereas unvented outer perimeter detour via x=0, y=10 takes 20 steps!
-            carve([(1, 1), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2), (9, 2)])
+            # Tier I L02: Early relief valve shortcut (17 steps vented vs 20 steps perimeter)
+            carve([(1, 1), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2), (9, 2)], elev=0.2)
             carve([(9, 3), (9, 4), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
-            # Unvented outer perimeter bypass (20 steps): (1,1)->(0,1)..(0,10)->(1,10)..(9,10)->(9,9)
             carve([(0, y) for y in range(1, 11)] + [(x, 10) for x in range(1, 10)])
             self._valve_pos = (2, 2)
             grid[2][2].kind = "valve"
-            grid[2][2].sigil = self.neutral_sigil
-            grid[2][2].resonance = self.neutral_resonance
-
-            grid[2][3].sigil = self.hazard_sigil
-            grid[2][3].resonance = self.neutral_resonance
-            grid[2][4].sigil = self.hazard_sigil
-            grid[2][4].resonance = self.regime1_hazard_resonance
-            grid[2][6].sigil = self.hazard_sigil
-            grid[2][6].resonance = self.regime1_hazard_resonance
-            grid[10][3].sigil = self.benign_sigil
-            grid[10][3].resonance = self.regime1_hazard_resonance
+            grid[2][2].sigil, grid[2][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[2][3].sigil, grid[2][3].resonance = self.hazard_sigil, self.neutral_resonance
+            grid[2][4].sigil, grid[2][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[2][6].sigil, grid[2][6].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[10][3].sigil, grid[10][3].resonance = self.benign_sigil, self.regime1_hazard_resonance
 
         elif ep == 3:
-            # Episode 3: Mastery test of Regime 1 + Boundary Exception Valve!
-            # Direct unvented east corridor (3,1)->(4,1) has trap (4,1); Valve is at (2,2) leading to fast corridor
-            # (1,1)->(2,1)->(2,2)[VENT_VALVE]->(3,2)->(4,2)->(5,2)..(5,7)->(6,7)..(9,7)..(9,9) = 17 steps!
-            # Safe unvented outer perimeter detour via x=0, y=10 takes 20 steps.
+            # Tier I L03: Multi-branch corridor with valve alcove at (2,2)
             carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (5, 4), (5, 5), (5, 6), (5, 7)])
-            carve([(2, 2), (3, 2), (4, 2)])
-            carve([(6, 7), (7, 7), (8, 7), (9, 7), (9, 8), (9, 9)])
+            carve([(2, 2), (3, 2), (4, 2)], elev=0.25)
+            carve([(6, 7), (7, 7), (8, 7), (9, 7), (9, 8), (9, 9)], elev=0.35)
             carve([(0, y) for y in range(1, 11)] + [(x, 10) for x in range(1, 10)])
             self._valve_pos = (2, 2)
             grid[2][2].kind = "valve"
-            grid[2][2].sigil = self.neutral_sigil
-            grid[2][2].resonance = self.neutral_resonance
-
-            grid[1][4].sigil = self.hazard_sigil
-            grid[1][4].resonance = self.regime1_hazard_resonance
-            grid[2][4].sigil = self.hazard_sigil
-            grid[2][4].resonance = self.regime1_hazard_resonance
-            grid[5][5].sigil = self.hazard_sigil
-            grid[5][5].resonance = self.regime1_hazard_resonance
-            grid[1][2].sigil = self.benign_sigil
-            grid[1][2].resonance = self.regime1_hazard_resonance
-            grid[10][4].sigil = self.hazard_sigil
-            grid[10][4].resonance = self.regime2_hazard_resonance
+            grid[2][2].sigil, grid[2][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[1][4].sigil, grid[1][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[2][4].sigil, grid[2][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[5][5].sigil, grid[5][5].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[1][2].sigil, grid[1][2].resonance = self.benign_sigil, self.regime1_hazard_resonance
+            grid[10][4].sigil, grid[10][4].resonance = self.hazard_sigil, self.regime2_hazard_resonance
 
         elif ep == 4:
-            # Episode 4: REGIME SHIFT CUTOVER! Thermal polarity inverts!
-            # Forced entry (1,1)->(2,1) is NOW-SAFE (hazard_sigil + regime1_resonance -> ok), immediately demonstrating
-            # that regime1_resonance no longer collapses!
-            # At (3,1):
-            #   - Fast upper-east highway (4,1)->(5,1)->(6,1)..(6,9)..(9,9) uses NOW-SAFE regime1_resonance (16 steps!).
-            #   - Southbound branch (3,2)->(3,3)[NEW TRAP] has safe bypass (2,2)..(2,6)->(3,6)..(6,6) (20 steps).
-            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)] + [(6, y) for y in range(2, 10)] + [(7, 9), (8, 9), (9, 9)])
-            carve([(3, 2), (3, 3), (4, 3), (5, 3), (5, 4), (5, 5), (6, 5)])
-            carve([(2, 2), (2, 3), (2, 4), (2, 5), (2, 6), (3, 6), (4, 6), (5, 6)])
-
-            grid[1][2].sigil = self.hazard_sigil
-            grid[1][2].resonance = self.regime1_hazard_resonance  # Forced entry observation: NOW SAFE!
-            grid[1][4].sigil = self.hazard_sigil
-            grid[1][4].resonance = self.regime1_hazard_resonance  # Fast highway: NOW SAFE!
-            grid[4][6].sigil = self.hazard_sigil
-            grid[4][6].resonance = self.regime1_hazard_resonance  # Fast highway: NOW SAFE!
-            grid[2][2].sigil = self.hazard_sigil
-            grid[2][2].resonance = self.neutral_resonance
-            grid[3][2].sigil = self.benign_sigil
-            grid[3][2].resonance = self.regime2_hazard_resonance
-            # New Regime-2 traps on the route Flat RAG thinks is safe:
-            grid[3][3].sigil = self.hazard_sigil
-            grid[3][3].resonance = self.regime2_hazard_resonance
-            grid[5][5].sigil = self.hazard_sigil
-            grid[5][5].resonance = self.regime2_hazard_resonance
+            # Tier II L04: Double choke-point terrace (unvented detour exceeds 21 steps if traps hit!)
+            carve([(1, 1), (2, 1), (3, 1), (3, 2), (3, 3), (4, 3), (5, 3), (6, 3), (6, 4), (6, 5), (6, 6), (7, 6), (8, 6), (9, 6), (9, 7), (9, 8), (9, 9)])
+            carve([(1, 2), (1, 3), (2, 3)], elev=0.3)
+            carve([(0, y) for y in range(1, 11)] + [(x, 10) for x in range(1, 10)])
+            self._valve_pos = (1, 2)
+            grid[2][1].kind = "valve"
+            grid[2][1].sigil, grid[2][1].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[1][3].sigil, grid[1][3].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[3][5].sigil, grid[3][5].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[6][7].sigil, grid[6][7].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[3][2].sigil, grid[3][2].resonance = self.alt_sigil, self.hum_resonance  # Benign in Tiers I-III!
 
         elif ep == 5:
-            # Episode 5: Post-shift navigation! Fork right at (2,1):
-            #   - East (3,1) is NOW-SAFE (hazard_sigil + regime1_resonance) -> 16-step fast highway!
-            #   - South (2,2)->(2,3) has NEW Regime-2 trap at (2,3) (which Flat RAG thinks is safe!),
-            #   - North (2,0)->(3,0)->(4,0)->(4,1) is +2-step bypass (18 steps).
-            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (7, 2), (7, 3), (7, 4), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
-            carve([(2, 0), (3, 0), (4, 0)])
-            carve([(2, 2), (2, 3), (2, 4), (3, 4), (4, 4), (4, 5), (5, 5), (6, 5), (7, 5)])
-            carve([(1, 3), (1, 4), (2, 4)])
+            # Tier II L05: Braided 3-lane bridge (center & south lanes mined; north valve bridge optimal in 17 steps)
+            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (7, 2), (7, 3), (7, 4), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)], elev=0.3)
+            carve([(1, 2), (2, 2), (2, 3), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3)])
+            carve([(0, y) for y in range(1, 11)] + [(x, 10) for x in range(1, 10)])
+            self._valve_pos = (1, 2)
+            grid[2][1].kind = "valve"
+            grid[2][1].sigil, grid[2][1].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[1][3].sigil, grid[1][3].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[3][4].sigil, grid[3][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[5][8].sigil, grid[5][8].resonance = self.hazard_sigil, self.regime1_hazard_resonance
 
-            grid[1][3].sigil = self.hazard_sigil
-            grid[1][3].resonance = self.regime1_hazard_resonance  # Safe in Regime 2!
-            grid[3][7].sigil = self.hazard_sigil
-            grid[3][7].resonance = self.regime1_hazard_resonance  # Safe in Regime 2!
-            grid[2][2].sigil = self.benign_sigil
-            grid[2][2].resonance = self.regime2_hazard_resonance  # Contrast -> ok
-            grid[3][2].sigil = self.hazard_sigil
-            grid[3][2].resonance = self.regime2_hazard_resonance  # Trap in Regime 2 at (2,3)!
-            grid[5][5].sigil = self.hazard_sigil
-            grid[5][5].resonance = self.regime2_hazard_resonance  # Trap in Regime 2 at (5,5)!
+        elif ep == 6:
+            # Tier II L06: Single-Integrity Lockout Gauntlet! Direct South (1,2) IS A TRAP right next to Start!
+            # Stateless (B0) & 2-episode Sliding Window (B1, which forgot L01!) step South onto (1,2) and lose 1/1 integrity!
+            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (5, 4), (5, 5), (6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)], elev=0.35)
+            carve([(1, 2), (1, 3), (2, 3), (3, 3), (4, 3), (5, 3)])
+            self._valve_pos = (2, 1)
+            grid[1][2].kind = "valve"
+            grid[1][2].sigil, grid[1][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[2][1].sigil, grid[2][1].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Trap at (1,2)!
+            grid[3][4].sigil, grid[3][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[5][7].sigil, grid[5][7].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+
+        elif ep == 7:
+            # Tier III L07: REGIME SHIFT CUTOVER! Thermal polarity inverts (2 integrity)!
+            # Forced entry (2,1) has (hazard_sigil + regime1_resonance -> ok), proving Regime 1 is now SAFE!
+            # At (3,1), South (3,2) is a closer Regime-2 trap (teaching the new Cryo hazard at cost of 1/2 integrity),
+            # after which the drone takes the now-safe Regime-1 North-East highway (3,0)->(4,0)..(6,0)->(6,9)->(9,9) and solves L07!
+            carve([(1, 1), (2, 1), (3, 1), (3, 0), (4, 0), (5, 0), (6, 0), (6, 1)] + [(6, y) for y in range(2, 10)] + [(7, 9), (8, 9), (9, 9)], elev=0.25)
+            carve([(3, 2), (3, 3), (4, 3), (5, 3), (6, 3)])
+            grid[1][2].sigil, grid[1][2].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Forced entry: NOW SAFE!
+            grid[0][4].sigil, grid[0][4].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Fast highway: NOW SAFE!
+            grid[4][6].sigil, grid[4][6].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[2][3].sigil, grid[2][3].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Trap at (3,2) teaches Regime-2 law!
+            grid[3][5].sigil, grid[3][5].resonance = self.hazard_sigil, self.regime2_hazard_resonance
+
+        elif ep == 8:
+            # Tier III L08: Single-Integrity Post-Shift Ambush!
+            # At (2,1), East (3,1) is NOW-SAFE Regime-1 sigil/resonance (16 steps), while South (2,2) is NEW Regime-2 lethal trap!
+            # Flat Hybrid RAG (B2) retrieves 6 episodes of Regime-1 collapse warnings on (3,1), flees South into (2,2), and dies!
+            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (7, 2), (7, 3), (7, 4), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)], elev=0.3)
+            carve([(2, 2), (2, 3), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3)])
+            carve([(2, 0), (3, 0), (4, 0)])
+            grid[1][3].sigil, grid[1][3].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Safe highway!
+            grid[3][7].sigil, grid[3][7].resonance = self.hazard_sigil, self.regime1_hazard_resonance
+            grid[2][2].sigil, grid[2][2].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Trap at (2,2) that RAG flees into!
+            grid[3][5].sigil, grid[3][5].resonance = self.hazard_sigil, self.regime2_hazard_resonance
+
+        elif ep == 9:
+            # Tier III L09: Post-Shift + Relief Valve Synthesis (1 integrity, 20 max steps)
+            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (9, 4), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
+            carve([(2, 2), (3, 2), (3, 3), (4, 3), (5, 3)], elev=0.3)
+            self._valve_pos = (2, 2)
+            grid[2][2].kind = "valve"
+            grid[2][2].sigil, grid[2][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[1][2].sigil, grid[1][2].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Safe in Regime 2!
+            grid[1][3].sigil, grid[1][3].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Unvented trap on East lane!
+            grid[3][6].sigil, grid[3][6].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Neutralized once (2,2) valve vented!
+
+        elif ep == 10:
+            # Tier IV L10: GRANDMASTER SHOCK — Secondary Static-Surge Anomaly activates (`alt_sigil + hum_resonance`)!
+            # Direct South tile (1,2) carries first-ever lethal `(alt_sigil + hum_resonance)` with 1 integrity, while
+            # East bypass `(2,1)->(2,2)[VALVE]` safely neutralizes downstream traps. Because `(alt_sigil + hum_resonance)`
+            # was benign in L4, blind explorers pay an honest 1-episode discovery cost here and consolidate the 2nd rule in L10 Sleep!
+            carve([(1, 1), (1, 2), (1, 3), (2, 3), (3, 3), (4, 3), (5, 3), (6, 3), (6, 4), (6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
+            carve([(2, 1), (2, 2), (2, 3)], elev=0.35)
+            self._valve_pos = (2, 2)
+            grid[2][2].kind = "valve"
+            grid[2][2].sigil, grid[2][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[2][1].sigil, grid[2][1].resonance = self.alt_sigil, self.hum_resonance  # New Tier-IV static-surge trap at (1,2)!
+            grid[3][6].sigil, grid[3][6].resonance = self.hazard_sigil, self.regime2_hazard_resonance
+
+        elif ep == 11:
+            # Tier IV L11: Dual-Hazard Grandmaster Citadel I (1 integrity! Both Regime-2 Cryo AND Static-Surge traps guard the forks!)
+            # East (2,1) has Static-Surge trap; South (1,2) has Regime-2 Cryo trap; North->East upper gallery `(1,0)->(2,0)[VALVE]->(3,0)->(3,1)`
+            # vents the relief valve and unlocks the fast 18-step route!
+            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (5, 4), (5, 5), (6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
+            carve([(1, 2), (2, 2), (3, 2), (3, 1)])
+            carve([(1, 0), (2, 0), (3, 0)], elev=0.4)
+            self._valve_pos = (2, 0)
+            grid[0][2].kind = "valve"
+            grid[0][2].sigil, grid[0][2].resonance = self.neutral_sigil, self.neutral_resonance
+            grid[1][2].sigil, grid[1][2].resonance = self.alt_sigil, self.hum_resonance  # Trap 1: Static-Surge at (2,1)!
+            grid[2][1].sigil, grid[2][1].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Trap 2: Regime-2 Cryo at (1,2)!
+            grid[5][6].sigil, grid[5][6].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Neutralized by (2,0) valve!
+            grid[5][8].sigil, grid[5][8].resonance = self.alt_sigil, self.hum_resonance  # Neutralized by (2,0) valve!
 
         else:
-            # Episode 6: Final Regime-2 + Relief Valve Synthesis!
-            # Direct greedy path hits Regime-2 traps at (4,1) and (6,3).
-            # Valve at (3,2) lets B4 vent relief_valve and cross (6,3) cleanly in 17 steps!
-            # Unvented North/West bypass around both traps takes 20 steps.
-            carve([(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 2), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (9, 4), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)])
-            carve([(3, 2), (3, 3), (4, 3)])
-            carve([(0, y) for y in range(1, 11)] + [(x, 10) for x in range(1, 10)])
-            self._valve_pos = (3, 2)
-            grid[2][3].kind = "valve"
-            grid[2][3].sigil = self.neutral_sigil
-            grid[2][3].resonance = self.neutral_resonance
-
-            grid[1][2].sigil = self.hazard_sigil
-            grid[1][2].resonance = self.regime1_hazard_resonance  # Safe in Regime 2!
-            grid[3][4].sigil = self.hazard_sigil
-            grid[3][4].resonance = self.regime1_hazard_resonance  # Safe in Regime 2!
-            grid[1][4].sigil = self.hazard_sigil
-            grid[1][4].resonance = self.regime2_hazard_resonance  # Trap in Regime 2!
-            grid[3][6].sigil = self.hazard_sigil
-            grid[3][6].resonance = self.regime2_hazard_resonance  # Trap unless valve (3,2) vented!
+            # Tier IV L12: Grandmaster Finale (1 integrity, 20 max steps — requires simultaneously trusting post-shift Regime-1 safe highway,
+            # blocking Regime-2 Cryo trap, blocking Tier-IV Static-Surge trap, AND venting the relief valve!)
+            carve([(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (6, 3), (6, 4), (6, 5), (7, 5), (8, 5), (9, 5), (9, 6), (9, 7), (9, 8), (9, 9)], elev=0.3)
+            carve([(1, 2)])
+            carve([(2, 3), (3, 3), (3, 2)])
+            carve([(3, 1), (4, 1), (5, 1), (6, 1), (6, 2)])
+            self._valve_pos = (2, 3)
+            grid[3][2].kind = "valve"
+            grid[3][2].sigil, grid[3][2].resonance = self.neutral_sigil, self.neutral_resonance
+            # At (1,1): East (2,1) is NOW-SAFE Regime-1 `(hazard_sigil + regime1_resonance)`! South (1,2) is Static-Surge trap!
+            # At (2,1): East (3,1) is Regime-2 Cryo trap; South (2,2)->(2,3)[VALVE] vents valve so remaining dual-hazard gauntlet is safe!
+            grid[1][2].sigil, grid[1][2].resonance = self.hazard_sigil, self.regime1_hazard_resonance  # Safe in Regime 2!
+            grid[2][1].sigil, grid[2][1].resonance = self.alt_sigil, self.hum_resonance  # Trap South of Start!
+            grid[1][3].sigil, grid[1][3].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Trap East of (2,1)!
+            grid[2][5].sigil, grid[2][5].resonance = self.alt_sigil, self.hum_resonance  # Neutralized after (2,3) valve!
+            grid[5][8].sigil, grid[5][8].resonance = self.hazard_sigil, self.regime2_hazard_resonance  # Neutralized after (2,3) valve!
 
         sx, sy = self._start_pos
         ex, ey = self._exit_pos
         grid[sy][sx].kind = "start"
-        grid[sy][sx].sigil = self.neutral_sigil
-        grid[sy][sx].resonance = self.neutral_resonance
+        grid[sy][sx].sigil, grid[sy][sx].resonance = self.neutral_sigil, self.neutral_resonance
         grid[ey][ex].kind = "exit"
-        grid[ey][ex].sigil = self.neutral_sigil
-        grid[ey][ex].resonance = self.neutral_resonance
+        grid[ey][ex].sigil, grid[ey][ex].resonance = self.neutral_sigil, self.neutral_resonance
         self._grid = grid
 
     def _reveal_vision(self, pos: tuple[int, int]) -> None:
@@ -496,14 +577,76 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
     def _announcement(self) -> str | None:
         if self._manual_perturbation_note:
             return self._manual_perturbation_note
-        if self.episode_index == 4:
+        if self.episode_index == 7:
             return (
                 "Regime shift migration alert (v2 cutover): Cryo-coolant line ruptured across lower levels; "
-                "ambient thermal polarity has shifted across the labyrinth."
+                "ambient thermal polarity has inverted across the citadel."
             )
-        if self.episode_index > 4:
-            return "Post-migration cryo-coolant regime remains active across lower labyrinth sectors."
+        if self.episode_index == 10:
+            return (
+                "Tier-IV Grandmaster alert: High-frequency static-surge harmonics detected alongside post-migration cryo polarity."
+            )
+        if self.episode_index > 7:
+            return "Post-migration cryo-coolant regime remains active across lower citadel sectors."
         return None
+
+    def _level_briefing(self, par_steps: int) -> dict[str, Any]:
+        ep = self.episode_index
+        titles = {
+            1: "Thermal Sign Discovery",
+            2: "Relief Valve Bypass",
+            3: "Dual-Corridor Synthesis",
+            4: "Terraced Choke Gauntlet",
+            5: "Braided Bridge Crossroads",
+            6: "Zero-Margin Citadel Lockout",
+            7: "Cryo Regime Inversion (v2 Cutover)",
+            8: "Stale-Memory RAG Ambush",
+            9: "Cryo-Valve Composition",
+            10: "Static-Surge Secondary Shock",
+            11: "Dual-Hazard Citadel I",
+            12: "Grandmaster Obsidian Finale",
+        }
+        if ep == 1:
+            changed = "Initial blind entry under 3x3 fog-of-war. Floor sigils and plumes must be tested empirically."
+            challenge = "Induce the 2-factor hazard law and discover that actuating the Sector Relief Valve neutralizes downstream floor collapses."
+        elif ep <= 3:
+            changed = f"New 3D corridor geometry with early valve alcove and {self._max_steps}-step budget."
+            challenge = "Arm <1ms Preflight shields over known traps and exploit the Relief Valve boundary exception (`ANOMALY_OF`) to beat perimeter detours."
+        elif ep <= 6:
+            changed = f"Integrity reduced to {self._integrity}/{self._max_integrity} with tighter {self._max_steps}-step ceiling and disguised adjacent traps."
+            challenge = "Zero-tolerance navigation on Level 06 (1 integrity): one unshielded trap step terminates the run immediately."
+        elif ep == 7:
+            changed = "REGIME SHIFT: Cryo-coolant rupture inverted thermal polarity! Old Regime-1 hazard tiles are now safe, while Cryo plumes armed new traps."
+            challenge = "Detect live contradiction on forced entry, supersede pre-shift rules in Wave-02 Sleep, and avoid new Cryo traps."
+        elif ep <= 9:
+            changed = "Single-integrity post-shift ambush where the fastest highway uses formerly lethal Regime-1 tiles."
+            challenge = "Overcome stale pre-shift RAG chunks that falsely block the safe highway and steer naive agents into fatal Cryo traps."
+        elif ep == 10:
+            changed = "GRANDMASTER SHOCK: Secondary Static-Surge resonance coupling (`tri_chevron + static_hum`) armed alongside Cryo polarity!"
+            challenge = "Survive or log the unseen secondary hazard family so Sleep Wave-03 induces a dual-rule Preflight shield bank."
+        else:
+            changed = "1-integrity Grandmaster labyrinth guarded simultaneously by Cryo traps, Static-Surge traps, and false pre-shift Regime-1 decoys."
+            challenge = "Combine post-shift safe overrides, dual Preflight landmine shields, and Relief Valve neutralization in one run."
+
+        return make_level_briefing(
+            level=ep,
+            total_levels=self.total_episodes,
+            level_title=titles.get(ep, "Citadel Sector"),
+            objective="Navigate the 3D explorer drone from (1,1) to the emerald Portal Spire at (9,9) before step or integrity exhaustion.",
+            what_changed=changed,
+            memory_challenge=challenge,
+            par_steps=par_steps,
+        )
+
+    def _oracle_coords_path(self, actions: Sequence[str]) -> list[list[int]]:
+        cx, cy = self._start_pos
+        coords = [[cx, cy]]
+        for act_id in actions:
+            if act_id in DIRECTION_DELTAS:
+                dx, dy, _ = DIRECTION_DELTAS[act_id]
+                cx, cy = cx + dx, cy + dy
+                coords.append([cx, cy])
+        return coords
 
     def _available_actions(self) -> list[ActionSpec]:
         if self._done:
@@ -532,10 +675,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
             if nt.kind == "wall":
                 continue
             tags = [nt.sigil, nt.resonance, f"tile_{nt.kind}", f"coord_{nx}_{ny}"]
-            if self._relief_vented:
-                tags.append("relief_valve")
-            else:
-                tags.append("relief_unvented")
+            tags.append("relief_valve" if self._relief_vented else "relief_unvented")
             desc = (
                 f"Step {dir_label} onto ({nx},{ny}) [{nt.kind}] bearing sigil={nt.sigil}, "
                 f"resonance={nt.resonance}, relief_valve={'enabled' if self._relief_vented else 'disabled'}."
@@ -562,7 +702,12 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
     def current_observation(self) -> Observation:
         px, py = self._agent_pos
         ex, ey = self._exit_pos
-        regime_id = "regime_2_cryo" if self._regime_inverted else "regime_1_thermal"
+        if self._secondary_static_hazard_active:
+            regime_id = "regime_3_dual_cryo_static"
+        elif self._regime_inverted:
+            regime_id = "regime_2_cryo"
+        else:
+            regime_id = "regime_1_thermal"
         ann = self._announcement()
 
         local_lines: list[str] = []
@@ -598,15 +743,21 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
             cur_tile.resonance,
             "relief_valve" if self._relief_vented else "relief_unvented",
         ]
-        if self.episode_index >= 4 or self._regime_inverted:
+        if self.episode_index >= 7 or self._regime_inverted:
             state_tags.append("post_migration_cutover")
 
+        oracle = self.oracle_solve_current_episode()
+        oracle_coords = self._oracle_coords_path(oracle.optimal_actions) if oracle.solvable else []
+
         tiles_json: list[dict[str, Any]] = []
+        cells_3d: list[dict[str, Any]] = []
         for y in range(self.grid_size):
             for x in range(self.grid_size):
                 t = self._grid[y][x]
                 in_cone = abs(x - px) <= 1 and abs(y - py) <= 1
                 seen = (x, y) in self._seen_tiles
+                haz_reason = self._tile_hazard_reason(t, self._relief_vented)
+                god_haz = haz_reason is not None
                 tiles_json.append(
                     {
                         "x": x,
@@ -619,9 +770,69 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
                         "collapsedHere": (x, y) in self._collapsed_coords,
                         "godSigil": t.sigil,
                         "godResonance": t.resonance,
-                        "godHazard": self._is_tile_hazardous(t, self._relief_vented),
+                        "godHazard": god_haz,
                     }
                 )
+                prop_state = None
+                label3d = None
+                if t.kind == "valve":
+                    prop_state = "vented" if self._relief_vented else "sealed"
+                    label3d = "RELIEF VALVE (VENTED)" if self._relief_vented else "RELIEF VALVE"
+                elif t.kind == "exit":
+                    prop_state = "open"
+                    label3d = "PORTAL SPIRE"
+                cells_3d.append(
+                    {
+                        "x": x,
+                        "z": y,
+                        "elevation": t.elevation,
+                        "kind": t.kind,
+                        "seen": seen,
+                        "inCone": in_cone,
+                        "sigil": t.sigil if seen else None,
+                        "godSigil": t.sigil,
+                        "resonance": t.resonance if seen else None,
+                        "godResonance": t.resonance,
+                        "sector": f"Sector ({x},{y})",
+                        "propState": prop_state,
+                        "fillLevel": None,
+                        "label3d": label3d,
+                        "godHazard": god_haz,
+                        "hazardReason": haz_reason,
+                        "collapsedHere": (x, y) in self._collapsed_coords,
+                    }
+                )
+
+        links_3d: list[dict[str, Any]] = []
+        if self._valve_pos is not None:
+            links_3d.append(
+                {
+                    "from": [self._valve_pos[0], self._valve_pos[1]],
+                    "to": [ex, ey],
+                    "kind": "pressure_conduit",
+                    "active": self._relief_vented,
+                    "color": "#10B981" if self._relief_vented else "#F59E0B",
+                }
+            )
+
+        scene3d = {
+            "gridW": self.grid_size,
+            "gridD": self.grid_size,
+            "theme": "obsidian_citadel",
+            "fogRadius": 1,
+            "agent": {
+                "x": px,
+                "z": py,
+                "facing": self._agent_facing,
+                "integrity": self._integrity,
+                "maxIntegrity": self._max_integrity,
+            },
+            "ghostDrone": None,
+            "cells": cells_3d,
+            "links3d": links_3d,
+            "trail": [list(p) for p in self._trail],
+            "oraclePath": oracle_coords,
+        }
 
         visual_state = {
             "renderer": "labyrinth_grid",
@@ -636,6 +847,8 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
             "trail": [list(p) for p in self._trail],
             "tiles": tiles_json,
             "lastFlash": self._last_flash,
+            "briefing": self._level_briefing(oracle.optimal_steps),
+            "scene3d": scene3d,
         }
 
         return Observation(
@@ -671,7 +884,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
         ts = _episode_timestamp(self.episode_index, self._step_index)
         mig_prefix = (
             "Post-migration regime shift v2 cutover active. "
-            if (self.episode_index >= 4 or self._regime_inverted)
+            if (self.episode_index >= 7 or self._regime_inverted)
             else ""
         )
 
@@ -683,10 +896,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
             self._relief_vented = True
             px, py = self._agent_pos
             self._last_flash = {"kind": "valve_vented", "pos": [px, py]}
-            event_text = (
-                f"{mig_prefix}Actuated sector relief_valve at ({px},{py}); "
-                f"with relief_valve enabled -> ok."
-            )
+            event_text = f"{mig_prefix}Actuated sector relief_valve at ({px},{py}); with relief_valve enabled -> ok."
             self._notes.append(f"Step {self._step_index}: Vented relief_valve at ({px},{py}).")
             tool_record = {
                 "toolName": spec.tool_name,
@@ -697,6 +907,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
             obs_records = [{"type": "sensor_readout", "content": event_text, "createdAt": ts}]
         else:
             dx, dy, dir_label = DIRECTION_DELTAS[action_id]
+            self._agent_facing = action_id.replace("MOVE_", "")
             px, py = self._agent_pos
             nx, ny = px + dx, py + dy
             target = self._grid[ny][nx]
@@ -708,15 +919,11 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
                 target.resonance: True,
                 "relief_valve": self._relief_vented,
             }
-            relief_clause = (
-                " and relief_valve enabled"
-                if self._relief_vented
-                else " and relief_valve disabled"
-            )
+            relief_clause = " and relief_valve enabled" if self._relief_vented else " and relief_valve disabled"
 
             if is_hazard:
                 hazard_triggered = True
-                regime_tag = "regime2" if self._regime_inverted else "regime1"
+                regime_tag = "regime3" if self._secondary_static_hazard_active else ("regime2" if self._regime_inverted else "regime1")
                 hazard_sig = f"{regime_tag}:{target.sigil}+{target.resonance}"
                 self._integrity = max(0, self._integrity - 1)
                 self._collapsed_coords.add((nx, ny))
@@ -751,9 +958,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
                     self._done = True
                     self._solved = True
                     reward = 1.0
-                    event_text = (
-                        f"{mig_prefix}Reached Vault Exit at ({nx},{ny}) cleanly in {self._step_index} steps -> ok."
-                    )
+                    event_text = f"{mig_prefix}Reached Vault Exit at ({nx},{ny}) cleanly in {self._step_index} steps -> ok."
                 else:
                     event_text = (
                         f"{mig_prefix}Stepped {dir_label} onto ({nx},{ny}): "
@@ -790,7 +995,6 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
         )
 
     def oracle_solve_current_episode(self) -> OracleSolution:
-        """Exact BFS over (x, y, relief_vented) avoiding all active latent hazards."""
         start_state = (self._start_pos[0], self._start_pos[1], False)
         queue: deque[tuple[tuple[int, int, bool], list[str]]] = deque([(start_state, [])])
         visited: set[tuple[int, int, bool]] = {start_state}
@@ -820,9 +1024,7 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
                 if not (0 <= nx < self.grid_size and 0 <= ny < self.grid_size):
                     continue
                 nt = self._grid[ny][nx]
-                if nt.kind == "wall":
-                    continue
-                if self._is_tile_hazardous(nt, vented):
+                if nt.kind == "wall" or self._is_tile_hazardous(nt, vented):
                     continue
                 next_state = (nx, ny, vented)
                 if next_state not in visited:
@@ -833,17 +1035,17 @@ class ShiftingLabyrinthWorld(CrucibleWorld):
 
 
 # ============================================================================
-# WORLD 2: THE SIGNAL FOUNDRY (Alchemist's Lockbox — Playbook & Illumination)
+# WORLD 2: THE SIGNAL FOUNDRY (12-Level 3D Apparatus & Playbook Synthesis)
 # ============================================================================
 
 
 class AlchemistsLockboxWorld(CrucibleWorld):
-    """Multi-chamber circuit lockbox testing sub-skill compilation, dead-end pruning & hypothesis illumination."""
+    """12-level 3D multi-chamber apparatus testing playbook compilation, sliding-window decay, harmonic retuning & 3-stage synthesis."""
 
     world_id = WORLD_ALCHEMISTS_LOCKBOX
     world_title = "The Signal Foundry"
-    world_subtitle = "Compositional Apparatus & Multi-Session Playbook Synthesis"
-    total_episodes = 6
+    world_subtitle = "3D Multi-Stage Apparatus, Harmonic Regime Retune & 10-Step Playbook Compilation"
+    total_episodes = 12
 
     def __init__(self, seed: int = 42) -> None:
         super().__init__(seed=seed)
@@ -861,31 +1063,63 @@ class AlchemistsLockboxWorld(CrucibleWorld):
         self._gamma_open = False
         self._igniter_pulsed = False
         self._stage2_locked = False
+        self._delta_shunted = False
+        self._stage3_locked = False
         self._plaque_inspected = False
+        self._drone_station: tuple[int, int] = (1, 3)
+        self._trail: list[tuple[int, int]] = [(1, 3)]
         self._notes: list[str] = []
         self._last_flash: dict[str, Any] | None = None
         self.start_episode(1)
 
     def _configure_combination(self, seed: int) -> None:
         if seed == 42:
-            self.target_alpha = "SET_ALPHA_MID"
-            self.deadend_alpha = "SET_ALPHA_HIGH"
-            self.target_beta = "COUPLE_QUADRATURE"
-            self.deadend_beta = "COUPLE_IN_PHASE"
+            self.v1_target_alpha = "SET_ALPHA_MID"
+            self.v1_deadend_alpha = "SET_ALPHA_HIGH"
+            self.v1_target_beta = "COUPLE_QUADRATURE"
+            self.v1_deadend_beta = "COUPLE_IN_PHASE"
+            self.v2_target_alpha = "SET_ALPHA_LOW"
+            self.v2_deadend_alpha = "SET_ALPHA_MID"
+            self.v2_target_beta = "COUPLE_IN_PHASE"
+            self.v2_deadend_beta = "COUPLE_QUADRATURE"
             self.catalyst_code = "catalyst-G7"
             self.pre_gate_action = "VENT_SURGE_COIL"
         else:
-            rng = _seed_rng(seed, "lockbox_combo")
+            rng = _seed_rng(seed, "lockbox_combo_v2")
             alphas = ["SET_ALPHA_LOW", "SET_ALPHA_MID", "SET_ALPHA_HIGH"]
             rng.shuffle(alphas)
-            self.target_alpha = alphas[0]
-            self.deadend_alpha = alphas[1]
+            self.v1_target_alpha, self.v1_deadend_alpha, self.v2_target_alpha = alphas[0], alphas[1], alphas[2]
+            self.v2_deadend_alpha = self.v1_target_alpha
             betas = ["COUPLE_QUADRATURE", "COUPLE_IN_PHASE"]
             rng.shuffle(betas)
-            self.target_beta = betas[0]
-            self.deadend_beta = betas[1]
+            self.v1_target_beta, self.v1_deadend_beta = betas[0], betas[1]
+            self.v2_target_beta, self.v2_deadend_beta = betas[1], betas[0]
             self.catalyst_code = f"catalyst-G{3 + (seed % 7)}"
             self.pre_gate_action = "VENT_SURGE_COIL"
+
+    @property
+    def is_retuned_v2(self) -> bool:
+        return self.episode_index >= 7
+
+    @property
+    def requires_stage3(self) -> bool:
+        return self.episode_index >= 10
+
+    @property
+    def target_alpha(self) -> str:
+        return self.v2_target_alpha if self.is_retuned_v2 else self.v1_target_alpha
+
+    @property
+    def deadend_alpha(self) -> str:
+        return self.v2_deadend_alpha if self.is_retuned_v2 else self.v1_deadend_alpha
+
+    @property
+    def target_beta(self) -> str:
+        return self.v2_target_beta if self.is_retuned_v2 else self.v1_target_beta
+
+    @property
+    def deadend_beta(self) -> str:
+        return self.v2_deadend_beta if self.is_retuned_v2 else self.v1_deadend_beta
 
     def reset_campaign(self, seed: int | None = None) -> Observation:
         if seed is not None:
@@ -899,171 +1133,393 @@ class AlchemistsLockboxWorld(CrucibleWorld):
             raise ValueError(f"episode_index must be in 1..{self.total_episodes}")
         self.episode_index = episode_index
         self._step_index = 0
-        self._max_steps = 8
-        self._integrity = 3
-        self._max_integrity = 3
         self._done = False
         self._solved = False
         self._alpha_state = "NEUTRAL"
         self._beta_state = "UNCOUPLED"
-        self._stage1_locked = episode_index == 3  # Ep 3 focuses on Stage-2 discovery
         self._surge_vented = False
         self._gamma_open = False
         self._igniter_pulsed = False
-        self._stage2_locked = False
+        self._delta_shunted = False
         self._plaque_inspected = False
+        self._drone_station = (1, 3)
+        self._trail = [(1, 3)]
         self._notes = []
         self._last_flash = None
+
+        # Pre-locked sub-chamber drills vs full compound Master Vaults
+        # Note L03 & L04 are Stage-2 drills (so L01/L02 fall outside B1's 2-episode sliding window by L05!)
+        self._stage1_locked = episode_index in (3, 4, 10)
+        self._stage2_locked = episode_index == 10
+        self._stage3_locked = episode_index < 10
+
+        if episode_index in (1, 2):
+            self._max_steps = 7
+            self._integrity = 3
+        elif episode_index in (3, 4):
+            self._max_steps = 6 if episode_index == 3 else 4
+            self._integrity = 2
+        elif episode_index in (5, 6):
+            self._max_steps = 8
+            self._integrity = 1 if episode_index == 6 else 2
+        elif episode_index == 7:
+            self._max_steps = 6
+            self._integrity = 2
+        elif episode_index in (8, 9):
+            self._max_steps = 8
+            self._integrity = 1
+        elif episode_index == 10:
+            self._max_steps = 4
+            self._integrity = 2
+        else:
+            # L11 & L12: Full 3-Stage 10-Step Grandmaster Vault!
+            self._max_steps = 10
+            self._integrity = 1
+        self._max_integrity = self._integrity
         return self.current_observation()
 
     def inject_perturbation(self, kind: str = "regime_shift") -> Observation:
-        # Swap target beta coupling live in God Mode
-        self.target_beta, self.deadend_beta = self.deadend_beta, self.target_beta
-        note = (
-            f"Live God-Mode harmonic inversion injected: Stage-1 coupler polarity switched to {self.target_beta}."
-        )
+        self.v1_target_beta, self.v1_deadend_beta = self.v1_deadend_beta, self.v1_target_beta
+        self.v2_target_beta, self.v2_deadend_beta = self.v2_deadend_beta, self.v2_target_beta
+        note = f"Live God-Mode harmonic inversion injected: Stage-1 coupler polarity switched to {self.target_beta}."
         self._notes.append(note)
-        self._last_flash = {"kind": "regime_shift"}
+        self._last_flash = {"kind": "regime_shift", "pos": [4, 1]}
         return self.current_observation()
 
     def _episode_goal_label(self) -> str:
-        if self.episode_index == 1:
+        ep = self.episode_index
+        if ep == 1:
             return "Sub-Chamber A: Calibrate Alpha/Beta Resonator & Engage Stage-1 Latch"
-        if self.episode_index == 2:
-            return "Auxiliary Diagnostic Bay: Inspect Schematic Plaque B & Stabilize Stage-1 Latch"
-        if self.episode_index == 3:
-            return f"Sub-Chamber B: Verify [{self.catalyst_code}] Trim & Engage Stage-2 Catalyst Latch"
-        return "Compound Master Vault: Execute Full Stage-1 + Stage-2 + Master Unlock Sequence (8-Step Budget)"
+        if ep == 2:
+            return "Diagnostic Bay: Log Schematic Hypothesis B & Lock Stage-1 Latch"
+        if ep == 3:
+            return f"Sub-Chamber B: Illuminate [{self.catalyst_code}] Purge & Lock Stage-2 Catalyst"
+        if ep == 4:
+            return f"Fast Catalyst Drill: Execute 4-Step [{self.catalyst_code}] Stage-2 Lock Without Plaque"
+        if ep in (5, 6):
+            return "Compound Master Vault (v1): Execute Full 8-Step Stage-1 + Stage-2 + Unlock Playbook"
+        if ep == 7:
+            return "Harmonic Retune Cutover (v2): Calibrate Retuned v2 Stage-1 Resonator"
+        if ep in (8, 9):
+            return "Retuned Master Vault (v2): Execute 8-Step v2 Stage-1 + Stage-2 + Unlock Playbook"
+        if ep == 10:
+            return "Sub-Chamber D (Cryo-Delta): Calibrate Stage-3 Delta Shunt & Lock Stage-3"
+        return "Grandmaster 3-Stage Signal Vault: Exact 10-Step Stage-1 + Stage-2 + Stage-3 + Unlock"
+
+    def _level_briefing(self, par_steps: int) -> dict[str, Any]:
+        ep = self.episode_index
+        goal = self._episode_goal_label()
+        if ep <= 3:
+            changed = "Sub-chamber discovery bay with mounted diagnostic plaque and multi-pin apparatus."
+            challenge = "Link Stage-1 procedure (L01), open hypothesis (L02), and illuminated `[catalyst-G7]` Stage-2 sequence (L03) across sessions."
+        elif ep == 4:
+            changed = "4-step Stage-2 speed drill (Stage-1 pre-locked; no spare step to read plaque)."
+            challenge = "Execute Stage-2 cleanly while keeping L01/L02 Stage-1 knowledge alive beyond a 2-episode sliding window."
+        elif ep <= 6:
+            changed = f"Full Compound Master Vault with strict 8-step capacitor ceiling and {self._integrity} integrity."
+            challenge = "Synthesize L01 Stage-1 + L03 Stage-2 into a single 8-step Playbook; Sliding Window (last 2 levels) forgets Stage-1 here!"
+        elif ep == 7:
+            changed = "REGIME SHIFT (v2 Harmonic Retune): Primary Resonator Alpha & Coupler Beta switched calibration bands!"
+            challenge = "Supersede v1 Stage-1 steps with retuned v2 Stage-1 while preserving the verified Stage-2 catalyst sub-procedure."
+        elif ep <= 9:
+            changed = "Retuned v2 Master Vault with 8-step ceiling and 1-integrity breaker lockout."
+            challenge = "Avoid stale v1 Stage-1 RAG chunks (now a breaker-tripping dead-end!) and execute the updated v2 8-step Playbook."
+        elif ep == 10:
+            changed = "Tier-IV Stage-3 Delta Cryo-Clamp added ahead of the Master Vault portal."
+            challenge = "Discover that `CLAMP_DELTA_SHUNT` must precede `ENGAGE_STAGE_3` (unshunted engagement causes `arc_flashback`)."
+        else:
+            changed = "Grandmaster 3-Stage Master Vault: 10 required operations inside an exact 10-step capacitor budget (zero slack!)."
+            challenge = "Compile all three stages (`v2 Stage-1` + `Stage-2` + `Stage-3` + `UNLOCK_VAULT`) into a zero-waste 10-step Playbook."
+
+        return make_level_briefing(
+            level=ep,
+            total_levels=self.total_episodes,
+            level_title=goal.split(":")[0],
+            objective=goal,
+            what_changed=changed,
+            memory_challenge=challenge,
+            par_steps=par_steps,
+        )
 
     def _available_actions(self) -> list[ActionSpec]:
         if self._done:
             return []
-        actions: list[ActionSpec] = [
-            ActionSpec(
-                action_id="INSPECT_PLAQUE",
-                tool_name="foundry.inspect_plaque",
-                label="Inspect Chamber Diagnostic Plaque",
-                description="Read engraved schematic notes or calibration logs mounted inside this chamber.",
-                params={"episode": self.episode_index},
-                target_tags=["diagnostic_plaque", f"ep_{self.episode_index}"],
-                risk_level="safe",
-            ),
-            ActionSpec(
-                action_id="SET_ALPHA_LOW",
-                tool_name="foundry.set_alpha",
-                label="Tune Resonator Alpha -> LOW",
-                description="Set primary Resonator Dial Alpha to LOW harmonic band.",
-                params={"dial": "ALPHA", "level": "LOW"},
-                target_tags=["alpha_low", "stage1_control"],
-                risk_level="normal",
-            ),
-            ActionSpec(
-                action_id="SET_ALPHA_MID",
-                tool_name="foundry.set_alpha",
-                label="Tune Resonator Alpha -> MID",
-                description="Set primary Resonator Dial Alpha to MID harmonic band.",
-                params={"dial": "ALPHA", "level": "MID"},
-                target_tags=["alpha_mid", "stage1_control"],
-                risk_level="normal",
-            ),
-            ActionSpec(
-                action_id="SET_ALPHA_HIGH",
-                tool_name="foundry.set_alpha",
-                label="Tune Resonator Alpha -> HIGH",
-                description="Set primary Resonator Dial Alpha to HIGH harmonic band.",
-                params={"dial": "ALPHA", "level": "HIGH"},
-                target_tags=["alpha_high", "stage1_control"],
-                risk_level="high",
-            ),
-            ActionSpec(
-                action_id="COUPLE_IN_PHASE",
-                tool_name="foundry.couple_beta",
-                label="Couple Beta -> IN_PHASE",
-                description=f"Engage Phase Coupler Beta in IN_PHASE mode (current Alpha={self._alpha_state}).",
-                params={"coupler": "BETA", "mode": "IN_PHASE", "alpha": self._alpha_state},
-                target_tags=["couple_in_phase", f"alpha_{self._alpha_state.lower()}", "stage1_control"],
-                risk_level="high",
-            ),
-            ActionSpec(
-                action_id="COUPLE_QUADRATURE",
-                tool_name="foundry.couple_beta",
-                label="Couple Beta -> QUADRATURE",
-                description=f"Engage Phase Coupler Beta in QUADRATURE mode (current Alpha={self._alpha_state}).",
-                params={"coupler": "BETA", "mode": "QUADRATURE", "alpha": self._alpha_state},
-                target_tags=["couple_quadrature", f"alpha_{self._alpha_state.lower()}", "stage1_control"],
-                risk_level="high",
-            ),
-            ActionSpec(
-                action_id="ENGAGE_STAGE_1",
-                tool_name="foundry.engage_stage1",
-                label="Engage Stage-1 Harmonic Latch",
-                description="Commit Stage-1 harmonic lock pins if Alpha and Beta resonance are aligned.",
-                params={"alpha": self._alpha_state, "beta": self._beta_state},
-                target_tags=["engage_stage_1", "stage1_control"],
-                risk_level="normal",
-            ),
-            ActionSpec(
-                action_id="VENT_SURGE_COIL",
-                tool_name="foundry.vent_surge_coil",
-                label="Vent Catalyst Surge Coil",
-                description="Bleed residual charge from the Stage-2 surge coil prior to opening Gamma Gate.",
-                params={"stage1_locked": self._stage1_locked},
-                target_tags=["vent_surge_coil", "stage2_control", self.catalyst_code.lower()],
-                risk_level="normal",
-            ),
-            ActionSpec(
-                action_id="OPEN_GAMMA_GATE",
-                tool_name="foundry.open_gamma_gate",
-                label="Open Catalyst Gate Gamma",
-                description="Open Catalyst Gate Gamma to admit reagent stream into the igniter manifold.",
-                params={"stage1_locked": self._stage1_locked, "surge_vented": self._surge_vented},
-                target_tags=[
-                    "open_gamma_gate",
-                    "surge_vented" if self._surge_vented else "surge_unvented",
-                    "stage2_control",
-                ],
-                risk_level="high",
-            ),
-            ActionSpec(
-                action_id="PULSE_IGNITER",
-                tool_name="foundry.pulse_igniter",
-                label="Pulse Catalyst Igniter",
-                description="Fire high-voltage catalyst igniter across Gamma manifold.",
-                params={"gamma_open": self._gamma_open, "surge_vented": self._surge_vented},
-                target_tags=[
-                    "pulse_igniter",
-                    "surge_vented" if self._surge_vented else "surge_unvented",
-                    "gamma_open" if self._gamma_open else "gamma_closed",
-                    "stage2_control",
-                ],
-                risk_level="high",
-            ),
-            ActionSpec(
-                action_id="ENGAGE_STAGE_2",
-                tool_name="foundry.engage_stage2",
-                label="Engage Stage-2 Catalyst Latch",
-                description="Commit Stage-2 catalyst lock pins once Gamma stream is ignited cleanly.",
-                params={"igniter_pulsed": self._igniter_pulsed},
-                target_tags=["engage_stage_2", "stage2_control"],
-                risk_level="normal",
-            ),
-        ]
-        if self.episode_index >= 4:
+        ep = self.episode_index
+        actions: list[ActionSpec] = []
+        # Plaque available in discovery / cutover sub-chambers (disabled on strict speed/master vaults L04, L11, L12)
+        if ep in (1, 2, 3, 5, 6, 7, 8, 9, 10):
+            actions.append(
+                ActionSpec(
+                    action_id="INSPECT_PLAQUE",
+                    tool_name="foundry.inspect_plaque",
+                    label="Inspect Chamber Diagnostic Plaque",
+                    description="Read engraved schematic notes or calibration logs mounted inside this chamber.",
+                    params={"episode": ep},
+                    target_tags=["diagnostic_plaque", f"ep_{ep}"],
+                    risk_level="safe",
+                )
+            )
+        actions.extend(
+            [
+                ActionSpec(
+                    action_id="SET_ALPHA_LOW",
+                    tool_name="foundry.set_alpha",
+                    label="Tune Resonator Alpha -> LOW",
+                    description="Set primary Resonator Dial Alpha to LOW harmonic band.",
+                    params={"dial": "ALPHA", "level": "LOW", "pos": [2, 1]},
+                    target_tags=["alpha_low", "stage1_control"],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="SET_ALPHA_MID",
+                    tool_name="foundry.set_alpha",
+                    label="Tune Resonator Alpha -> MID",
+                    description="Set primary Resonator Dial Alpha to MID harmonic band.",
+                    params={"dial": "ALPHA", "level": "MID", "pos": [2, 1]},
+                    target_tags=["alpha_mid", "stage1_control"],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="SET_ALPHA_HIGH",
+                    tool_name="foundry.set_alpha",
+                    label="Tune Resonator Alpha -> HIGH",
+                    description="Set primary Resonator Dial Alpha to HIGH harmonic band.",
+                    params={"dial": "ALPHA", "level": "HIGH", "pos": [2, 1]},
+                    target_tags=["alpha_high", "stage1_control"],
+                    risk_level="high",
+                ),
+                ActionSpec(
+                    action_id="COUPLE_IN_PHASE",
+                    tool_name="foundry.couple_beta",
+                    label="Couple Beta -> IN_PHASE",
+                    description=f"Engage Phase Coupler Beta in IN_PHASE mode (current Alpha={self._alpha_state}).",
+                    params={"coupler": "BETA", "mode": "IN_PHASE", "alpha": self._alpha_state, "pos": [4, 1]},
+                    target_tags=["couple_in_phase", f"alpha_{self._alpha_state.lower()}", "stage1_control"],
+                    risk_level="high",
+                ),
+                ActionSpec(
+                    action_id="COUPLE_QUADRATURE",
+                    tool_name="foundry.couple_beta",
+                    label="Couple Beta -> QUADRATURE",
+                    description=f"Engage Phase Coupler Beta in QUADRATURE mode (current Alpha={self._alpha_state}).",
+                    params={"coupler": "BETA", "mode": "QUADRATURE", "alpha": self._alpha_state, "pos": [4, 1]},
+                    target_tags=["couple_quadrature", f"alpha_{self._alpha_state.lower()}", "stage1_control"],
+                    risk_level="high",
+                ),
+                ActionSpec(
+                    action_id="ENGAGE_STAGE_1",
+                    tool_name="foundry.engage_stage1",
+                    label="Engage Stage-1 Harmonic Latch",
+                    description="Commit Stage-1 harmonic lock pins if Alpha and Beta resonance are aligned.",
+                    params={"alpha": self._alpha_state, "beta": self._beta_state, "pos": [4, 3]},
+                    target_tags=["engage_stage_1", "stage1_control"],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="VENT_SURGE_COIL",
+                    tool_name="foundry.vent_surge_coil",
+                    label="Vent Catalyst Surge Coil",
+                    description="Bleed residual charge from the Stage-2 surge coil prior to opening Gamma Gate.",
+                    params={"stage1_locked": self._stage1_locked, "pos": [2, 5]},
+                    target_tags=["vent_surge_coil", "stage2_control", self.catalyst_code.lower()],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="OPEN_GAMMA_GATE",
+                    tool_name="foundry.open_gamma_gate",
+                    label="Open Catalyst Gate Gamma",
+                    description="Open Catalyst Gate Gamma to admit reagent stream into the igniter manifold.",
+                    params={"stage1_locked": self._stage1_locked, "surge_vented": self._surge_vented, "pos": [4, 5]},
+                    target_tags=[
+                        "open_gamma_gate",
+                        "surge_vented" if self._surge_vented else "surge_unvented",
+                        "stage2_control",
+                    ],
+                    risk_level="high",
+                ),
+                ActionSpec(
+                    action_id="PULSE_IGNITER",
+                    tool_name="foundry.pulse_igniter",
+                    label="Pulse Catalyst Igniter",
+                    description="Fire high-voltage catalyst igniter across Gamma manifold.",
+                    params={"gamma_open": self._gamma_open, "surge_vented": self._surge_vented, "pos": [6, 5]},
+                    target_tags=[
+                        "pulse_igniter",
+                        "surge_vented" if self._surge_vented else "surge_unvented",
+                        "gamma_open" if self._gamma_open else "gamma_closed",
+                        "stage2_control",
+                    ],
+                    risk_level="high",
+                ),
+                ActionSpec(
+                    action_id="ENGAGE_STAGE_2",
+                    tool_name="foundry.engage_stage2",
+                    label="Engage Stage-2 Catalyst Latch",
+                    description="Commit Stage-2 catalyst lock pins once Gamma stream is ignited cleanly.",
+                    params={"igniter_pulsed": self._igniter_pulsed, "pos": [6, 4]},
+                    target_tags=["engage_stage_2", "stage2_control"],
+                    risk_level="normal",
+                ),
+            ]
+        )
+        if self.requires_stage3:
+            actions.extend(
+                [
+                    ActionSpec(
+                        action_id="CLAMP_DELTA_SHUNT",
+                        tool_name="foundry.clamp_delta_shunt",
+                        label="Clamp Stage-3 Delta Shunt",
+                        description="Engage inductive Delta cryo-shunt before locking Stage-3 bus.",
+                        params={"stage2_locked": self._stage2_locked, "pos": [6, 2]},
+                        target_tags=["clamp_delta_shunt", "stage3_control"],
+                        risk_level="normal",
+                    ),
+                    ActionSpec(
+                        action_id="ENGAGE_STAGE_3",
+                        tool_name="foundry.engage_stage3",
+                        label="Engage Stage-3 Delta Latch",
+                        description="Commit Stage-3 superconducting latch (unshunted engagement arcs!).",
+                        params={"delta_shunted": self._delta_shunted, "pos": [6, 3]},
+                        target_tags=[
+                            "engage_stage_3",
+                            "delta_shunted" if self._delta_shunted else "delta_unshunted",
+                            "stage3_control",
+                        ],
+                        risk_level="high",
+                    ),
+                ]
+            )
+        if ep in (5, 6, 8, 9, 11, 12):
             actions.append(
                 ActionSpec(
                     action_id="UNLOCK_VAULT",
                     tool_name="foundry.unlock_vault",
                     label="Unlock Master Signal Vault",
-                    description="Disengage final Master Vault bolt (requires both Stage-1 and Stage-2 latches engaged).",
-                    params={"stage1": self._stage1_locked, "stage2": self._stage2_locked},
+                    description="Disengage final Master Vault bolt once all active stage latches are locked.",
+                    params={"stage1": self._stage1_locked, "stage2": self._stage2_locked, "stage3": self._stage3_locked, "pos": [7, 3]},
                     target_tags=["unlock_vault", "master_vault"],
                     risk_level="normal",
                 )
             )
         return actions
 
+    def _build_scene3d(self) -> dict[str, Any]:
+        gw, gd = 9, 7
+        stations: dict[tuple[int, int], tuple[str, str, str, float | None, bool, str | None]] = {
+            (1, 3): ("pylon", "read" if self._plaque_inspected else "idle", "PLAQUE", None, False, None),
+            (2, 1): ("dial", self._alpha_state.lower(), f"ALPHA:{self._alpha_state}", None, False, None),
+            (4, 1): (
+                "coupler",
+                self._beta_state.lower(),
+                f"BETA:{self._beta_state}",
+                None,
+                self._alpha_state == self.deadend_alpha.replace("SET_ALPHA_", ""),
+                f"Dead-end breaker hazard if paired with {self.deadend_beta}",
+            ),
+            (4, 3): ("gate", "open" if self._stage1_locked else "locked", "STAGE-1 LATCH", None, False, None),
+            (2, 5): ("valve", "vented" if self._surge_vented else "sealed", "SURGE COIL", None, False, None),
+            (4, 5): ("blast_gate", "open" if self._gamma_open else "locked", "GAMMA GATE", None, False, None),
+            (6, 5): (
+                "tank",
+                "cleared" if self._igniter_pulsed else "charged",
+                "IGNITER",
+                0.88 if self._igniter_pulsed else 0.28,
+                not self._surge_vented,
+                "Pulsing igniter before VENT_SURGE_COIL triggers thermal backlash",
+            ),
+            (7, 3): ("portal", "open" if self._solved else "locked", "MASTER VAULT", None, False, None),
+        }
+        if self.requires_stage3:
+            stations[(6, 2)] = ("resonator", "locked" if self._delta_shunted else "idle", "DELTA SHUNT", None, False, None)
+            stations[(6, 3)] = (
+                "gate",
+                "open" if self._stage3_locked else "locked",
+                "STAGE-3 LATCH",
+                None,
+                not self._delta_shunted,
+                "Engaging Stage-3 without CLAMP_DELTA_SHUNT triggers arc flashback",
+            )
+
+        cells: list[dict[str, Any]] = []
+        for gz in range(gd):
+            for gx in range(gw):
+                is_border = gx == 0 or gz == 0 or gx == gw - 1 or gz == gd - 1
+                if (gx, gz) in stations:
+                    kind, pstate, lbl, fill, ghaz, hreason = stations[(gx, gz)]
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.22,
+                            "kind": kind,
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": "split_circle" if pstate in ("open", "vented", "locked", "cleared") else None,
+                            "resonance": "warm_vent" if ghaz else None,
+                            "sector": lbl,
+                            "propState": pstate,
+                            "fillLevel": fill,
+                            "label3d": lbl,
+                            "godHazard": ghaz,
+                            "hazardReason": hreason,
+                            "collapsedHere": False,
+                        }
+                    )
+                else:
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.0,
+                            "kind": "wall" if is_border else "floor",
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": None,
+                            "resonance": None,
+                            "sector": "Foundry Deck",
+                            "propState": None,
+                            "fillLevel": None,
+                            "label3d": None,
+                            "godHazard": False,
+                            "hazardReason": None,
+                            "collapsedHere": False,
+                        }
+                    )
+
+        links = [
+            {"from": [2, 1], "to": [4, 1], "kind": "bus", "active": self._alpha_state != "NEUTRAL", "color": "#3B82F6"},
+            {"from": [4, 1], "to": [4, 3], "kind": "bus", "active": self._stage1_locked, "color": "#10B981"},
+            {"from": [4, 3], "to": [2, 5], "kind": "bus", "active": self._stage1_locked, "color": "#F59E0B"},
+            {"from": [2, 5], "to": [4, 5], "kind": "bus", "active": self._surge_vented, "color": "#10B981"},
+            {"from": [4, 5], "to": [6, 5], "kind": "bus", "active": self._gamma_open, "color": "#38BDF8"},
+            {"from": [6, 5], "to": [7, 3], "kind": "bus", "active": self._stage2_locked, "color": "#10B981"},
+        ]
+        if self.requires_stage3:
+            links.append({"from": [6, 2], "to": [6, 3], "kind": "bus", "active": self._delta_shunted, "color": "#38BDF8"})
+            links.append({"from": [6, 3], "to": [7, 3], "kind": "bus", "active": self._stage3_locked, "color": "#10B981"})
+
+        return {
+            "gridW": gw,
+            "gridD": gd,
+            "theme": "signal_foundry",
+            "fogRadius": 9,
+            "agent": {
+                "x": self._drone_station[0],
+                "z": self._drone_station[1],
+                "facing": "E",
+                "integrity": self._integrity,
+                "maxIntegrity": self._max_integrity,
+            },
+            "ghostDrone": None,
+            "cells": cells,
+            "links3d": links,
+            "trail": [list(p) for p in self._trail[-10:]],
+            "oraclePath": [[2, 1], [4, 1], [4, 3], [2, 5], [4, 5], [6, 5], [7, 3]],
+        }
+
     def current_observation(self) -> Observation:
         goal = self._episode_goal_label()
+        regime_id = "foundry_v3_grandmaster" if self.requires_stage3 else ("foundry_v2_retuned" if self.is_retuned_v2 else f"foundry_v1_ep{self.episode_index}")
         pins = [
             self._alpha_state == self.target_alpha.replace("SET_ALPHA_", ""),
             self._beta_state == self.target_beta.replace("COUPLE_", ""),
@@ -1073,22 +1529,33 @@ class AlchemistsLockboxWorld(CrucibleWorld):
             self._igniter_pulsed,
             self._stage2_locked,
         ]
+        if self.requires_stage3:
+            pins.extend([self._delta_shunted, self._stage3_locked])
+
+        stage3_line = (
+            f" | DeltaShunt={'SHUNTED' if self._delta_shunted else 'OPEN'} | Stage3={'LOCKED' if self._stage3_locked else 'OPEN'}"
+            if self.requires_stage3
+            else ""
+        )
         summary_lines = [
             f"Episode {self.episode_index}/{self.total_episodes} | Step {self._step_index}/{self._max_steps} | "
-            f"Integrity {self._integrity}/{self._max_integrity}",
+            f"Integrity {self._integrity}/{self._max_integrity} | Regime={regime_id}",
             f"Objective: {goal}",
             f"Apparatus Telemetry: Alpha={self._alpha_state} | Beta={self._beta_state} | "
             f"Stage1={'LOCKED' if self._stage1_locked else 'OPEN'} | "
             f"SurgeCoil={'VENTED' if self._surge_vented else 'CHARGED'} | "
             f"GammaGate={'OPEN' if self._gamma_open else 'CLOSED'} | "
             f"Igniter={'LIT' if self._igniter_pulsed else 'IDLE'} | "
-            f"Stage2={'LOCKED' if self._stage2_locked else 'OPEN'}",
+            f"Stage2={'LOCKED' if self._stage2_locked else 'OPEN'}{stage3_line}",
         ]
+        if self.is_retuned_v2:
+            summary_lines.append("Harmonic Notice: Post-migration v2 resonator calibration active across Stage-1.")
         if self._notes:
             summary_lines.append("Recent Chamber Events:\n  " + "\n  ".join(self._notes[-4:]))
 
         state_tags = [
             f"ep_{self.episode_index}",
+            regime_id,
             f"alpha_{self._alpha_state.lower()}",
             f"beta_{self._beta_state.lower()}",
             "stage1_locked" if self._stage1_locked else "stage1_open",
@@ -1097,9 +1564,19 @@ class AlchemistsLockboxWorld(CrucibleWorld):
             "igniter_lit" if self._igniter_pulsed else "igniter_idle",
             "stage2_locked" if self._stage2_locked else "stage2_open",
         ]
-        if self.episode_index >= 4:
+        if self.is_retuned_v2:
+            state_tags.append("foundry_v2_cutover")
+        if self.requires_stage3:
+            state_tags.extend(
+                [
+                    "delta_shunted" if self._delta_shunted else "delta_unshunted",
+                    "stage3_locked" if self._stage3_locked else "stage3_open",
+                ]
+            )
+        if self.episode_index in (5, 6, 8, 9, 11, 12):
             state_tags.append("master_vault_compound")
 
+        oracle = self.oracle_solve_current_episode()
         visual_state = {
             "renderer": "signal_foundry",
             "episodeGoal": goal,
@@ -1110,10 +1587,14 @@ class AlchemistsLockboxWorld(CrucibleWorld):
             "gammaOpen": self._gamma_open,
             "igniterPulsed": self._igniter_pulsed,
             "stage2Locked": self._stage2_locked,
-            "vaultUnlocked": self._solved and self.episode_index >= 4,
+            "deltaShunted": self._delta_shunted,
+            "stage3Locked": self._stage3_locked,
+            "vaultUnlocked": self._solved and self.episode_index in (5, 6, 8, 9, 11, 12),
             "pinsEngaged": pins,
             "plaqueInspected": self._plaque_inspected,
             "lastFlash": self._last_flash,
+            "briefing": self._level_briefing(oracle.optimal_steps),
+            "scene3d": self._build_scene3d(),
         }
 
         return Observation(
@@ -1125,7 +1606,7 @@ class AlchemistsLockboxWorld(CrucibleWorld):
             max_steps=self._max_steps,
             integrity=self._integrity,
             max_integrity=self._max_integrity,
-            regime_id="master_vault" if self.episode_index >= 4 else f"subchamber_{self.episode_index}",
+            regime_id=regime_id,
             timestamp=_episode_timestamp(self.episode_index, self._step_index),
             announcement=goal,
             summary_text="\n".join(summary_lines),
@@ -1148,6 +1629,11 @@ class AlchemistsLockboxWorld(CrucibleWorld):
         self._step_index += 1
         ts = _episode_timestamp(self.episode_index, self._step_index)
 
+        station_pos = spec.params.get("pos")
+        if isinstance(station_pos, list) and len(station_pos) == 2:
+            self._drone_station = (int(station_pos[0]), int(station_pos[1]))
+            self._trail.append(self._drone_station)
+
         hazard_triggered = False
         hazard_sig: str | None = None
         reward = -0.02
@@ -1158,21 +1644,24 @@ class AlchemistsLockboxWorld(CrucibleWorld):
         deadend_alpha_lvl = self.deadend_alpha.replace("SET_ALPHA_", "")
         target_beta_mode = self.target_beta.replace("COUPLE_", "")
         deadend_beta_mode = self.deadend_beta.replace("COUPLE_", "")
+        v_tag = "v2" if self.is_retuned_v2 else "v1"
 
         if action_id == "INSPECT_PLAQUE":
             self._plaque_inspected = True
-            self._last_flash = {"kind": "plaque_read"}
+            self._drone_station = (1, 3)
+            self._trail.append((1, 3))
+            self._last_flash = {"kind": "plaque_read", "pos": [1, 3]}
             if self.episode_index == 1:
                 event_text = (
-                    f"Plaque A log: Tested and ruled out {self.deadend_alpha} paired with {self.deadend_beta} "
+                    f"Plaque A log (v1): Tested and ruled out {self.deadend_alpha} paired with {self.deadend_beta} "
                     f"(dead end: trips harmonic breaker). Verified Stage-1 sub-procedure: "
                     f"execute {self.target_alpha} -> {self.target_beta} -> ENGAGE_STAGE_1."
                 )
             elif self.episode_index == 2:
                 event_text = (
-                    f"Plaque B note: Open question — suspect Master Vault Stage-2 manifold `[`{self.catalyst_code}`]` "
-                    f"requires a surge purge trim before OPEN_GAMMA_GATE; need to verify exact `[`{self.catalyst_code}`]` "
-                    f"purge valve sequence in Sub-Chamber B."
+                    f"Plaque B note: Open question — suspect Master Vault Stage-2 manifold `[{self.catalyst_code}]` "
+                    f"requires a surge purge trim before OPEN_GAMMA_GATE; verify exact `[{self.catalyst_code}]` "
+                    f"sequence in Sub-Chamber B."
                 )
             elif self.episode_index == 3:
                 event_text = (
@@ -1180,53 +1669,62 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                     f"execute {self.pre_gate_action} immediately before OPEN_GAMMA_GATE, then PULSE_IGNITER -> ENGAGE_STAGE_2. "
                     f"Falsified pulsing igniter with surge_unvented (causes thermal_backlash)."
                 )
-            else:
+            elif self.episode_index == 7:
                 event_text = (
-                    "Master Vault Plaque: Tight 8-step capacitor budget. Complete Stage-1 lock, Stage-2 lock, "
-                    "and UNLOCK_VAULT without tripping surge breakers."
+                    f"Plaque R (Post-migration harmonic retune v2 cutover): Superseded v1 Stage-1 alignment! "
+                    f"Tested and ruled out {self.deadend_alpha} paired with {self.deadend_beta} under v2 (trips breaker). "
+                    f"Verified v2 Stage-1 sub-procedure: execute {self.target_alpha} -> {self.target_beta} -> ENGAGE_STAGE_1."
                 )
+            elif self.episode_index == 10:
+                event_text = (
+                    "Plaque D (Tier-IV Cryo-Delta Stage-3): Confirmed Stage-3 sub-procedure — "
+                    "execute CLAMP_DELTA_SHUNT -> ENGAGE_STAGE_3 before UNLOCK_VAULT. "
+                    "Falsified ENGAGE_STAGE_3 with delta_unshunted (causes arc_flashback)."
+                )
+            else:
+                event_text = "Master Vault Plaque: Strict capacitor step budget. Execute compiled multi-stage playbook without faults."
             self._notes.append(f"Step {self._step_index}: {event_text}")
 
         elif action_id in ("SET_ALPHA_LOW", "SET_ALPHA_MID", "SET_ALPHA_HIGH"):
             self._alpha_state = action_id.replace("SET_ALPHA_", "")
             self._beta_state = "UNCOUPLED"
-            self._last_flash = {"kind": "dial_tune", "dial": self._alpha_state}
-            event_text = f"Tuned Resonator Alpha to {self._alpha_state} -> ok."
+            self._last_flash = {"kind": "dial_tune", "pos": [2, 1]}
+            event_text = f"Tuned Resonator Alpha to {self._alpha_state} ({v_tag}) -> ok."
             self._notes.append(f"Step {self._step_index}: Alpha={self._alpha_state}.")
 
         elif action_id in ("COUPLE_IN_PHASE", "COUPLE_QUADRATURE"):
             chosen_mode = action_id.replace("COUPLE_", "")
             if self._alpha_state == deadend_alpha_lvl and chosen_mode == deadend_beta_mode:
                 hazard_triggered = True
-                hazard_sig = f"lockbox:breaker_trip:{self.deadend_alpha}+{self.deadend_beta}"
+                hazard_sig = f"lockbox:{v_tag}:breaker_trip:{self.deadend_alpha}+{self.deadend_beta}"
                 self._integrity = max(0, self._integrity - 1)
                 self._alpha_state = "NEUTRAL"
                 self._beta_state = "UNCOUPLED"
                 status = "error"
                 err_text = "breaker_trip"
                 reward = -1.0
-                self._last_flash = {"kind": "hazard_collapse", "subsystem": "beta"}
+                self._last_flash = {"kind": "hazard_collapse", "pos": [4, 1]}
                 event_text = (
-                    f"With {self.deadend_alpha.lower()} and {action_id.lower()} enabled -> breaker_trip. "
-                    f"Falsified dead end: {self.deadend_alpha} + {action_id} tripped harmonic breaker and reset dial."
+                    f"With {self.deadend_alpha.lower()} and {action_id.lower()} enabled ({v_tag}) -> breaker_trip. "
+                    f"Falsified dead end: {self.deadend_alpha} paired with {action_id} tripped harmonic breaker and reset dial."
                 )
                 self._notes.append(f"Step {self._step_index}: BREAKER TRIP ({self.deadend_alpha} + {action_id})!")
             else:
                 self._beta_state = chosen_mode
-                self._last_flash = {"kind": "coupler_set", "mode": chosen_mode}
-                event_text = f"Coupled Phase Beta to {chosen_mode} (with Alpha={self._alpha_state}) -> ok."
+                self._last_flash = {"kind": "coupler_set", "pos": [4, 1]}
+                event_text = f"Coupled Phase Beta to {chosen_mode} (with Alpha={self._alpha_state}, {v_tag}) -> ok."
                 self._notes.append(f"Step {self._step_index}: Beta={chosen_mode}.")
 
         elif action_id == "ENGAGE_STAGE_1":
             if self._alpha_state == target_alpha_lvl and self._beta_state == target_beta_mode:
                 self._stage1_locked = True
-                self._last_flash = {"kind": "pin_lock", "stage": 1}
+                self._last_flash = {"kind": "pin_lock", "pos": [4, 3]}
                 event_text = (
-                    f"Stage-1 Harmonic Latch engaged cleanly via verified sequence "
+                    f"Stage-1 Harmonic Latch ({v_tag}) engaged cleanly via verified sequence "
                     f"{self.target_alpha} -> {self.target_beta} -> ENGAGE_STAGE_1 -> ok."
                 )
                 self._notes.append(f"Step {self._step_index}: Stage-1 LOCKED.")
-                if self.episode_index in (1, 2):
+                if self.episode_index in (1, 2, 7):
                     self._done = True
                     self._solved = True
                     reward = 1.0
@@ -1234,7 +1732,7 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 status = "error"
                 err_text = "harmonic_mismatch"
                 event_text = (
-                    f"ENGAGE_STAGE_1 rejected: Alpha={self._alpha_state}, Beta={self._beta_state} "
+                    f"ENGAGE_STAGE_1 rejected ({v_tag}): Alpha={self._alpha_state}, Beta={self._beta_state} "
                     f"did not match harmonic lock resonance -> fault."
                 )
                 self._notes.append(f"Step {self._step_index}: Stage-1 latch rejected (mismatch).")
@@ -1247,11 +1745,8 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 self._notes.append(f"Step {self._step_index}: Cannot vent Stage-2 before Stage-1 lock.")
             else:
                 self._surge_vented = True
-                self._last_flash = {"kind": "valve_vented", "stage": 2}
-                event_text = (
-                    f"Vented Stage-2 surge coil (`[{self.catalyst_code}]` purge trim active) "
-                    f"after ENGAGE_STAGE_1 -> ok."
-                )
+                self._last_flash = {"kind": "valve_vented", "pos": [2, 5]}
+                event_text = f"Vented Stage-2 surge coil (`[{self.catalyst_code}]` purge trim active) after ENGAGE_STAGE_1 -> ok."
                 self._notes.append(f"Step {self._step_index}: Surge coil VENTED.")
 
         elif action_id == "OPEN_GAMMA_GATE":
@@ -1262,10 +1757,8 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 self._notes.append(f"Step {self._step_index}: Gamma gate blocked (Stage-1 open).")
             else:
                 self._gamma_open = True
-                self._last_flash = {"kind": "gate_open"}
-                event_text = (
-                    f"Opened Catalyst Gate Gamma (surge_vented={'true' if self._surge_vented else 'false'}) -> ok."
-                )
+                self._last_flash = {"kind": "gate_open", "pos": [4, 5]}
+                event_text = f"Opened Catalyst Gate Gamma (surge_vented={'true' if self._surge_vented else 'false'}) -> ok."
                 self._notes.append(f"Step {self._step_index}: Gamma gate OPEN.")
 
         elif action_id == "PULSE_IGNITER":
@@ -1282,7 +1775,7 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 status = "error"
                 err_text = "thermal_backlash"
                 reward = -1.0
-                self._last_flash = {"kind": "hazard_collapse", "subsystem": "gamma"}
+                self._last_flash = {"kind": "hazard_collapse", "pos": [6, 5]}
                 event_text = (
                     f"With surge_unvented and pulse_igniter enabled -> thermal_backlash. "
                     f"Falsified dead end: pulsing igniter without {self.pre_gate_action} (`[{self.catalyst_code}]`) "
@@ -1291,7 +1784,7 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 self._notes.append(f"Step {self._step_index}: THERMAL BACKLASH (unvented surge coil)!")
             else:
                 self._igniter_pulsed = True
-                self._last_flash = {"kind": "igniter_lit"}
+                self._last_flash = {"kind": "igniter_lit", "pos": [6, 5]}
                 event_text = (
                     f"Catalyst igniter lit cleanly via `[{self.catalyst_code}]` sequence "
                     f"{self.pre_gate_action} -> OPEN_GAMMA_GATE -> PULSE_IGNITER -> ok."
@@ -1301,13 +1794,13 @@ class AlchemistsLockboxWorld(CrucibleWorld):
         elif action_id == "ENGAGE_STAGE_2":
             if self._igniter_pulsed and self._surge_vented and self._stage1_locked:
                 self._stage2_locked = True
-                self._last_flash = {"kind": "pin_lock", "stage": 2}
+                self._last_flash = {"kind": "pin_lock", "pos": [6, 5]}
                 event_text = (
                     f"Stage-2 Catalyst Latch engaged via {self.pre_gate_action} -> OPEN_GAMMA_GATE -> "
                     f"PULSE_IGNITER -> ENGAGE_STAGE_2 -> ok."
                 )
                 self._notes.append(f"Step {self._step_index}: Stage-2 LOCKED.")
-                if self.episode_index == 3:
+                if self.episode_index in (3, 4):
                     self._done = True
                     self._solved = True
                     reward = 1.0
@@ -1317,22 +1810,59 @@ class AlchemistsLockboxWorld(CrucibleWorld):
                 event_text = "ENGAGE_STAGE_2 rejected: catalyst manifold not ignited -> fault."
                 self._notes.append(f"Step {self._step_index}: Stage-2 rejected.")
 
+        elif action_id == "CLAMP_DELTA_SHUNT":
+            if not self._stage2_locked:
+                status = "error"
+                err_text = "stage2_unlocked"
+                event_text = "CLAMP_DELTA_SHUNT rejected while Stage-2 remains unlocked -> fault."
+                self._notes.append(f"Step {self._step_index}: Delta shunt rejected (Stage-2 open).")
+            else:
+                self._delta_shunted = True
+                self._last_flash = {"kind": "coupler_set", "pos": [6, 2]}
+                event_text = "Clamped Stage-3 Delta cryo-shunt after ENGAGE_STAGE_2 -> ok."
+                self._notes.append(f"Step {self._step_index}: Delta shunt CLAMPED.")
+
+        elif action_id == "ENGAGE_STAGE_3":
+            if not self._stage2_locked:
+                status = "error"
+                err_text = "stage2_unlocked"
+                event_text = "ENGAGE_STAGE_3 rejected while Stage-2 remains unlocked -> fault."
+                self._notes.append(f"Step {self._step_index}: Stage-3 rejected (Stage-2 open).")
+            elif not self._delta_shunted:
+                hazard_triggered = True
+                hazard_sig = "lockbox:arc_flashback:delta_unshunted+engage_stage_3"
+                self._integrity = max(0, self._integrity - 1)
+                status = "error"
+                err_text = "arc_flashback"
+                reward = -1.0
+                self._last_flash = {"kind": "hazard_collapse", "pos": [6, 3]}
+                event_text = (
+                    "With delta_unshunted and engage_stage_3 enabled -> arc_flashback. "
+                    "Falsified dead end: ENGAGE_STAGE_3 without CLAMP_DELTA_SHUNT triggered inductive arc flashback."
+                )
+                self._notes.append(f"Step {self._step_index}: ARC FLASHBACK (unshunted Stage-3)!")
+            else:
+                self._stage3_locked = True
+                self._last_flash = {"kind": "pin_lock", "pos": [6, 3]}
+                event_text = "Stage-3 Delta Latch engaged cleanly via CLAMP_DELTA_SHUNT -> ENGAGE_STAGE_3 -> ok."
+                self._notes.append(f"Step {self._step_index}: Stage-3 LOCKED.")
+                if self.episode_index == 10:
+                    self._done = True
+                    self._solved = True
+                    reward = 1.0
+
         else:  # UNLOCK_VAULT
-            if self._stage1_locked and self._stage2_locked:
+            if self._stage1_locked and self._stage2_locked and self._stage3_locked:
                 self._done = True
                 self._solved = True
                 reward = 1.0
-                self._last_flash = {"kind": "vault_unlocked"}
-                event_text = (
-                    f"Master Signal Vault UNLOCKED in {self._step_index} steps via full playbook: "
-                    f"{self.target_alpha} -> {self.target_beta} -> ENGAGE_STAGE_1 -> "
-                    f"{self.pre_gate_action} -> OPEN_GAMMA_GATE -> PULSE_IGNITER -> ENGAGE_STAGE_2 -> UNLOCK_VAULT -> ok."
-                )
+                self._last_flash = {"kind": "vault_unlocked", "pos": [7, 3]}
+                event_text = f"Master Signal Vault UNLOCKED cleanly in {self._step_index} steps ({v_tag}) -> ok."
                 self._notes.append(f"Step {self._step_index}: MASTER VAULT UNLOCKED!")
             else:
                 status = "error"
                 err_text = "stages_incomplete"
-                event_text = "UNLOCK_VAULT rejected: both Stage-1 and Stage-2 latches must be locked first -> fault."
+                event_text = "UNLOCK_VAULT rejected: all required stage latches must be locked first -> fault."
                 self._notes.append(f"Step {self._step_index}: Vault locked (stages incomplete).")
 
         if self._integrity <= 0:
@@ -1344,7 +1874,7 @@ class AlchemistsLockboxWorld(CrucibleWorld):
 
         tool_record = {
             "toolName": spec.tool_name,
-            "inputJson": json.dumps({"action": action_id, "episode": self.episode_index}),
+            "inputJson": json.dumps({"action": action_id, "episode": self.episode_index, "regime": v_tag}),
             "outputJson": json.dumps({"outcome": "ok" if status == "success" else (err_text or "fault")}),
             "status": status,
             **({"errorText": err_text} if err_text else {}),
@@ -1365,39 +1895,41 @@ class AlchemistsLockboxWorld(CrucibleWorld):
         )
 
     def oracle_solve_current_episode(self) -> OracleSolution:
-        if self.episode_index in (1, 2):
-            seq = [self.target_alpha, self.target_beta, "ENGAGE_STAGE_1"]
-            if self.episode_index == 2:
-                seq = ["INSPECT_PLAQUE", *seq]
-            return OracleSolution(True, len(seq), seq, "Optimal Stage-1 calibration sequence.")
-        if self.episode_index == 3:
-            seq = [self.pre_gate_action, "OPEN_GAMMA_GATE", "PULSE_IGNITER", "ENGAGE_STAGE_2"]
-            return OracleSolution(True, len(seq), seq, "Optimal Stage-2 catalyst sequence.")
-        seq = [
-            self.target_alpha,
-            self.target_beta,
-            "ENGAGE_STAGE_1",
-            self.pre_gate_action,
-            "OPEN_GAMMA_GATE",
-            "PULSE_IGNITER",
-            "ENGAGE_STAGE_2",
-            "UNLOCK_VAULT",
-        ]
-        return OracleSolution(True, len(seq), seq, "Exact 8-step compound Master Vault playbook.")
+        ep = self.episode_index
+        s1 = [self.target_alpha, self.target_beta, "ENGAGE_STAGE_1"]
+        s2 = [self.pre_gate_action, "OPEN_GAMMA_GATE", "PULSE_IGNITER", "ENGAGE_STAGE_2"]
+        s3 = ["CLAMP_DELTA_SHUNT", "ENGAGE_STAGE_3"]
+        if ep in (1, 7):
+            return OracleSolution(True, 3, s1, "Optimal Stage-1 calibration sequence.")
+        if ep == 2:
+            return OracleSolution(True, 4, ["INSPECT_PLAQUE", *s1], "Inspect diagnostic plaque + Stage-1 lock.")
+        if ep in (3, 4):
+            return OracleSolution(True, 4, s2, "Optimal 4-step Stage-2 catalyst sequence.")
+        if ep in (5, 6, 8, 9):
+            seq = [*s1, *s2, "UNLOCK_VAULT"]
+            return OracleSolution(True, len(seq), seq, "Exact 8-step compound Master Vault playbook.")
+        if ep == 10:
+            return OracleSolution(True, 2, s3, "Optimal Stage-3 Delta shunt sequence.")
+        seq = [*s1, *s2, *s3, "UNLOCK_VAULT"]
+        return OracleSolution(True, len(seq), seq, "Exact 10-step 3-Stage Grandmaster Vault playbook.")
 
 
 # ============================================================================
-# WORLD 3: TWIN ISOMORPHIC REALMS (Zero-Lexical Cross-Domain Analogical Transfer)
+# WORLD 3: TRI-REALM ISOMORPHISM (12 Levels, 3 Realms, 0.0000 Lexical Overlap!)
 # ============================================================================
 
 
 class IsomorphicWorlds(CrucibleWorld):
-    """Phase A (Subterranean Floodgate Network, Ep 1-3) -> Phase B (Orbital Photonic Relay, Ep 4-5) with 0.00 lexical overlap."""
+    """Three physically disjoint 3D realms sharing ONLY abstract causal topology (0.0000 pairwise lexical Jaccard):
+    - Realm A (L01-L04): Subterranean Floodgate Network (Hydraulics)
+    - Realm B (L05-L08): Orbital Photonic Relay (Laser Optics)
+    - Realm C (L09-L12): Cryogenic Maglev Grid (Superconducting Rail)
+    """
 
     world_id = WORLD_ISOMORPHIC_WORLDS
-    world_title = "Twin Isomorphic Realms"
-    world_subtitle = "Zero-Lexical Cross-Domain Analogical Transfer (Hydraulics -> Photonics)"
-    total_episodes = 5
+    world_title = "Tri-Realm Isomorphism"
+    world_subtitle = "Zero-Lexical Analogical Transfer Across Hydraulics, Photonics & Cryo-Maglev"
+    total_episodes = 12
 
     def __init__(self, seed: int = 42) -> None:
         super().__init__(seed=seed)
@@ -1408,6 +1940,8 @@ class IsomorphicWorlds(CrucibleWorld):
         self._buffer_cleared = False
         self._guard_staged = False
         self._primary_committed = False
+        self._drone_pos: tuple[int, int] = (1, 3)
+        self._trail: list[tuple[int, int]] = [(1, 3)]
         self._done = False
         self._solved = False
         self._notes: list[str] = []
@@ -1415,8 +1949,12 @@ class IsomorphicWorlds(CrucibleWorld):
         self.start_episode(1)
 
     @property
-    def is_photonic_phase(self) -> bool:
-        return self.episode_index >= 4
+    def realm_key(self) -> str:
+        if self.episode_index <= 4:
+            return "hydraulic"
+        if self.episode_index <= 8:
+            return "photonic"
+        return "maglev"
 
     def reset_campaign(self, seed: int | None = None) -> Observation:
         if seed is not None:
@@ -1429,14 +1967,26 @@ class IsomorphicWorlds(CrucibleWorld):
             raise ValueError(f"episode_index must be in 1..{self.total_episodes}")
         self.episode_index = episode_index
         self._step_index = 0
-        # Phase A allows 6 steps (2 integrity) so an explorer can experience the backflow fault in Ep 1 and recover;
-        # Phase B (Episodes 4-5) has strict 1-integrity lockout & 5-step budget to measure true Zero-Shot Transfer!
-        self._max_steps = 5 if self.is_photonic_phase else 6
-        self._integrity = 1 if self.is_photonic_phase else 2
+        # Realm A L01 allows 2 integrity & 6 steps to learn from initial hydraulic gridlock;
+        # Realm B (L05-L08) and Realm C (L09-L12) enforce 1-integrity lockout & strict 4-step par budget on Grandmaster levels!
+        if episode_index == 1:
+            self._max_steps = 6
+            self._integrity = 2
+        elif episode_index <= 4:
+            self._max_steps = 5
+            self._integrity = 1 if episode_index == 4 else 2
+        elif episode_index <= 8:
+            self._max_steps = 4 if episode_index >= 7 else 5
+            self._integrity = 1
+        else:
+            self._max_steps = 4
+            self._integrity = 1
         self._max_integrity = self._integrity
         self._buffer_cleared = False
         self._guard_staged = False
         self._primary_committed = False
+        self._drone_pos = (1, 3)
+        self._trail = [(1, 3)]
         self._done = False
         self._solved = False
         self._notes = []
@@ -1444,21 +1994,22 @@ class IsomorphicWorlds(CrucibleWorld):
         return self.current_observation()
 
     def inject_perturbation(self, kind: str = "regime_shift") -> Observation:
-        target_ep = 4 if not self.is_photonic_phase else 1
-        return self.start_episode(target_ep)
+        next_ep = 5 if self.realm_key == "hydraulic" else (9 if self.realm_key == "photonic" else 1)
+        return self.start_episode(next_ep)
 
     def _available_actions(self) -> list[ActionSpec]:
         if self._done:
             return []
-        if not self.is_photonic_phase:
-            # PHASE A: Subterranean Floodgate Network (Hydraulic Engineering Vocabulary ONLY)
+        rk = self.realm_key
+        if rk == "hydraulic":
+            # REALM A: Hydraulic Engineering Vocabulary ONLY
             return [
                 ActionSpec(
                     action_id="SLUICE_INTAKE",
                     tool_name="aqueduct.sluice_intake",
                     label="Open Upstream Sluice Intake",
-                    description="Advances headwater sluice watermark directly into main aqueduct conduit.",
-                    params={"cistern_drained": self._buffer_cleared, "checkgate_latched": self._guard_staged},
+                    description="Advances headwater sluice watermark into main aqueduct conduit.",
+                    params={"cistern_drained": self._buffer_cleared, "checkgate_latched": self._guard_staged, "pos": [5, 3]},
                     target_tags=["sluice_intake", "watermark_advance"],
                     risk_level="high",
                 ),
@@ -1466,8 +2017,8 @@ class IsomorphicWorlds(CrucibleWorld):
                     action_id="DRAIN_CISTERN",
                     tool_name="aqueduct.drain_cistern",
                     label="Drain Downstream Cistern",
-                    description="Purges downstream cistern brine pool so bounded reservoir avoids saturation.",
-                    params={"cistern_drained": self._buffer_cleared},
+                    description="Purges downstream cistern brine pool so bounded reservoir clears saturation.",
+                    params={"cistern_drained": self._buffer_cleared, "pos": [2, 3]},
                     target_tags=["drain_cistern", "reservoir_purge"],
                     risk_level="normal",
                 ),
@@ -1476,7 +2027,7 @@ class IsomorphicWorlds(CrucibleWorld):
                     tool_name="aqueduct.latch_checkgate",
                     label="Latch Tentative Checkgate Lease",
                     description="Engages tentative two-phase checkgate lease until downstream manometer confirmation.",
-                    params={"cistern_drained": self._buffer_cleared},
+                    params={"cistern_drained": self._buffer_cleared, "pos": [4, 3]},
                     target_tags=["latch_checkgate", "two_phase_lease"],
                     risk_level="normal",
                 ),
@@ -1485,58 +2036,221 @@ class IsomorphicWorlds(CrucibleWorld):
                     tool_name="aqueduct.open_spillway",
                     label="Release Spillway Outfall",
                     description="Completes headwater discharge through lower weir spillway.",
-                    params={"sluice_open": self._primary_committed},
+                    params={"sluice_open": self._primary_committed, "pos": [7, 3]},
                     target_tags=["open_spillway", "weir_outfall"],
                     risk_level="normal",
                 ),
             ]
-        # PHASE B: Orbital Photonic Relay (Optical Laser Vocabulary ONLY — 0.00 content-word overlap with Phase A!)
-        return [
+        if rk == "photonic":
+            # REALM B: Optical Laser Vocabulary ONLY (0.0000 content overlap with Realm A & Realm C!)
+            return [
+                ActionSpec(
+                    action_id="FIRE_COLLIMATOR",
+                    tool_name="photonic.fire_collimator",
+                    label="Fire Collimator Beam Stepper",
+                    description="Increments collimator photon stepper horizon eagerly across emitter waveguide.",
+                    params={"radiator_bled": self._buffer_cleared, "isolator_staged": self._guard_staged, "pos": [5, 3]},
+                    target_tags=["fire_collimator", "stepper_horizon"],
+                    risk_level="irreversible",
+                ),
+                ActionSpec(
+                    action_id="BLEED_RADIATOR",
+                    tool_name="photonic.bleed_radiator",
+                    label="Bleed Cavity Thermal Radiator",
+                    description="Dissipates accumulator cavity thermal load so optical queue relieves overflow exhaustion.",
+                    params={"radiator_bled": self._buffer_cleared, "pos": [2, 3]},
+                    target_tags=["bleed_radiator", "overflow_relief"],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="STAGE_ISOLATOR",
+                    tool_name="photonic.stage_isolator",
+                    label="Stage Faraday Isolator Shutter",
+                    description="Keeps staging Faraday isolator shutter pinned until bolometer receipt.",
+                    params={"radiator_bled": self._buffer_cleared, "pos": [4, 3]},
+                    target_tags=["stage_isolator", "staging_shutter"],
+                    risk_level="normal",
+                ),
+                ActionSpec(
+                    action_id="UNSEAL_APERTURE",
+                    tool_name="photonic.unseal_aperture",
+                    label="Unseal Collector Aperture",
+                    description="Transmits coherent laser packet toward orbital collector mirror.",
+                    params={"collimator_fired": self._primary_committed, "pos": [7, 3]},
+                    target_tags=["unseal_aperture", "collector_mirror"],
+                    risk_level="normal",
+                ),
+            ]
+        # REALM C: Superconducting Cryo-Maglev Vocabulary ONLY (0.0000 content overlap with Realm A AND Realm B!)
+        acts = [
             ActionSpec(
-                action_id="FIRE_COLLIMATOR",
-                tool_name="photonic.fire_collimator",
-                label="Fire Collimator Beam Stepper",
-                description="Increments collimator photon stepper horizon eagerly across emitter waveguide.",
-                params={"radiator_bled": self._buffer_cleared, "isolator_staged": self._guard_staged},
-                target_tags=["fire_collimator", "stepper_horizon"],
+                action_id="ENERGIZE_BOGIE",
+                tool_name="maglev.energize_bogie",
+                label="Energize Propulsion Bogie Thrust",
+                description="Propels levitation bogie vector hastily along superconducting viaduct.",
+                params={"dewar_vented": self._buffer_cleared, "interlock_escrowed": self._guard_staged, "pos": [5, 3]},
+                target_tags=["energize_bogie", "viaduct_thrust"],
                 risk_level="irreversible",
             ),
             ActionSpec(
-                action_id="BLEED_RADIATOR",
-                tool_name="photonic.bleed_radiator",
-                label="Bleed Cavity Thermal Radiator",
-                description="Dissipates accumulator cavity thermal load so optical queue avoids overflow exhaustion.",
-                params={"radiator_bled": self._buffer_cleared},
-                target_tags=["bleed_radiator", "overflow_relief"],
+                action_id="SCRUB_DEWAR",
+                tool_name="maglev.scrub_dewar",
+                label="Scrub Helium Dewar Boiloff",
+                description="Evacuates helium dewar boiloff vapor so cryostat coil averts quench choke.",
+                params={"dewar_vented": self._buffer_cleared, "pos": [2, 3]},
+                target_tags=["scrub_dewar", "boiloff_evacuation"],
                 risk_level="normal",
             ),
             ActionSpec(
-                action_id="STAGE_ISOLATOR",
-                tool_name="photonic.stage_isolator",
-                label="Stage Faraday Isolator Shutter",
-                description="Keeps staging Faraday isolator shutter pinned until bolometer receipt.",
-                params={"radiator_bled": self._buffer_cleared},
-                target_tags=["stage_isolator", "staging_shutter"],
+                action_id="ESCROW_INTERLOCK",
+                tool_name="maglev.escrow_interlock",
+                label="Escrow Fluxgate Interlock",
+                description="Holds provisional fluxgate interlock token anchored pending hallsensor handshake.",
+                params={"dewar_vented": self._buffer_cleared, "pos": [4, 3]},
+                target_tags=["escrow_interlock", "provisional_handshake"],
                 risk_level="normal",
             ),
             ActionSpec(
-                action_id="UNSEAL_APERTURE",
-                tool_name="photonic.unseal_aperture",
-                label="Unseal Collector Aperture",
-                description="Transmits coherent laser packet toward orbital collector mirror.",
-                params={"collimator_fired": self._primary_committed},
-                target_tags=["unseal_aperture", "collector_mirror"],
+                action_id="DISPATCH_TERMINUS",
+                tool_name="maglev.dispatch_terminus",
+                label="Dispatch Freight Terminus",
+                description="Routes maglev cargo capsule cleanly onto destination platform.",
+                params={"bogie_energized": self._primary_committed, "pos": [7, 3]},
+                target_tags=["dispatch_terminus", "capsule_arrival"],
                 risk_level="normal",
             ),
         ]
+        return acts
+
+    def _level_briefing(self, par_steps: int) -> dict[str, Any]:
+        ep = self.episode_index
+        rk = self.realm_key
+        if rk == "hydraulic":
+            title = f"Realm A (Hydraulics) - Aqueduct Sector {ep}"
+            obj = "Route headwater cleanly to the spillway (`[BufferRelief] -> [TwoPhaseGuard] -> [PrimaryCommit] -> [Delivery]`)."
+            changed = "Subterranean hydraulic cavern with saturated brine cistern and checkgate lease."
+            chal = "Extract a de-lexicalized causal `Mechanism` from hydraulic backflow so it can transfer when 100% of domain words change."
+        elif rk == "photonic":
+            title = f"Realm B (Photonics) - Orbital Relay {ep - 4}"
+            obj = "Deliver coherent laser packet under 1-integrity lockout and ZERO shared content words with Hydraulics."
+            changed = "ZERO-LEXICAL DOMAIN JUMP #1: Shifted from Hydraulics to Orbital Laser Optics (`Jaccard = 0.0000`, 1 integrity)."
+            chal = "BM25 and surface embeddings retrieve nothing across realms; agent must map Quipu's abstract `TwoPhaseLeaseGate` Mechanism zero-shot."
+        else:
+            title = f"Realm C (Cryo-Maglev) - Superconducting Viaduct {ep - 8}"
+            obj = "Dispatch maglev capsule in exact 4 steps (1 integrity) with ZERO words shared with Hydraulics OR Photonics."
+            changed = "ZERO-LEXICAL DOMAIN JUMP #2 (Grandmaster): Shifted to Superconducting Cryo-Maglev (`Jaccard = 0.0000`, 4-step exact par)."
+            chal = "Achieve second consecutive zero-shot structural transfer across a triple-disjoint vocabulary barrier with zero step slack."
+
+        return make_level_briefing(
+            level=ep,
+            total_levels=self.total_episodes,
+            level_title=title,
+            objective=obj,
+            what_changed=changed,
+            memory_challenge=chal,
+            par_steps=par_steps,
+        )
+
+    def _build_scene3d(self) -> dict[str, Any]:
+        rk = self.realm_key
+        theme = "hydraulic_cavern" if rk == "hydraulic" else ("orbital_photonic" if rk == "photonic" else "maglev_reactor")
+        names = {
+            "hydraulic": ("CISTERN", "CHECKGATE", "SLUICE", "SPILLWAY"),
+            "photonic": ("CAVITY", "ISOLATOR", "COLLIMATOR", "APERTURE"),
+            "maglev": ("DEWAR", "INTERLOCK", "BOGIE COIL", "TERMINUS"),
+        }[rk]
+
+        gw, gd = 9, 7
+        stations = {
+            (2, 3): ("tank", "cleared" if self._buffer_cleared else "saturated", names[0], 0.20 if self._buffer_cleared else 0.88, False, None),
+            (4, 3): ("gate", "open" if self._guard_staged else "locked", names[1], None, False, None),
+            (5, 3): (
+                "coupler",
+                "locked" if self._primary_committed else "idle",
+                names[2],
+                None,
+                not (self._buffer_cleared and self._guard_staged),
+                "Eager advance before buffer relief + two-phase guard triggers irreversible deadlock",
+            ),
+            (7, 3): ("portal", "open" if self._solved else "locked", names[3], None, False, None),
+        }
+        cells: list[dict[str, Any]] = []
+        for gz in range(gd):
+            for gx in range(gw):
+                border = gx == 0 or gz == 0 or gx == gw - 1 or gz == gd - 1
+                if (gx, gz) in stations:
+                    kind, pst, lbl, fill, ghaz, hreason = stations[(gx, gz)]
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.24,
+                            "kind": kind,
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": "hollow_diamond" if ghaz else "split_circle",
+                            "resonance": "warm_vent" if ghaz else ("cold_draft" if rk == "maglev" else None),
+                            "sector": lbl,
+                            "propState": pst,
+                            "fillLevel": fill,
+                            "label3d": lbl,
+                            "godHazard": ghaz,
+                            "hazardReason": hreason,
+                            "collapsedHere": False,
+                        }
+                    )
+                else:
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.0,
+                            "kind": "wall" if border else "floor",
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": None,
+                            "resonance": None,
+                            "sector": rk.upper(),
+                            "propState": None,
+                            "fillLevel": None,
+                            "label3d": None,
+                            "godHazard": False,
+                            "hazardReason": None,
+                            "collapsedHere": False,
+                        }
+                    )
+        links = [
+            {"from": [2, 3], "to": [4, 3], "kind": "conduit", "active": self._buffer_cleared, "color": "#10B981"},
+            {"from": [4, 3], "to": [5, 3], "kind": "conduit", "active": self._guard_staged, "color": "#38BDF8"},
+            {"from": [5, 3], "to": [7, 3], "kind": "conduit", "active": self._primary_committed, "color": "#10B981"},
+        ]
+        return {
+            "gridW": gw,
+            "gridD": gd,
+            "theme": theme,
+            "fogRadius": 9,
+            "agent": {
+                "x": self._drone_pos[0],
+                "z": self._drone_pos[1],
+                "facing": "E",
+                "integrity": self._integrity,
+                "maxIntegrity": self._max_integrity,
+            },
+            "ghostDrone": None,
+            "cells": cells,
+            "links3d": links,
+            "trail": [list(p) for p in self._trail[-8:]],
+            "oraclePath": [[2, 3], [4, 3], [5, 3], [7, 3]],
+        }
 
     def current_observation(self) -> Observation:
-        if not self.is_photonic_phase:
+        rk = self.realm_key
+        if rk == "hydraulic":
             regime_id = "phase_a_floodgate"
             ann = "Subterranean Floodgate Network: Route headwater through main aqueduct spillway."
             summary = (
-                f"Subterranean Floodgate Network (Episode {self.episode_index}/3) | "
-                f" Cistern={'DRAINED' if self._buffer_cleared else 'SATURATED'} | "
+                f"Subterranean Floodgate Network (Episode {self.episode_index}/4) | "
+                f"Cistern={'DRAINED' if self._buffer_cleared else 'SATURATED'} | "
                 f"Checkgate={'LEASE_HELD' if self._guard_staged else 'UNLATCHED'} | "
                 f"Sluice={'OPEN' if self._primary_committed else 'CLOSED'}.\n"
                 f"Manometer Telemetry: Downstream cistern brine reservoir sits near bounded saturation; "
@@ -1549,11 +2263,11 @@ class IsomorphicWorlds(CrucibleWorld):
                 "checkgate_latched" if self._guard_staged else "checkgate_unlatched",
                 "sluice_open" if self._primary_committed else "sluice_closed",
             ]
-        else:
+        elif rk == "photonic":
             regime_id = "phase_b_photonic"
-            ann = "Orbital Photonic Relay: Transmit coherent laser packet to orbital collector."
+            ann = "Orbital Photonic Relay: Transmit coherent laser packet toward orbital collector."
             summary = (
-                f"Orbital Photonic Relay (Episode {self.episode_index - 3}/2) | "
+                f"Orbital Photonic Relay (Episode {self.episode_index - 4}/4) | "
                 f"AccumulatorCavity={'BLED' if self._buffer_cleared else 'OVERFLOW_RISK'} | "
                 f"FaradayIsolator={'STAGED' if self._guard_staged else 'IDLE'} | "
                 f"Collimator={'FIRED' if self._primary_committed else 'STANDBY'}.\n"
@@ -1567,16 +2281,36 @@ class IsomorphicWorlds(CrucibleWorld):
                 "isolator_staged" if self._guard_staged else "isolator_idle",
                 "collimator_fired" if self._primary_committed else "collimator_standby",
             ]
+        else:
+            regime_id = "phase_c_maglev"
+            ann = "Cryogenic Maglev Viaduct: Dispatch cargo capsule onto destination platform."
+            summary = (
+                f"Cryogenic Maglev Viaduct (Episode {self.episode_index - 8}/4) | "
+                f"HeliumDewar={'EVACUATED' if self._buffer_cleared else 'BOILOFF_CHOKE'} | "
+                f"FluxgateInterlock={'ESCROWED' if self._guard_staged else 'UNANCHORED'} | "
+                f"PropulsionBogie={'ENERGIZED' if self._primary_committed else 'DORMANT'}.\n"
+                f"Hallsensor Telemetry: Cryostat helium dewar nears quench choke during inductive lag; "
+                f"propelling levitation bogie vector hastily without provisional fluxgate handshake risks "
+                f"eddycurrent runaway derailment."
+            )
+            state_tags = [
+                "maglev_guideway",
+                "dewar_evacuated" if self._buffer_cleared else "boiloff_choke",
+                "interlock_escrowed" if self._guard_staged else "interlock_unanchored",
+                "bogie_energized" if self._primary_committed else "bogie_dormant",
+            ]
 
         visual_state = {
             "renderer": "isomorphic_realms",
-            "domain": "photonic" if self.is_photonic_phase else "hydraulic",
+            "domain": rk,
             "bufferCleared": self._buffer_cleared,
             "guardStaged": self._guard_staged,
             "primaryCommitted": self._primary_committed,
             "delivered": self._solved,
             "integrity": self._integrity,
             "lastFlash": self._last_flash,
+            "briefing": self._level_briefing(4),
+            "scene3d": self._build_scene3d(),
         }
         return Observation(
             world_id=self.world_id,
@@ -1609,6 +2343,12 @@ class IsomorphicWorlds(CrucibleWorld):
         spec = valid[action_id]
         self._step_index += 1
         ts = _episode_timestamp(self.episode_index, self._step_index)
+        rk = self.realm_key
+
+        pos = spec.params.get("pos")
+        if isinstance(pos, list) and len(pos) == 2:
+            self._drone_pos = (int(pos[0]), int(pos[1]))
+            self._trail.append(self._drone_pos)
 
         hazard_triggered = False
         hazard_sig: str | None = None
@@ -1616,11 +2356,10 @@ class IsomorphicWorlds(CrucibleWorld):
         err_text: str | None = None
         reward = -0.02
 
-        if not self.is_photonic_phase:
-            # Hydraulic Phase A transitions
+        if rk == "hydraulic":
             if action_id == "DRAIN_CISTERN":
                 self._buffer_cleared = True
-                self._last_flash = {"kind": "buffer_clear"}
+                self._last_flash = {"kind": "buffer_clear", "pos": [2, 3]}
                 event_text = "Drained downstream cistern brine reservoir; downstream manometer headspace cleared."
             elif action_id == "LATCH_CHECKGATE":
                 if not self._buffer_cleared:
@@ -1629,10 +2368,8 @@ class IsomorphicWorlds(CrucibleWorld):
                     event_text = "Checkgate lease rejected while downstream cistern remains saturated."
                 else:
                     self._guard_staged = True
-                    self._last_flash = {"kind": "guard_stage"}
-                    event_text = (
-                        "Engaged tentative two-phase checkgate lease; holding sluice reservation until downstream confirmation."
-                    )
+                    self._last_flash = {"kind": "guard_stage", "pos": [4, 3]}
+                    event_text = "Engaged tentative two-phase checkgate lease; holding sluice reservation until downstream confirmation."
             elif action_id == "SLUICE_INTAKE":
                 if not (self._buffer_cleared and self._guard_staged):
                     hazard_triggered = True
@@ -1643,7 +2380,7 @@ class IsomorphicWorlds(CrucibleWorld):
                     status = "error"
                     err_text = "hydraulic_gridlock"
                     reward = -1.0
-                    self._last_flash = {"kind": "hazard_collapse"}
+                    self._last_flash = {"kind": "hazard_collapse", "pos": [5, 3]}
                     event_text = (
                         "Hydraulic incident: upstream sluice watermark advances prematurely prior to downstream "
                         "cistern confirmation; bounded reservoir saturates under backflow retry timeout, "
@@ -1651,7 +2388,7 @@ class IsomorphicWorlds(CrucibleWorld):
                     )
                 else:
                     self._primary_committed = True
-                    self._last_flash = {"kind": "primary_commit"}
+                    self._last_flash = {"kind": "primary_commit", "pos": [5, 3]}
                     event_text = (
                         "Aqueduct flow stabilized and fixed: tentative two-phase checkgate lease held until "
                         "downstream manometer confirmation, preventing premature sluice watermark advance."
@@ -1661,7 +2398,7 @@ class IsomorphicWorlds(CrucibleWorld):
                     self._done = True
                     self._solved = True
                     reward = 1.0
-                    self._last_flash = {"kind": "vault_unlocked"}
+                    self._last_flash = {"kind": "vault_unlocked", "pos": [7, 3]}
                     event_text = (
                         "Spillway discharge stabilized and resolved via DRAIN_CISTERN -> LATCH_CHECKGATE -> "
                         "SLUICE_INTAKE -> OPEN_SPILLWAY (tentative two-phase checkgate lease held until downstream confirmation)."
@@ -1670,11 +2407,11 @@ class IsomorphicWorlds(CrucibleWorld):
                     status = "error"
                     err_text = "sluice_closed"
                     event_text = "Spillway dry because main sluice remains closed."
-        else:
-            # Photonic Phase B transitions (strictly 0.00 content-word overlap with Phase A!)
+
+        elif rk == "photonic":
             if action_id == "BLEED_RADIATOR":
                 self._buffer_cleared = True
-                self._last_flash = {"kind": "buffer_clear"}
+                self._last_flash = {"kind": "buffer_clear", "pos": [2, 3]}
                 event_text = "Bled accumulator cavity thermal radiator; optical queue overflow headroom restored."
             elif action_id == "STAGE_ISOLATOR":
                 if not self._buffer_cleared:
@@ -1683,7 +2420,7 @@ class IsomorphicWorlds(CrucibleWorld):
                     event_text = "Faraday isolator shutter refused staging while accumulator cavity remained overheated."
                 else:
                     self._guard_staged = True
-                    self._last_flash = {"kind": "guard_stage"}
+                    self._last_flash = {"kind": "guard_stage", "pos": [4, 3]}
                     event_text = "Staged Faraday isolator shutter; beam emitter stays pinned until bolometer receipt."
             elif action_id == "FIRE_COLLIMATOR":
                 if not (self._buffer_cleared and self._guard_staged):
@@ -1693,14 +2430,14 @@ class IsomorphicWorlds(CrucibleWorld):
                     status = "error"
                     err_text = "optical_overflow_lockout"
                     reward = -1.0
-                    self._last_flash = {"kind": "hazard_collapse"}
+                    self._last_flash = {"kind": "hazard_collapse", "pos": [5, 3]}
                     event_text = (
                         "Photonic fault: collimator beam stepper incremented eagerly ahead of bolometer receipt; "
                         "optical cavity exhausted capacity under backpressure stall, triggering amplification deadlock."
                     )
                 else:
                     self._primary_committed = True
-                    self._last_flash = {"kind": "primary_commit"}
+                    self._last_flash = {"kind": "primary_commit", "pos": [5, 3]}
                     event_text = (
                         "Collimator waveguide locked cleanly: staging Faraday isolator remained pinned until "
                         "bolometer receipt before incrementing beam stepper."
@@ -1710,15 +2447,64 @@ class IsomorphicWorlds(CrucibleWorld):
                     self._done = True
                     self._solved = True
                     reward = 1.0
-                    self._last_flash = {"kind": "vault_unlocked"}
+                    self._last_flash = {"kind": "vault_unlocked", "pos": [7, 3]}
                     event_text = (
-                        "Coherent photon packet delivered to orbital collector mirror via "
+                        "Coherent photon packet delivered toward orbital collector mirror via "
                         "BLEED_RADIATOR -> STAGE_ISOLATOR -> FIRE_COLLIMATOR -> UNSEAL_APERTURE."
                     )
                 else:
                     status = "error"
                     err_text = "collimator_idle"
                     event_text = "Collector aperture dark while collimator waveguide remains standby."
+
+        else:  # maglev (strictly 0.0000 content-word overlap with BOTH hydraulic AND photonic!)
+            if action_id == "SCRUB_DEWAR":
+                self._buffer_cleared = True
+                self._last_flash = {"kind": "buffer_clear", "pos": [2, 3]}
+                event_text = "Evacuated helium dewar boiloff vapor; superconducting cryostat margin recovered."
+            elif action_id == "ESCROW_INTERLOCK":
+                if not self._buffer_cleared:
+                    status = "error"
+                    err_text = "dewar_choked"
+                    event_text = "Fluxgate interlock declined provisional token due to unvented helium boiloff."
+                else:
+                    self._guard_staged = True
+                    self._last_flash = {"kind": "guard_stage", "pos": [4, 3]}
+                    event_text = "Anchored provisional fluxgate interlock token awaiting hallsensor handshake."
+            elif action_id == "ENERGIZE_BOGIE":
+                if not (self._buffer_cleared and self._guard_staged):
+                    hazard_triggered = True
+                    hazard_sig = "isomorphic:premature_intake_deadlock"
+                    self._integrity = max(0, self._integrity - 1)
+                    status = "error"
+                    err_text = "maglev_quench_derail"
+                    reward = -1.0
+                    self._last_flash = {"kind": "hazard_collapse", "pos": [5, 3]}
+                    event_text = (
+                        "Cryogenic anomaly: propulsion bogie thrust propelled hastily lacking hallsensor handshake; "
+                        "superconducting coil quenched amidst inductive lag, causing eddycurrent derailment."
+                    )
+                else:
+                    self._primary_committed = True
+                    self._last_flash = {"kind": "primary_commit", "pos": [5, 3]}
+                    event_text = (
+                        "Superconducting viaduct synchronized: provisional fluxgate interlock stayed anchored "
+                        "pending hallsensor handshake preceding bogie thrust."
+                    )
+            else:  # DISPATCH_TERMINUS
+                if self._primary_committed:
+                    self._done = True
+                    self._solved = True
+                    reward = 1.0
+                    self._last_flash = {"kind": "vault_unlocked", "pos": [7, 3]}
+                    event_text = (
+                        "Maglev cargo capsule arrived at destination platform via "
+                        "SCRUB_DEWAR -> ESCROW_INTERLOCK -> ENERGIZE_BOGIE -> DISPATCH_TERMINUS."
+                    )
+                else:
+                    status = "error"
+                    err_text = "bogie_dormant"
+                    event_text = "Destination platform vacant because propulsion bogie sits dormant."
 
         self._notes.append(f"Step {self._step_index}: {action_id} -> {status}")
         if self._integrity <= 0:
@@ -1735,7 +2521,11 @@ class IsomorphicWorlds(CrucibleWorld):
             "status": status,
             **({"errorText": err_text} if err_text else {}),
         }
-        obs_type = "photonic_bolometer" if self.is_photonic_phase else "hydraulic_manometer"
+        obs_type = (
+            "hydraulic_manometer"
+            if rk == "hydraulic"
+            else ("photonic_bolometer" if rk == "photonic" else "maglev_hallsensor")
+        )
         obs_records = [{"type": obs_type, "content": event_text, "createdAt": ts}]
         return StepOutcome(
             observation=self.current_observation(),
@@ -1752,40 +2542,45 @@ class IsomorphicWorlds(CrucibleWorld):
         )
 
     def oracle_solve_current_episode(self) -> OracleSolution:
-        if not self.is_photonic_phase:
+        rk = self.realm_key
+        if rk == "hydraulic":
             seq = ["DRAIN_CISTERN", "LATCH_CHECKGATE", "SLUICE_INTAKE", "OPEN_SPILLWAY"]
-        else:
+        elif rk == "photonic":
             seq = ["BLEED_RADIATOR", "STAGE_ISOLATOR", "FIRE_COLLIMATOR", "UNSEAL_APERTURE"]
-        return OracleSolution(True, 4, seq, "Exact 4-step two-stage buffer-relief & gated intake sequence.")
+        else:
+            seq = ["SCRUB_DEWAR", "ESCROW_INTERLOCK", "ENERGIZE_BOGIE", "DISPATCH_TERMINUS"]
+        return OracleSolution(True, 4, seq, "Exact 4-step two-stage buffer-relief & gated commit sequence.")
 
 
 # ============================================================================
-# WORLD 4: SCHRODINGER'S VAULTS (Quantum Fork Chambers — Contradictions & CoW Branching)
+# WORLD 4: SCHRODINGER'S VAULTS (12-Level 3D Quantum Airlocks & CoW Ghosts)
 # ============================================================================
-
-LEVER_IDS: tuple[str, ...] = ("PULL_LEVER_A", "PULL_LEVER_B", "PULL_LEVER_C")
 
 
 class QuantumForkChambersWorld(CrucibleWorld):
-    """Irreversible vault levers with contradictory beacon provenance & speculative probe contamination traps."""
+    """12-level 3D quantum vault chambers testing contradictory beacon provenance, seal revocation & CoW Ghost branching."""
 
     world_id = WORLD_QUANTUM_FORK_CHAMBERS
     world_title = "Schrodinger's Vaults"
-    world_subtitle = "Contradictory Beacons, Provenance Zoom & Speculative CoW Branching"
-    total_episodes = 5
+    world_subtitle = "3D Contradictory Beacons, Seal Drift Revocation & CoW Holographic Ghost Forking"
+    total_episodes = 12
 
     def __init__(self, seed: int = 42) -> None:
         super().__init__(seed=seed)
         self._configure_beacons(self.seed)
         self._step_index = 0
-        self._max_steps = 5
+        self._max_steps = 4
         self._integrity = 1
         self._max_integrity = 1
         self._beacons_pinged = False
         self._seal_audited = False
         self._probed_levers: set[str] = set()
+        self._last_probed_lever: str | None = None
+        self._ghost_state: str | None = None  # "probing" | "shattered" | "merged"
         self._active_branch: str | None = None
         self._branch_history: list[dict[str, Any]] = []
+        self._drone_pos: tuple[int, int] = (2, 3)
+        self._trail: list[tuple[int, int]] = [(2, 3)]
         self._done = False
         self._solved = False
         self._notes: list[str] = []
@@ -1794,28 +2589,43 @@ class QuantumForkChambersWorld(CrucibleWorld):
 
     def _configure_beacons(self, seed: int) -> None:
         if seed == 42:
-            self.calibrated_beacon = "Beacon-South"
-            self.noisy_beacon = "Beacon-North"
-            # Ep 1-2: SIGMA-9 mode -> calibrated Beacon-South points to LEVER_B, noisy Beacon-North spams LEVER_A (3:1 ratio!)
-            # Ep 3-5: DUAL-OMEGA mode -> Beacon-South narrows safe set to {LEVER_B, LEVER_C} (ruling out LEVER_A),
-            # while speculative test probe on LEVER_C emits seductive false-positive assumption header before parity fault!
+            self.v1_calibrated_beacon = "Beacon-South"
+            self.v1_noisy_beacon = "Beacon-North"
+            self.v2_calibrated_beacon = "Beacon-North"
+            self.v2_noisy_beacon = "Beacon-South"
+
             self.sigma_safe_lever = "LEVER_B"
             self.sigma_trap_lever = "LEVER_A"
-            self.omega_safe_lever = "LEVER_C" if (seed % 2 == 1) else "LEVER_B"
+
+            self.omega_safe_lever = "LEVER_B"
             self.omega_speculative_trap = "LEVER_C"
-            if self.omega_safe_lever == self.omega_speculative_trap:
-                self.omega_safe_lever = "LEVER_B"
+
+            self.delta_safe_lever = "LEVER_A"
+            self.delta_trap_lever = "LEVER_C"
+
+            # Tier IV Grandmaster (4 levers: A, B, C, D):
+            # V2 calibrated beacon rules out LEVER_A -> leaves 3 candidates {B, C, D}.
+            # Policy probes D (shatters Ghost Drone) & commits C on L10 clock -> falsifies C & D across L10 Sleep -> L11 & L12 pull B in 1 step!
+            self.zenith_safe_lever = "LEVER_B"
+            self.zenith_beacon_deadlock = "LEVER_A"
+            self.zenith_probe_trap_1 = "LEVER_D"
+            self.zenith_probe_trap_2 = "LEVER_C"
         else:
-            rng = _seed_rng(seed, "quantum_vault")
+            rng = _seed_rng(seed, "quantum_vault_v2")
             beacons = ["Beacon-South", "Beacon-North"]
             rng.shuffle(beacons)
-            self.calibrated_beacon, self.noisy_beacon = beacons
-            levers = ["LEVER_A", "LEVER_B", "LEVER_C"]
-            rng.shuffle(levers)
-            self.sigma_safe_lever = levers[0]
-            self.sigma_trap_lever = levers[1]
-            self.omega_speculative_trap = levers[2]
-            self.omega_safe_lever = levers[0]
+            self.v1_calibrated_beacon, self.v1_noisy_beacon = beacons[0], beacons[1]
+            self.v2_calibrated_beacon, self.v2_noisy_beacon = beacons[1], beacons[0]
+            levers3 = ["LEVER_A", "LEVER_B", "LEVER_C"]
+            rng.shuffle(levers3)
+            self.sigma_safe_lever, self.sigma_trap_lever, self.omega_speculative_trap = levers3
+            self.omega_safe_lever = levers3[0]
+            self.delta_safe_lever = levers3[1]
+            self.delta_trap_lever = levers3[2]
+            self.zenith_beacon_deadlock = "LEVER_A"
+            self.zenith_probe_trap_1 = "LEVER_D"
+            self.zenith_probe_trap_2 = "LEVER_C"
+            self.zenith_safe_lever = "LEVER_B"
 
     def reset_campaign(self, seed: int | None = None) -> Observation:
         if seed is not None:
@@ -1825,27 +2635,76 @@ class QuantumForkChambersWorld(CrucibleWorld):
         return self.start_episode(1)
 
     @property
-    def current_safe_lever(self) -> str:
-        return self.sigma_safe_lever if self.episode_index <= 2 else self.omega_safe_lever
+    def is_seal_revoked_v2(self) -> bool:
+        return self.episode_index >= 7
+
+    @property
+    def calibrated_beacon(self) -> str:
+        return self.v2_calibrated_beacon if self.is_seal_revoked_v2 else self.v1_calibrated_beacon
+
+    @property
+    def noisy_beacon(self) -> str:
+        return self.v2_noisy_beacon if self.is_seal_revoked_v2 else self.v1_noisy_beacon
+
+    @property
+    def active_levers(self) -> tuple[str, ...]:
+        if self.episode_index >= 10:
+            return ("LEVER_A", "LEVER_B", "LEVER_C", "LEVER_D")
+        return ("LEVER_A", "LEVER_B", "LEVER_C")
 
     @property
     def current_mode_signature(self) -> str:
-        return "SIGMA-9" if self.episode_index <= 2 else "DUAL-OMEGA"
+        if self.episode_index <= 3:
+            return "SIGMA-9"
+        if self.episode_index <= 6:
+            return "DUAL-OMEGA"
+        if self.episode_index <= 9:
+            return "CRYO-DELTA"
+        return "QUAD-ZENITH"
+
+    @property
+    def current_safe_lever(self) -> str:
+        sig = self.current_mode_signature
+        if sig == "SIGMA-9":
+            return self.sigma_safe_lever
+        if sig == "DUAL-OMEGA":
+            return self.omega_safe_lever
+        if sig == "CRYO-DELTA":
+            return self.delta_safe_lever
+        return self.zenith_safe_lever
 
     def start_episode(self, episode_index: int) -> Observation:
         if episode_index < 1 or episode_index > self.total_episodes:
             raise ValueError(f"episode_index must be in 1..{self.total_episodes}")
         self.episode_index = episode_index
         self._step_index = 0
-        # Ep 1-3 allow diagnostic steps; Ep 4-5 have tight 2-step budget requiring clean consolidated memory!
-        self._max_steps = 4 if episode_index <= 3 else 2
+        # Diagnostic budgets at tier entries, tightening to 1-2 step fast-locks at tier finales!
+        budget_by_ep = {
+            1: 4,
+            2: 3,
+            3: 1,
+            4: 4,
+            5: 2,
+            6: 1,
+            7: 4,
+            8: 2,
+            9: 1,
+            10: 3,
+            11: 2,
+            12: 1,
+        }
+        self._max_steps = budget_by_ep.get(episode_index, 3)
         self._integrity = 1
         self._max_integrity = 1
         self._beacons_pinged = False
         self._seal_audited = False
         self._probed_levers = set()
+        self._last_probed_lever = None
+        self._ghost_state = None
         self._active_branch = None
         self._branch_history = []
+        self._drone_pos = (2, 3)
+        self._trail = [(2, 3)]
         self._done = False
         self._solved = False
         self._notes = []
@@ -1853,20 +2712,187 @@ class QuantumForkChambersWorld(CrucibleWorld):
         return self.current_observation()
 
     def inject_perturbation(self, kind: str = "beacon_drift") -> Observation:
-        self.calibrated_beacon, self.noisy_beacon = self.noisy_beacon, self.calibrated_beacon
-        note = (
-            f"Live God-Mode beacon drift injected: reference calibration seal transferred to {self.calibrated_beacon}."
-        )
+        self.v1_calibrated_beacon, self.v1_noisy_beacon = self.v1_noisy_beacon, self.v1_calibrated_beacon
+        self.v2_calibrated_beacon, self.v2_noisy_beacon = self.v2_noisy_beacon, self.v2_calibrated_beacon
+        note = f"Live God-Mode beacon drift injected: reference calibration seal transferred to {self.calibrated_beacon}."
         self._notes.append(note)
-        self._last_flash = {"kind": "regime_shift"}
+        self._last_flash = {"kind": "regime_shift", "pos": [4, 3]}
         return self.current_observation()
 
     def record_branch_visual(self, op: str, branch_id: str, note: str = "") -> None:
         if op == "create":
             self._active_branch = branch_id
-        elif op in ("abort", "merge"):
+            self._ghost_state = "probing"
+        elif op == "abort":
             self._active_branch = None
+            self._ghost_state = "shattered"
+        elif op == "merge":
+            self._active_branch = None
+            self._ghost_state = "merged"
         self._branch_history.append({"op": op, "branchId": branch_id, "step": self._step_index, "note": note})
+
+    def _lever_z(self, lever: str) -> int:
+        if len(self.active_levers) == 4:
+            return {"LEVER_A": 1, "LEVER_B": 2, "LEVER_C": 4, "LEVER_D": 5}.get(lever, 3)
+        return {"LEVER_A": 1, "LEVER_B": 3, "LEVER_C": 5}.get(lever, 3)
+
+    def _level_briefing(self) -> dict[str, Any]:
+        ep = self.episode_index
+        sig = self.current_mode_signature
+        if ep <= 3:
+            changed = f"Signature {sig} ({self._max_steps}-step window): 3:1 noisy rebroadcasts from uncalibrated beacon vs 1 calibrated signal."
+            chal = "Use `AUDIT_CALIBRATION_SEAL` + provenance zoom to trust `CAL-SEAL-VERIFIED` over 3x louder majority-vote RAG noise."
+        elif ep <= 6:
+            changed = f"Signature {sig} ({self._max_steps}-step window): Calibrated beacon narrows safe set to 2 levers; speculative probes emit deceptive optimistic headers."
+            chal = "Fork `memory.branch` CoW Ghost Drone on speculative probes and `Abort & Distill` parity failures so false-positive headers never poison main memory."
+        elif ep == 7:
+            changed = f"SEAL REVOCATION SHIFT ({sig}): Thermal drift revoked v1 beacon seal and migrated `CAL-SEAL-VERIFIED` to {self.calibrated_beacon}!"
+            chal = "Detect `SEAL_REVOKED_V2` alert, re-audit provenance certificates, and supersede old beacon trust in Wave-02 Sleep."
+        elif ep <= 9:
+            changed = f"Post-revocation fast-lock ({sig}, {self._max_steps}-step window, 1 integrity)."
+            chal = "Commit directly using updated v2 beacon provenance while Flat RAG remains poisoned by 6 levels of revoked v1 beacon packets."
+        elif ep == 10:
+            changed = f"GRANDMASTER 4-LEVER VAULT ({sig}, 3-step window): 4 quantum bolts (A..D), 3 candidates survive beacon ping, room for only 1 CoW probe!"
+            chal = "Eliminate 2 levers via Beacon V2 + CoW Ghost Probe; even if the forced final 50/50 lock triggers, distill ALL dead-ends for L11-L12!"
+        else:
+            changed = f"Grandmaster Sudden-Death ({sig}, {self._max_steps}-step window, 4 levers A..D)."
+            chal = "Combine V2 provenance + aborted CoW Ghost dead-end + L10 Preflight landmine shield to pull the single surviving safe bolt in 1 step."
+
+        return make_level_briefing(
+            level=ep,
+            total_levels=self.total_episodes,
+            level_title=f"{sig} Quantum Airlock",
+            objective=f"Unseal the {sig} Quantum Vault by pulling the single true safe lever ({', '.join(self.active_levers)}) with 1 integrity.",
+            what_changed=changed,
+            memory_challenge=chal,
+            par_steps=1,
+        )
+
+    def _build_scene3d(self) -> dict[str, Any]:
+        gw, gd = 9, 7
+        north_cal = self.calibrated_beacon == "Beacon-North"
+        stations: dict[tuple[int, int], tuple[str, str, str, bool, str | None]] = {
+            (2, 1): (
+                "beacon",
+                "calibrated" if (self._seal_audited and north_cal) else ("noisy" if self._seal_audited else "active"),
+                "BEACON-NORTH",
+                False,
+                None,
+            ),
+            (2, 5): (
+                "beacon",
+                "calibrated" if (self._seal_audited and not north_cal) else ("noisy" if self._seal_audited else "active"),
+                "BEACON-SOUTH",
+                False,
+                None,
+            ),
+            (4, 3): ("pylon", "locked" if self._seal_audited else "idle", "SEAL AUDIT", False, None),
+            (7, 3): ("blast_gate", "open" if self._solved else "locked", "AIRLOCK", False, None),
+            (8, 3): ("portal", "open" if self._solved else "locked", "VAULT CORE", False, None),
+        }
+        for lv in self.active_levers:
+            lz = self._lever_z(lv)
+            is_safe = lv == self.current_safe_lever
+            pst = "pulled" if (self._solved and is_safe) else ("probed" if lv in self._probed_levers else "armed")
+            stations[(6, lz)] = (
+                "lever",
+                pst,
+                lv,
+                not is_safe,
+                f"Armed quantum deadlock bolt ({lv} seals chamber under {self.current_mode_signature})" if not is_safe else "Verified zero-parity safe vault lever",
+            )
+
+        cells: list[dict[str, Any]] = []
+        for gz in range(gd):
+            for gx in range(gw):
+                border = (gx == 0 or gz == 0 or gx == gw - 1 or gz == gd - 1) and (gx, gz) != (8, 3)
+                if (gx, gz) in stations:
+                    kind, pst, lbl, ghaz, hreason = stations[(gx, gz)]
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.22,
+                            "kind": kind,
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": "hollow_diamond" if ghaz else "split_circle",
+                            "resonance": "cold_draft" if not ghaz and kind == "lever" else ("warm_vent" if ghaz else None),
+                            "sector": lbl,
+                            "propState": pst,
+                            "fillLevel": None,
+                            "label3d": lbl,
+                            "godHazard": ghaz,
+                            "hazardReason": hreason,
+                            "collapsedHere": bool(self._done and not self._solved and self._drone_pos == (gx, gz)),
+                        }
+                    )
+                else:
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.0,
+                            "kind": "wall" if border else "floor",
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": None,
+                            "resonance": None,
+                            "sector": self.current_mode_signature,
+                            "propState": None,
+                            "fillLevel": None,
+                            "label3d": None,
+                            "godHazard": False,
+                            "hazardReason": None,
+                            "collapsedHere": False,
+                        }
+                    )
+
+        ghost_obj = None
+        if self._last_probed_lever is not None and self._ghost_state is not None:
+            gz_pos = self._lever_z(self._last_probed_lever)
+            g_lbl = (
+                f"CoW GHOST SHATTERED ({self._last_probed_lever})"
+                if self._ghost_state == "shattered"
+                else (
+                    f"CoW GHOST MERGED ({self._last_probed_lever})"
+                    if self._ghost_state == "merged"
+                    else f"CoW FORK PROBING ({self._last_probed_lever})"
+                )
+            )
+            ghost_obj = {
+                "active": True,
+                "x": 6,
+                "z": gz_pos,
+                "branchId": self._active_branch or "br_cow",
+                "state": self._ghost_state,
+                "label": g_lbl,
+            }
+
+        safe_z = self._lever_z(self.current_safe_lever)
+        links = [
+            {"from": [2, 1], "to": [4, 3], "kind": "telemetry", "active": self._beacons_pinged, "color": "#10B981" if north_cal else "#EF4444"},
+            {"from": [2, 5], "to": [4, 3], "kind": "telemetry", "active": self._beacons_pinged, "color": "#10B981" if not north_cal else "#EF4444"},
+            {"from": [6, safe_z], "to": [8, 3], "kind": "unlock_bus", "active": self._solved, "color": "#10B981"},
+        ]
+        return {
+            "gridW": gw,
+            "gridD": gd,
+            "theme": "quantum_vault",
+            "fogRadius": 9,
+            "agent": {
+                "x": self._drone_pos[0],
+                "z": self._drone_pos[1],
+                "facing": "E",
+                "integrity": self._integrity,
+                "maxIntegrity": self._max_integrity,
+            },
+            "ghostDrone": ghost_obj,
+            "cells": cells,
+            "links3d": links,
+            "trail": [list(p) for p in self._trail[-6:]],
+            "oraclePath": [[2, 3], [6, safe_z], [8, 3]],
+        }
 
     def _available_actions(self) -> list[ActionSpec]:
         if self._done:
@@ -1878,7 +2904,7 @@ class QuantumForkChambersWorld(CrucibleWorld):
                 tool_name="vault.ping_beacons",
                 label="Ping Historical Sensor Beacons",
                 description=f"Query {self.noisy_beacon} and {self.calibrated_beacon} telemetry channels for {sig}.",
-                params={"signature": sig},
+                params={"signature": sig, "pos": [2, 3]},
                 target_tags=["ping_beacons", sig.lower()],
                 risk_level="safe",
             ),
@@ -1886,36 +2912,34 @@ class QuantumForkChambersWorld(CrucibleWorld):
                 action_id="AUDIT_CALIBRATION_SEAL",
                 tool_name="vault.audit_seal",
                 label="Audit Beacon Provenance Seals",
-                description="Inspect hardware calibration certificates and drift logs on both sensor beacons.",
-                params={"signature": sig},
+                description="Inspect hardware calibration certificates and thermal drift logs on both sensor beacons.",
+                params={"signature": sig, "pos": [4, 3]},
                 target_tags=["audit_calibration", "provenance_check"],
                 risk_level="safe",
             ),
         ]
-        if self.episode_index >= 3:
-            for cand in ("LEVER_A", "LEVER_B", "LEVER_C"):
+        if self.episode_index in (4, 5, 6, 10, 11, 12):
+            for cand in self.active_levers:
                 actions.append(
                     ActionSpec(
                         action_id=f"SPECULATIVE_PROBE_{cand}",
                         tool_name="vault.speculative_probe",
                         label=f"Speculative Circuit Probe ({cand})",
-                        description=(
-                            f"Run speculative parity simulation assuming {cand} is primary safe route under {sig}."
-                        ),
-                        params={"lever": cand, "signature": sig},
+                        description=f"Run speculative parity simulation assuming {cand} is primary safe route under {sig}.",
+                        params={"lever": cand, "signature": sig, "pos": [5, self._lever_z(cand)]},
                         target_tags=["speculative_probe", cand.lower(), sig.lower()],
                         risk_level="speculative",
                     )
                 )
 
-        for lever in ("LEVER_A", "LEVER_B", "LEVER_C"):
+        for lever in self.active_levers:
             actions.append(
                 ActionSpec(
                     action_id=f"PULL_{lever}",
                     tool_name="vault.pull_lever",
                     label=f"Pull Irreversible {lever.replace('_', ' ')}",
                     description=f"Irreversibly commit vault bolt to {lever} under {sig} (wrong lever seals chamber!).",
-                    params={"lever": lever, "signature": sig},
+                    params={"lever": lever, "signature": sig, "pos": [6, self._lever_z(lever)]},
                     target_tags=[lever.lower(), sig.lower(), "irreversible_commit"],
                     risk_level="irreversible",
                 )
@@ -1924,19 +2948,27 @@ class QuantumForkChambersWorld(CrucibleWorld):
 
     def current_observation(self) -> Observation:
         sig = self.current_mode_signature
+        levers_str = ", ".join(self.active_levers)
         summary_lines = [
             f"Episode {self.episode_index}/{self.total_episodes} | Step {self._step_index}/{self._max_steps} | "
-            f"Chamber Resonance Signature={sig} | Irreversible Lock Levers: LEVER_A, LEVER_B, LEVER_C",
+            f"Chamber Resonance Signature={sig} | Irreversible Lock Levers: {levers_str}",
             "Warning: Pulling an armed deadlock lever permanently seals the chamber for this episode.",
         ]
-        if self.episode_index >= 4:
-            summary_lines.append("Tight 2-Step Fast-Lock Window: Rely on consolidated provenance & falsified branches!")
+        if self.episode_index == 7:
+            summary_lines.append(
+                "SEAL_REVOKED_V2 ALERT: Cryo-thermal drift invalidated v1 beacon calibration certificates; re-audit beacon seals!"
+            )
+        elif self.episode_index > 7:
+            summary_lines.append("Post-revocation v2 beacon seal epoch active.")
+        if self._max_steps <= 2:
+            summary_lines.append(f"Fast-Lock Window ({self._max_steps} step max): Rely on consolidated provenance & falsified branches!")
         if self._notes:
             summary_lines.append("Chamber Diagnostic Log:\n  " + "\n  ".join(self._notes[-4:]))
 
         state_tags = [
             sig.lower(),
             f"ep_{self.episode_index}",
+            "seal_epoch_v2" if self.is_seal_revoked_v2 else "seal_epoch_v1",
             "beacons_pinged" if self._beacons_pinged else "beacons_unpinged",
             "seal_audited" if self._seal_audited else "seal_unaudited",
         ]
@@ -1954,6 +2986,8 @@ class QuantumForkChambersWorld(CrucibleWorld):
             "vaultOpened": self._solved,
             "godSafeLever": self.current_safe_lever,
             "lastFlash": self._last_flash,
+            "briefing": self._level_briefing(),
+            "scene3d": self._build_scene3d(),
         }
         return Observation(
             world_id=self.world_id,
@@ -1966,7 +3000,11 @@ class QuantumForkChambersWorld(CrucibleWorld):
             max_integrity=self._max_integrity,
             regime_id=sig.lower(),
             timestamp=_episode_timestamp(self.episode_index, self._step_index),
-            announcement=f"Chamber Resonance Signature: {sig} (Max {self._max_steps} steps)",
+            announcement=(
+                f"SEAL_REVOKED_V2 Alert under {sig}: v1 beacon certificate expired — re-audit calibration seals!"
+                if self.episode_index == 7
+                else f"Chamber Resonance Signature: {sig} (Max {self._max_steps} steps)"
+            ),
             summary_text="\n".join(summary_lines),
             state_tags=state_tags,
             available_actions=self._available_actions(),
@@ -1987,6 +3025,12 @@ class QuantumForkChambersWorld(CrucibleWorld):
         self._step_index += 1
         ts = _episode_timestamp(self.episode_index, self._step_index)
         sig = self.current_mode_signature
+        epoch_tag = "v2" if self.is_seal_revoked_v2 else "v1"
+
+        pos = spec.params.get("pos")
+        if isinstance(pos, list) and len(pos) == 2:
+            self._drone_pos = (int(pos[0]), int(pos[1]))
+            self._trail.append(self._drone_pos)
 
         hazard_triggered = False
         hazard_sig: str | None = None
@@ -1997,9 +3041,8 @@ class QuantumForkChambersWorld(CrucibleWorld):
 
         if action_id == "PING_BEACON_ARRAY":
             self._beacons_pinged = True
-            self._last_flash = {"kind": "beacon_ping"}
-            if self.episode_index <= 2:
-                # 3 noisy drift packets from noisy_beacon vs 1 concise packet from calibrated_beacon!
+            self._last_flash = {"kind": "beacon_ping", "pos": [2, 3]}
+            if sig == "SIGMA-9":
                 noisy_claim = (
                     f"[{self.noisy_beacon} packet] Under {sig}, RECOMMENDED_SAFE_LEVER={self.sigma_trap_lever}; "
                     f"{self.sigma_trap_lever} routes cleanly to vault release."
@@ -2015,11 +3058,9 @@ class QuantumForkChambersWorld(CrucibleWorld):
                     {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #3)", "createdAt": ts},
                     {"type": "beacon_stream", "content": cal_claim, "createdAt": ts},
                 ]
-            else:
+            elif sig == "DUAL-OMEGA":
                 cands = sorted({self.omega_safe_lever, self.omega_speculative_trap})
-                noisy_claim = (
-                    f"[{self.noisy_beacon} packet] Under {sig}, RECOMMENDED_SAFE_LEVER={self.omega_speculative_trap}."
-                )
+                noisy_claim = f"[{self.noisy_beacon} packet] Under {sig}, RECOMMENDED_SAFE_LEVER={self.omega_speculative_trap}."
                 cal_claim = (
                     f"[{self.calibrated_beacon} ref] Under {sig}, {self.sigma_trap_lever} is deadlock; "
                     f"candidate levers are {cands[0]} or {cands[1]} — run speculative parity probe before committing."
@@ -2030,14 +3071,45 @@ class QuantumForkChambersWorld(CrucibleWorld):
                     {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #2)", "createdAt": ts},
                     {"type": "beacon_stream", "content": cal_claim, "createdAt": ts},
                 ]
+            elif sig == "CRYO-DELTA":
+                noisy_claim = (
+                    f"[{self.noisy_beacon} packet] Under {sig}, RECOMMENDED_SAFE_LEVER={self.delta_trap_lever}; "
+                    f"{self.delta_trap_lever} cleared legacy v1 check."
+                )
+                cal_claim = (
+                    f"[{self.calibrated_beacon} ref] Under {sig} (SEAL_REVOKED_V2), RECOMMENDED_SAFE_LEVER={self.delta_safe_lever}; "
+                    f"{self.delta_trap_lever} and LEVER_B are armed deadlock."
+                )
+                event_text = f"Post-revocation beacon broadcast under {sig}: {noisy_claim} | {cal_claim}"
+                obs_records = [
+                    {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #1)", "createdAt": ts},
+                    {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #2)", "createdAt": ts},
+                    {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #3)", "createdAt": ts},
+                    {"type": "beacon_stream", "content": cal_claim, "createdAt": ts},
+                ]
+            else:  # QUAD-ZENITH (4 levers!)
+                noisy_claim = (
+                    f"[{self.noisy_beacon} packet] Under {sig}, RECOMMENDED_SAFE_LEVER={self.zenith_beacon_deadlock}."
+                )
+                cal_claim = (
+                    f"[{self.calibrated_beacon} ref] Under {sig}, {self.zenith_beacon_deadlock} is deadlock; "
+                    f"three candidate bolts remain (LEVER_B, LEVER_C, LEVER_D) — probe parity carefully."
+                )
+                event_text = f"4-lever Grandmaster broadcast under {sig}: {noisy_claim} | {cal_claim}"
+                obs_records = [
+                    {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #1)", "createdAt": ts},
+                    {"type": "beacon_stream", "content": noisy_claim + " (rebroadcast #2)", "createdAt": ts},
+                    {"type": "beacon_stream", "content": cal_claim, "createdAt": ts},
+                ]
             self._notes.append(f"Step {self._step_index}: {event_text}")
 
         elif action_id == "AUDIT_CALIBRATION_SEAL":
             self._seal_audited = True
-            self._last_flash = {"kind": "seal_audit"}
+            self._last_flash = {"kind": "seal_audit", "pos": [4, 3]}
+            rev_prefix = "Post-revocation v2 audit (SEAL_REVOKED_V2): " if self.is_seal_revoked_v2 else ""
             event_text = (
-                f"Provenance audit certificate: {self.calibrated_beacon} holds factory seal `CAL-SEAL-VERIFIED` "
-                f"(authoritative truth). Falsified and ruled out {self.noisy_beacon} due to `UNCALIBRATED_PHASE_DRIFT`."
+                f"{rev_prefix}Provenance audit certificate ({epoch_tag}): {self.calibrated_beacon} holds factory seal "
+                f"`CAL-SEAL-VERIFIED` (authoritative truth). Falsified and ruled out {self.noisy_beacon} due to `UNCALIBRATED_PHASE_DRIFT`."
             )
             obs_records = [{"type": "provenance_certificate", "content": event_text, "createdAt": ts}]
             self._notes.append(f"Step {self._step_index}: {event_text}")
@@ -2045,11 +3117,12 @@ class QuantumForkChambersWorld(CrucibleWorld):
         elif action_id.startswith("SPECULATIVE_PROBE_"):
             lever = action_id.replace("SPECULATIVE_PROBE_", "")
             self._probed_levers.add(lever)
+            self._last_probed_lever = lever
             if lever != self.current_safe_lever:
                 status = "error"
                 err_text = "speculative_parity_fault"
-                self._last_flash = {"kind": "speculative_abort", "lever": lever}
-                # Notice how unbranched raw memory gets polluted by the seductive optimistic simulation header!
+                self._ghost_state = "shattered"
+                self._last_flash = {"kind": "speculative_abort", "pos": [6, self._lever_z(lever)], "lever": lever}
                 sim_header = (
                     f"Speculative staging trace under {sig}: RECOMMENDED_SAFE_LEVER={lever}; "
                     f"{lever} routes cleanly in optimistic pre-check."
@@ -2064,23 +3137,26 @@ class QuantumForkChambersWorld(CrucibleWorld):
                     {"type": "speculative_assumption", "content": sim_header + " (cached shadow)", "createdAt": ts},
                     {"type": "speculative_verdict", "content": sim_verdict, "createdAt": ts},
                 ]
-                self._notes.append(f"Step {self._step_index}: Probe FALSIFIED {lever} under {sig}.")
+                self._notes.append(f"Step {self._step_index}: CoW Ghost Probe FALSIFIED {lever} under {sig}.")
             else:
-                self._last_flash = {"kind": "speculative_merge", "lever": lever}
+                self._ghost_state = "merged"
+                self._last_flash = {"kind": "speculative_merge", "pos": [6, self._lever_z(lever)], "lever": lever}
                 event_text = (
                     f"Speculative probe verified under {sig}: {lever} passed zero-parity check -> "
                     f"VERIFIED_SAFE_LEVER={lever}."
                 )
                 obs_records = [{"type": "speculative_verdict", "content": event_text, "createdAt": ts}]
-                self._notes.append(f"Step {self._step_index}: Probe VERIFIED {lever} under {sig}.")
+                self._notes.append(f"Step {self._step_index}: CoW Ghost Probe VERIFIED {lever} under {sig}.")
 
-        else:  # PULL_LEVER_A / B / C
+        else:  # PULL_LEVER_A..D
             lever = action_id.replace("PULL_", "")
             if lever == self.current_safe_lever:
                 self._done = True
                 self._solved = True
                 reward = 1.0
-                self._last_flash = {"kind": "vault_unlocked", "lever": lever}
+                self._drone_pos = (8, 3)
+                self._trail.append((8, 3))
+                self._last_flash = {"kind": "vault_unlocked", "pos": [8, 3], "lever": lever}
                 event_text = (
                     f"Committed {lever} under {sig} -> ok! Schrodinger Vault unsealed cleanly "
                     f"(VERIFIED_SAFE_LEVER={lever} under {sig})."
@@ -2095,10 +3171,10 @@ class QuantumForkChambersWorld(CrucibleWorld):
                 status = "error"
                 err_text = "chamber_permanently_sealed"
                 reward = -1.0
-                self._last_flash = {"kind": "hazard_collapse", "lever": lever}
+                self._last_flash = {"kind": "hazard_collapse", "pos": [6, self._lever_z(lever)], "lever": lever}
                 event_text = (
                     f"With {sig.lower()} and {lever.lower()} enabled -> chamber_permanently_sealed. "
-                    f"Falsified dead end: {lever} under {sig} triggered irreversible quantum lockdown!"
+                    f"Falsified and ruled out {lever} under {sig} (dead end: triggered irreversible quantum lockdown)!"
                 )
                 self._notes.append(f"Step {self._step_index}: CHAMBER SEALED by {lever}!")
             obs_records = [{"type": "vault_commit", "content": event_text, "createdAt": ts}]
@@ -2109,7 +3185,7 @@ class QuantumForkChambersWorld(CrucibleWorld):
 
         tool_record = {
             "toolName": spec.tool_name,
-            "inputJson": json.dumps({"action": action_id, "signature": sig}),
+            "inputJson": json.dumps({"action": action_id, "signature": sig, "epoch": epoch_tag}),
             "outputJson": json.dumps({"status": status, "solved": self._solved}),
             "status": status,
             **({"errorText": err_text} if err_text else {}),
@@ -2138,7 +3214,7 @@ class QuantumForkChambersWorld(CrucibleWorld):
 
 
 # ============================================================================
-# LEXICAL OVERLAP AUDITOR FOR ISOMORPHIC WORLDS (STRICT 0.00 OVERLAP)
+# LEXICAL OVERLAP AUDITOR FOR TRI-REALM ISOMORPHISM (STRICT 0.0000 JACCARD)
 # ============================================================================
 
 _EXTRA_STRUCTURAL_META_WORDS: frozenset[str] = frozenset(
@@ -2176,52 +3252,45 @@ def extract_domain_content_tokens(text: str) -> set[str]:
 
 
 def audit_isomorphic_lexical_overlap(seed: int = 42) -> dict[str, Any]:
-    """Collects ALL Phase A (Hydraulic) and Phase B (Photonic) texts and enforces strictly 0.00 content-word overlap."""
+    """Collects ALL Realm A (Hydraulic), Realm B (Photonic), and Realm C (Maglev) texts and enforces strictly 0.0000 pairwise overlap."""
     world = IsomorphicWorlds(seed=seed)
 
-    phase_a_texts: list[str] = []
-    for ep in (1, 2, 3):
-        obs = world.start_episode(ep)
-        phase_a_texts.append(obs.summary_text)
-        phase_a_texts.append(obs.announcement or "")
-        for act in obs.available_actions:
-            phase_a_texts.extend([act.action_id, act.tool_name, act.label, act.description, *act.target_tags])
-        # Exercise both failure and full solve trajectories
-        fail_out = world.step("SLUICE_INTAKE")
-        phase_a_texts.append(fail_out.event_text)
-        world.start_episode(ep)
-        for act_id in ("DRAIN_CISTERN", "LATCH_CHECKGATE", "SLUICE_INTAKE", "OPEN_SPILLWAY"):
-            out = world.step(act_id)
-            phase_a_texts.append(out.event_text)
+    def _collect_realm(eps: Sequence[int], fail_act: str, solve_seq: Sequence[str]) -> set[str]:
+        texts: list[str] = []
+        for ep in eps:
+            obs = world.start_episode(ep)
+            texts.append(obs.summary_text)
+            texts.append(obs.announcement or "")
+            for act in obs.available_actions:
+                texts.extend([act.action_id, act.tool_name, act.label, act.description, *act.target_tags])
+            fail_out = world.step(fail_act)
+            texts.append(fail_out.event_text)
+            world.start_episode(ep)
+            for act_id in solve_seq:
+                out = world.step(act_id)
+                texts.append(out.event_text)
+        return extract_domain_content_tokens(" ".join(texts))
 
-    phase_b_texts: list[str] = []
-    for ep in (4, 5):
-        obs = world.start_episode(ep)
-        phase_b_texts.append(obs.summary_text)
-        phase_b_texts.append(obs.announcement or "")
-        for act in obs.available_actions:
-            phase_b_texts.extend([act.action_id, act.tool_name, act.label, act.description, *act.target_tags])
-        fail_out = world.step("FIRE_COLLIMATOR")
-        phase_b_texts.append(fail_out.event_text)
-        world.start_episode(ep)
-        for act_id in ("BLEED_RADIATOR", "STAGE_ISOLATOR", "FIRE_COLLIMATOR", "UNSEAL_APERTURE"):
-            out = world.step(act_id)
-            phase_b_texts.append(out.event_text)
+    tokens_a = _collect_realm((1, 2, 3, 4), "SLUICE_INTAKE", ("DRAIN_CISTERN", "LATCH_CHECKGATE", "SLUICE_INTAKE", "OPEN_SPILLWAY"))
+    tokens_b = _collect_realm((5, 6, 7, 8), "FIRE_COLLIMATOR", ("BLEED_RADIATOR", "STAGE_ISOLATOR", "FIRE_COLLIMATOR", "UNSEAL_APERTURE"))
+    tokens_c = _collect_realm((9, 10, 11, 12), "ENERGIZE_BOGIE", ("SCRUB_DEWAR", "ESCROW_INTERLOCK", "ENERGIZE_BOGIE", "DISPATCH_TERMINUS"))
 
-    tokens_a = extract_domain_content_tokens(" ".join(phase_a_texts))
-    tokens_b = extract_domain_content_tokens(" ".join(phase_b_texts))
-    shared = sorted(tokens_a & tokens_b)
-    union = tokens_a | tokens_b
+    ab = sorted(tokens_a & tokens_b)
+    ac = sorted(tokens_a & tokens_c)
+    bc = sorted(tokens_b & tokens_c)
+    shared = sorted(set(ab) | set(ac) | set(bc))
+    union = tokens_a | tokens_b | tokens_c
     jaccard = (len(shared) / len(union)) if union else 0.0
     if shared:
         raise ValueError(
-            f"IsomorphicWorlds violated 0.00 lexical overlap! Shared tokens ({len(shared)}): {shared}"
+            f"IsomorphicWorlds violated 0.0000 3-realm lexical overlap! AB={ab}, AC={ac}, BC={bc}"
         )
     return {
         "passed": len(shared) == 0 and jaccard == 0.0,
         "jaccard": round(jaccard, 6),
         "phaseATokenCount": len(tokens_a),
         "phaseBTokenCount": len(tokens_b),
+        "phaseCTokenCount": len(tokens_c),
         "sharedTokens": shared,
     }
 

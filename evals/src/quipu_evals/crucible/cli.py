@@ -21,10 +21,11 @@ def format_leaderboard_table(report: dict[str, Any]) -> str:
         f"| policy={report['policy']} | campaigns={report['campaignsCount']} | duration={report['durationMs']}ms"
     )
     audit = report.get("lexicalAudit", {})
+    phase_c_str = f", PhaseC={audit.get('phaseCTokenCount', 0)} tokens" if "phaseCTokenCount" in audit else ""
     lines.append(
         f"Isomorphic Zero-Lexical Audit: passed={audit.get('passed')} | "
         f"Jaccard={audit.get('jaccard', 0.0):.4f} "
-        f"(PhaseA={audit.get('phaseATokenCount', 0)} tokens, PhaseB={audit.get('phaseBTokenCount', 0)} tokens)"
+        f"(PhaseA={audit.get('phaseATokenCount', 0)} tokens, PhaseB={audit.get('phaseBTokenCount', 0)} tokens{phase_c_str})"
     )
     lines.append("-" * 116)
     header = (

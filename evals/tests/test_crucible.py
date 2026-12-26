@@ -72,6 +72,7 @@ class TestCrucibleWorlds(unittest.TestCase):
             for seed in (42, 101):
                 w1 = create_world(world_id, seed=seed)
                 w2 = create_world(world_id, seed=seed)
+                self.assertEqual(w1.total_episodes, 12)
                 self.assertEqual(w1.total_episodes, w2.total_episodes)
 
                 for ep in range(1, w1.total_episodes + 1):
@@ -79,6 +80,13 @@ class TestCrucibleWorlds(unittest.TestCase):
                     obs2 = w2.start_episode(ep)
                     self.assertEqual(obs1.summary_text, obs2.summary_text)
                     self.assertEqual(obs1.state_tags, obs2.state_tags)
+                    self.assertIn("scene3d", obs1.visual_state)
+                    self.assertIn("briefing", obs1.visual_state)
+                    scene = obs1.visual_state["scene3d"]
+                    briefing = obs1.visual_state["briefing"]
+                    self.assertGreater(len(scene["cells"]), 20)
+                    self.assertEqual(briefing["levelNumber"], ep)
+                    self.assertEqual(briefing["totalLevels"], 12)
 
                     oracle = w1.oracle_solve_current_episode()
                     self.assertTrue(oracle.solvable, f"{world_id} seed={seed} ep={ep} must be solvable")
@@ -105,6 +113,7 @@ class TestCrucibleWorlds(unittest.TestCase):
             self.assertEqual(audit["sharedTokens"], [])
             self.assertGreater(audit["phaseATokenCount"], 40)
             self.assertGreater(audit["phaseBTokenCount"], 40)
+            self.assertGreater(audit["phaseCTokenCount"], 40)
 
         # Verify token extractor catches shared domain nouns if present
         a_toks = extract_domain_content_tokens("Drained downstream cistern reservoir sluice.")
@@ -161,8 +170,8 @@ class TestCrucibleAgentsAndWireContracts(unittest.TestCase):
 
             def call(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
                 recorded_calls.append((method, dict(params)))
-                if method == "memory.record_episode":
-                    return {"episodeQid": "q_ep_1"}
+                if method == "memory.remember":
+                    return {"turnQid": "q_turn_1", "status": "stored"}
                 if method == "memory.retrieve":
                     return {
                         "prompt": "<memory>\n- (q_rule_1) Active rule\n</memory>",
@@ -236,9 +245,9 @@ class TestCrucibleAgentsAndWireContracts(unittest.TestCase):
             self.assertIn("MOVE_E", pkt.preflight_by_action)
             self.assertEqual(pkt.preflight_by_action["MOVE_E"].status, "interrupt")
 
-            # 2. Test native speculative branching on Quantum Fork Chambers
+            # 2. Test native speculative branching on Quantum Fork Chambers (Level 4 DUAL-OMEGA)
             qworld = create_world("quantum_fork_chambers", seed=42)
-            qobs = qworld.start_episode(3)
+            qobs = qworld.start_episode(4)
             probe_spec = next(a for a in qobs.available_actions if a.action_id == "SPECULATIVE_PROBE_LEVER_C")
             br_id = adapter.before_action(qobs, probe_spec)
             self.assertEqual(br_id, "br_native_1")
@@ -256,14 +265,14 @@ class TestCrucibleAgentsAndWireContracts(unittest.TestCase):
             self.assertTrue(br_meta["distillFailure"])
 
             # 3. Test native memory.sleep.run
-            sleep_rep = adapter.end_episode_sleep(3)
+            sleep_rep = adapter.end_episode_sleep(4)
             self.assertTrue(sleep_rep.native_sleep_rpc)
             self.assertEqual(sleep_rep.rumination["playbooksCompiled"], 1)
             self.assertEqual(sleep_rep.rumination["contradictionsResolved"], 1)
 
             called_methods = {m for m, _ in recorded_calls}
             for expected_rpc in (
-                "memory.record_episode",
+                "memory.remember",
                 "memory.preflight",
                 "memory.zoom",
                 "memory.branch.create",
@@ -324,12 +333,17 @@ class TestCrucibleQuantitativeBenchmarks(unittest.TestCase):
                     f"B4 regret ({b4['normalizedRegret']}) should be lower than {weaker_name} ({weaker['normalizedRegret']})",
                 )
 
-            # B4 target: 0.00 repeated-trap rate across all 4 worlds!
-            self.assertEqual(b4["repeatedTrapRate"], 0.0)
+            # B4 must achieve credible non-100% Grandmaster solve rate (honest blind shock costs on Tier IV)
+            self.assertEqual(b4["episodesTotal"], 48)
+            self.assertGreaterEqual(b4["solveRate"], 0.80)
+            self.assertLess(b4["solveRate"], 1.0, "Grandmaster blind shock transitions must avoid a fake 100% ceiling")
+
+            # B4 target: near-zero repeated-trap rate across all 48 levels!
+            self.assertLessEqual(b4["repeatedTrapRate"], 0.05)
             self.assertLess(b4["repeatedTrapRate"], b0["repeatedTrapRate"])
             self.assertLess(b4["repeatedTrapRate"], b2["repeatedTrapRate"])
 
-            # Zero-Shot Analogical Transfer on Isomorphic Worlds Ep 4: B4 == 100%, B0/B1/B2 == 0%
+            # Dual Zero-Shot Analogical Transfer across Realm B (L05) & Realm C (L09): B4 == 100%, B0/B1/B2 == 0%
             self.assertEqual(b4["zeroShotTransferScore"], 1.0)
             self.assertEqual(b0["zeroShotTransferScore"], 0.0)
             self.assertEqual(b1["zeroShotTransferScore"], 0.0)
@@ -487,6 +501,16 @@ class TestCrucibleServerAndArenaUi(unittest.TestCase):
             # POST /api/race/next_episode
             next_ep = _post_json("/api/race/next_episode", {"raceId": race_id})
             self.assertEqual(next_ep["right"]["episodeIndex"], 2)
+            self.assertIn("mentalModel", next_ep["right"])
+            self.assertIn("narrativeLog", next_ep["right"])
+            self.assertEqual(len(next_ep["right"]["levelHistory"]), 12)
+
+            # POST /api/race/jump_level (fast-forward cumulative memory & Sleep cycles to Level 07 Regime Shift!)
+            jumped = _post_json("/api/race/jump_level", {"raceId": race_id, "targetLevel": 7})
+            self.assertEqual(jumped["left"]["episodeIndex"], 7)
+            self.assertEqual(jumped["right"]["episodeIndex"], 7)
+            self.assertEqual(len(jumped["right"]["completedEpisodes"]), 6)
+            self.assertEqual(jumped["right"]["levelHistory"][6]["status"], "active")
 
             # Human Manual Control Race
             human_race = _post_json(

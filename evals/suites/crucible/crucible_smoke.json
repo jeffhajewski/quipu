@@ -1,8 +1,8 @@
 {
-  "format": "quipu.crucible.v1",
+  "format": "quipu.crucible.v2",
   "name": "quipu_crucible_smoke",
-  "version": "1.0.0",
-  "description": "Fast deterministic 4-world smoke suite (seed 42) for CI and live Web Arena matrix runs.",
+  "version": "2.0.0",
+  "description": "Deterministic 48-level 3D embodied cognitive memory smoke suite (4 worlds x 12 escalating levels, seed 42).",
   "campaigns": [
     {
       "worldId": "shifting_labyrinth",

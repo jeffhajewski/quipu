@@ -1,8 +1,8 @@
 {
-  "format": "quipu.crucible.v1",
+  "format": "quipu.crucible.v2",
   "name": "quipu_crucible_standard",
-  "version": "1.0.0",
-  "description": "Multi-seed 4-world embodied cognitive memory benchmark across Shifting Labyrinth, Signal Foundry, Twin Isomorphic Realms, and Schrodinger's Vaults.",
+  "version": "2.0.0",
+  "description": "Multi-seed 144-level 3D embodied cognitive memory benchmark across Shifting Labyrinth, Signal Foundry, Tri-Realm Isomorphism, and Schrodinger's Vaults (4 worlds x 12 levels x 3 seeds).",
   "campaigns": [
     {
       "worldId": "shifting_labyrinth",
