@@ -1875,21 +1875,39 @@ pub const Runtime = struct {
             .traceLogged = log_retrieval,
         });
         defer allocator.free(event_payload);
-        if (log_retrieval) {
-            if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
-                if (err == error.OutOfMemory) return err;
-                if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
-                    try warnings.append(allocator, "retrieval_stream_write_failed");
+        if (log_retrieval or log_audit) {
+            if (self.store.beginTransaction()) |log_tx| {
+                var log_failed = false;
+                if (log_retrieval) {
+                    if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                        if (err == error.OutOfMemory) {
+                            self.store.rollbackTransaction(log_tx) catch {};
+                            return err;
+                        }
+                        log_failed = true;
+                    }
+                    if (!log_failed) {
+                        if (self.publishEvent(streams.retrieval_logged, event_payload)) |_| {} else |_| {
+                            log_failed = true;
+                        }
+                    }
                 }
-            }
-            if (self.publishEvent(streams.retrieval_logged, event_payload)) |_| {} else |_| {
-                if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
-                    try warnings.append(allocator, "retrieval_stream_write_failed");
+                if (!log_failed and log_audit) {
+                    if (self.publishEvent(streams.audit, event_payload)) |_| {} else |_| {
+                        log_failed = true;
+                    }
                 }
-            }
-        }
-        if (log_audit) {
-            if (self.publishEvent(streams.audit, event_payload)) |_| {} else |_| {
+                if (log_failed) {
+                    self.store.rollbackTransaction(log_tx) catch {};
+                    if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                        try warnings.append(allocator, "retrieval_stream_write_failed");
+                    }
+                } else if (self.store.commitTransaction(log_tx)) |_| {} else |_| {
+                    if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                        try warnings.append(allocator, "retrieval_stream_write_failed");
+                    }
+                }
+            } else |_| {
                 if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
                     try warnings.append(allocator, "retrieval_stream_write_failed");
                 }
@@ -2195,12 +2213,6 @@ pub const Runtime = struct {
             item_qids[index] = item.qid;
         }
         if (log_retrieval) {
-            if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
-                if (err == error.OutOfMemory) return err;
-                if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
-                    try warnings.append(allocator, "retrieval_stream_write_failed");
-                }
-            }
             const answer_latency_ms: ?f64 = if (started_ts) |ts| blk: {
                 const elapsed_ns: f64 = @floatFromInt(@max(@as(i96, 0), ts.untilNow(self.options.io.?, .awake).toNanoseconds()));
                 break :blk @round(elapsed_ns / 1000) / 1000;
@@ -2220,7 +2232,32 @@ pub const Runtime = struct {
                 .supportValid = synthesized.trace.supportValid,
             });
             defer allocator.free(event_payload);
-            if (self.publishEvent(streams.retrieval_logged, event_payload)) |_| {} else |_| {
+
+            if (self.store.beginTransaction()) |log_tx| {
+                var log_failed = false;
+                if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                    if (err == error.OutOfMemory) {
+                        self.store.rollbackTransaction(log_tx) catch {};
+                        return err;
+                    }
+                    log_failed = true;
+                }
+                if (!log_failed) {
+                    if (self.publishEvent(streams.retrieval_logged, event_payload)) |_| {} else |_| {
+                        log_failed = true;
+                    }
+                }
+                if (log_failed) {
+                    self.store.rollbackTransaction(log_tx) catch {};
+                    if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                        try warnings.append(allocator, "retrieval_stream_write_failed");
+                    }
+                } else if (self.store.commitTransaction(log_tx)) |_| {} else |_| {
+                    if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
+                        try warnings.append(allocator, "retrieval_stream_write_failed");
+                    }
+                }
+            } else |_| {
                 if (!containsWarning(warnings.items, "retrieval_stream_write_failed")) {
                     try warnings.append(allocator, "retrieval_stream_write_failed");
                 }
@@ -6073,7 +6110,7 @@ pub const Runtime = struct {
         errdefer facts.items.deinit();
         if (!enabled or (needsCount(needs_value) > 0 and !needsIncludes(needs_value, "current_facts"))) return facts;
 
-        const hits = try self.collectSearchHits(allocator, query, mode, fact_search_limit, false);
+        const hits = try self.collectSearchHitsScoped(allocator, query, mode, fact_search_limit, false, "Assertion");
         defer freeHits(allocator, hits);
         const limit = (budget *| facts_budget_percent) / 100;
         var used = estimatePromptTokens(facts_legend) + 8;
@@ -6350,47 +6387,92 @@ pub const Runtime = struct {
     }
 
     /// Every mode returns hits sorted by descending score. With
-    /// `exclude_assertions`, each channel drops Assertion hits before fusion.
+    /// `exclude_assertions`, each channel drops Assertion hits inside the
+    /// storage adapter (using scoped LatticeDB 0.21.0 VSQ8 vector indexes and
+    /// filtered native OR BM25 search) before fusion.
     fn collectSearchHits(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, mode: SearchMode, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
+        return self.collectSearchHitsScoped(allocator, query, mode, limit, exclude_assertions, null);
+    }
+
+    fn collectSearchHitsScoped(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        mode: SearchMode,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
         const hits = switch (mode) {
-            .fts => try self.lexicalSearch(allocator, query, limit, exclude_assertions),
-            .graph => try self.graphSearch(allocator, query, limit, exclude_assertions),
-            .vector => self.vectorTextSearch(allocator, query, limit, exclude_assertions) catch |err| switch (err) {
+            .fts => try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label),
+            .graph => try self.graphSearchScoped(allocator, query, limit, exclude_assertions, only_label),
+            .vector => self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, only_label) catch |err| switch (err) {
                 error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
                 else => |e| return e,
             },
-            .hybrid => try self.hybridSearch(allocator, query, limit, exclude_assertions),
+            .hybrid => try self.hybridSearchScoped(allocator, query, limit, exclude_assertions, only_label),
         };
         sortHitsByScore(hits);
         return hits;
     }
 
     fn lexicalSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        var request = limit;
-        while (true) {
-            const hits = try self.store.fullTextSearch(allocator, .{ .text = query, .limit = request });
-            if (!exclude_assertions) return hits;
-            if (try withoutAssertionHits(allocator, hits, request, limit)) |kept| return kept;
-            request *= 2;
-        }
+        return self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, null);
+    }
+
+    fn lexicalSearchScoped(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
+        return self.store.fullTextSearch(allocator, .{
+            .text = query,
+            .limit = limit,
+            .only_label = only_label,
+            .exclude_assertions = exclude_assertions,
+        });
     }
 
     fn vectorTextSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
+        return self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, null);
+    }
+
+    fn vectorTextSearchScoped(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
         const vector = try self.store.embedText(allocator, query);
         defer allocator.free(vector);
-        var request = limit;
-        while (true) {
-            const hits = try self.store.vectorSearch(allocator, .{ .vector = vector, .limit = request });
-            if (!exclude_assertions) return hits;
-            if (try withoutAssertionHits(allocator, hits, request, limit)) |kept| return kept;
-            request *= 2;
-        }
+        return self.store.vectorSearch(allocator, .{
+            .vector = vector,
+            .limit = limit,
+            .only_label = only_label,
+            .exclude_assertions = exclude_assertions,
+        });
     }
 
     fn hybridSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        const fts_hits = try self.lexicalSearch(allocator, query, limit, exclude_assertions);
+        return self.hybridSearchScoped(allocator, query, limit, exclude_assertions, null);
+    }
+
+    fn hybridSearchScoped(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
+        const fts_hits = try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label);
         defer freeHits(allocator, fts_hits);
-        const vector_hits = self.vectorTextSearch(allocator, query, limit, exclude_assertions) catch |err| switch (err) {
+        const vector_hits = self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, only_label) catch |err| switch (err) {
             error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
             else => |e| return e,
         };
@@ -6399,10 +6481,21 @@ pub const Runtime = struct {
     }
 
     fn graphSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
+        return self.graphSearchScoped(allocator, query, limit, exclude_assertions, null);
+    }
+
+    fn graphSearchScoped(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
         const base_hits = if (self.store.capabilities().vector)
-            try self.hybridSearch(allocator, query, @max(limit * 2, limit), exclude_assertions)
+            try self.hybridSearchScoped(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label)
         else
-            try self.lexicalSearch(allocator, query, @max(limit * 2, limit), exclude_assertions);
+            try self.lexicalSearchScoped(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label);
         defer freeHits(allocator, base_hits);
         sortHitsByScore(base_hits);
 
@@ -6413,18 +6506,79 @@ pub const Runtime = struct {
         }
         try appendRrfHits(allocator, &merged, base_hits, 1.0);
 
-        for (base_hits, 0..) |hit, rank| {
-            try self.appendGraphNeighborsForHit(allocator, &merged, hit.qid, reciprocalRank(rank) * 0.75);
-        }
-
-        const entity_hits = try self.store.fullTextSearch(allocator, .{ .text = query, .limit = @max(limit * 2, limit) });
+        const entity_hits = try self.store.fullTextSearch(allocator, .{
+            .text = query,
+            .limit = @max(limit * 2, 16),
+            .only_label = "Entity",
+        });
         defer freeHits(allocator, entity_hits);
         sortHitsByScore(entity_hits);
-        for (entity_hits, 0..) |hit, rank| {
-            const node = (try self.store.getNode(allocator, hit.qid)) orelse continue;
-            defer self.store.freeNode(allocator, node);
-            if (!std.mem.eql(u8, node.label, "Entity")) continue;
-            try self.appendMemoryHitsForEntity(allocator, &merged, node.qid, reciprocalRank(rank) * 0.9);
+
+        // Fast path on LatticeDB 0.21.0: Forward-Push Local Personalized PageRank
+        // (`penalize_hubs = true`) walks multi-hop Entity, Mechanism, Hypothesis,
+        // Fact, and Message neighborhoods inside a single native engine call.
+        var ppr_seeds = std.ArrayList(storage.PprSeed).empty;
+        defer ppr_seeds.deinit(allocator);
+        var seed_seen = std.StringHashMapUnmanaged(usize).empty;
+        defer seed_seen.deinit(allocator);
+
+        for (base_hits[0..@min(base_hits.len, 24)], 0..) |hit, rank| {
+            const w: f64 = @floatCast(reciprocalRank(rank));
+            if (seed_seen.get(hit.qid)) |idx| {
+                ppr_seeds.items[idx].weight += w;
+            } else {
+                try seed_seen.put(allocator, hit.qid, ppr_seeds.items.len);
+                try ppr_seeds.append(allocator, .{ .qid = hit.qid, .weight = w });
+            }
+        }
+        for (entity_hits[0..@min(entity_hits.len, 16)], 0..) |hit, rank| {
+            const w: f64 = @as(f64, @floatCast(reciprocalRank(rank))) * 1.15;
+            if (seed_seen.get(hit.qid)) |idx| {
+                ppr_seeds.items[idx].weight += w;
+            } else {
+                try seed_seen.put(allocator, hit.qid, ppr_seeds.items.len);
+                try ppr_seeds.append(allocator, .{ .qid = hit.qid, .weight = w });
+            }
+        }
+
+        var used_native_ppr = false;
+        if (ppr_seeds.items.len > 0) {
+            if (self.store.personalizedPageRank(allocator, .{
+                .seeds = ppr_seeds.items,
+                .damping = 0.82,
+                .epsilon = 1e-4,
+                .max_hops = 3,
+                .limit = @max(limit *| 4, 64),
+                .penalize_hubs = true,
+            })) |ppr_hits| {
+                defer self.store.freePprHits(allocator, ppr_hits);
+                used_native_ppr = true;
+                var ppr_rank: usize = 0;
+                for (ppr_hits) |ph| {
+                    const node = (try self.store.getNode(allocator, ph.qid)) orelse continue;
+                    defer self.store.freeNode(allocator, node);
+                    if (isGraphNonMemoryLabel(node.label)) continue;
+                    if (exclude_assertions and std.mem.eql(u8, node.label, "Assertion")) continue;
+                    if (only_label) |lbl| {
+                        if (!std.mem.eql(u8, node.label, lbl)) continue;
+                    }
+                    if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
+                    try self.appendNodeHitScore(allocator, &merged, node, reciprocalRank(ppr_rank) * 0.9);
+                    ppr_rank += 1;
+                }
+            } else |err| switch (err) {
+                error.Unsupported => {},
+                else => return err,
+            }
+        }
+
+        if (!used_native_ppr) {
+            for (base_hits, 0..) |hit, rank| {
+                try self.appendGraphNeighborsForHit(allocator, &merged, hit.qid, reciprocalRank(rank) * 0.75);
+            }
+            for (entity_hits, 0..) |hit, rank| {
+                try self.appendMemoryHitsForEntity(allocator, &merged, hit.qid, reciprocalRank(rank) * 0.9);
+            }
         }
 
         sortHitsByScore(merged.items);
@@ -6433,6 +6587,19 @@ pub const Runtime = struct {
             merged.shrinkRetainingCapacity(limit);
         }
         return merged.toOwnedSlice(allocator);
+    }
+
+    fn isGraphNonMemoryLabel(label: []const u8) bool {
+        return std.mem.eql(u8, label, "Entity") or
+            std.mem.eql(u8, label, "Session") or
+            std.mem.eql(u8, label, "Turn") or
+            std.mem.eql(u8, label, "Retrieval") or
+            std.mem.eql(u8, label, "Feedback") or
+            std.mem.eql(u8, label, "Update") or
+            std.mem.eql(u8, label, "Job") or
+            std.mem.eql(u8, label, "Idempotency") or
+            std.mem.eql(u8, label, "Schema") or
+            std.mem.eql(u8, label, "Migration");
     }
 
     fn appendGraphNeighborsForHit(
@@ -11429,12 +11596,19 @@ pub const Runtime = struct {
         }
 
         const exp_ep = self.expansionEndpoint();
+        var engine_metrics_val: ?Value = null;
+        if (self.store.engineMetricsJson(arena)) |maybe_metrics_json| {
+            if (maybe_metrics_json) |metrics_json| {
+                engine_metrics_val = std.json.parseFromSliceLeaky(Value, arena, metrics_json, .{}) catch null;
+            }
+        } else |_| {}
 
         return stringifyAlloc(allocator, .{
             .jsonrpc = "2.0",
             .id = id,
             .result = .{
                 .counts = counts,
+                .engineMetrics = engine_metrics_val,
                 .privacyDistribution = privacy,
                 .labelDistribution = label_dist.items,
                 .edgeDistribution = edge_dist.items,

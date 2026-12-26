@@ -552,6 +552,10 @@ pub const InMemoryAdapter = struct {
                 score += idf[term_index] * tf * (bm25_k1 + 1.0) / (tf + norm);
             }
             if (score <= 0) continue;
+            if (query.only_label) |lbl| {
+                if (!std.mem.eql(u8, record.label, lbl)) continue;
+            }
+            if (query.exclude_assertions and std.mem.eql(u8, record.label, "Assertion")) continue;
             try hits.append(allocator, .{
                 .qid = try allocator.dupe(u8, record.qid),
                 .score = score,

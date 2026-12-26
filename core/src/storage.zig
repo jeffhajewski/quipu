@@ -35,6 +35,10 @@ pub const unlimited: usize = std.math.maxInt(usize);
 pub const FullTextQuery = struct {
     text: []const u8,
     limit: usize = 20,
+    /// Optional Quipu label filter applied inside the search adapter.
+    only_label: ?[]const u8 = null,
+    /// When true, exclude Assertion hits directly inside the search adapter.
+    exclude_assertions: bool = false,
 };
 
 /// Top-level string properties every adapter indexes for `findNodes`: a
@@ -305,6 +309,31 @@ pub const NodeIterator = struct {
 pub const VectorQuery = struct {
     vector: []const f32,
     limit: usize = 20,
+    /// Optional Quipu label filter (uses scoped 0.21.0 VSQ8 HNSW index when available).
+    only_label: ?[]const u8 = null,
+    /// When true, searches the non-Assertion scoped VSQ8 HNSW index directly.
+    exclude_assertions: bool = false,
+};
+
+pub const PprSeed = struct {
+    qid: []const u8,
+    weight: f64 = 1.0,
+};
+
+pub const PprQuery = struct {
+    seeds: []const PprSeed,
+    damping: f64 = 0.82,
+    epsilon: f64 = 1e-4,
+    max_hops: u16 = 3,
+    limit: usize = 64,
+    penalize_hubs: bool = true,
+};
+
+pub const PprHit = struct {
+    qid: []const u8,
+    score: f32,
+    hop: u16,
+    is_seed: bool,
 };
 
 pub const Capabilities = struct {
@@ -364,6 +393,8 @@ pub const Adapter = struct {
         prefetch_embeddings: *const fn (*anyopaque, []const []const u8) anyerror!void,
         clear_prefetched_embeddings: *const fn (*anyopaque) void,
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
+        graph_ppr: ?*const fn (*anyopaque, std.mem.Allocator, PprQuery) anyerror![]PprHit = null,
+        engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
         append_stream: *const fn (*anyopaque, []const u8, []const u8) anyerror!StreamEntry,
         read_stream: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize) anyerror![]StreamEntry,
         wait_stream: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize, u32) anyerror![]StreamEntry = null,
@@ -456,6 +487,21 @@ pub const Adapter = struct {
 
     pub fn vectorSearch(self: Adapter, allocator: std.mem.Allocator, query: VectorQuery) ![]SearchHit {
         return self.vtable.vector_search(self.context, allocator, query);
+    }
+
+    pub fn personalizedPageRank(self: Adapter, allocator: std.mem.Allocator, query: PprQuery) ![]PprHit {
+        const ppr_fn = self.vtable.graph_ppr orelse return error.Unsupported;
+        return ppr_fn(self.context, allocator, query);
+    }
+
+    pub fn freePprHits(_: Adapter, allocator: std.mem.Allocator, hits: []const PprHit) void {
+        for (hits) |hit| allocator.free(hit.qid);
+        allocator.free(hits);
+    }
+
+    pub fn engineMetricsJson(self: Adapter, allocator: std.mem.Allocator) !?[]u8 {
+        const metrics_fn = self.vtable.engine_metrics_json orelse return null;
+        return metrics_fn(self.context, allocator);
     }
 
     pub fn appendStream(self: Adapter, stream: []const u8, payload_json: []const u8) !StreamEntry {

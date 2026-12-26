@@ -1782,6 +1782,17 @@
                 </div>
               </div>
 
+              <!-- LatticeDB 0.21.0 Native Engine Telemetry -->
+              <div class="panel-card" id="obsEnginePanel" style="display:none">
+                <div class="panel-head">
+                  <div>
+                    <div class="panel-title">LatticeDB Engine Telemetry (<span id="obsEngineVersion" class="mono">0.21.0</span>)</div>
+                    <div class="panel-sub">Buffer pool hit ratio, WAL frames &amp; checkpoints, scoped `VSQ8` vector indexes, and microsecond engine histograms</div>
+                  </div>
+                </div>
+                <div class="panel-body" id="obsEngineBody"></div>
+              </div>
+
               <!-- Providers & Stream Watermarks -->
               <div class="panel-card">
                 <div class="panel-head">
@@ -6040,6 +6051,51 @@
         <div class="kv-key">Entity Resolver</div><div class="kv-val">${fmtProv(p.entity)}</div>
       </div>
     `;
+
+    const em = obs.engineMetrics;
+    const engPanel = $("obsEnginePanel");
+    if (em && typeof em === "object") {
+      engPanel.style.display = "block";
+      $("obsEngineVersion").textContent = em.version || health.latticeVersion || "0.21.0";
+      const bp = em.buffer_pool || {};
+      const wal = em.wal || {};
+      const qr = em.queries || {};
+      const lat = em.latencies || {};
+      const st = em.storage || {};
+      const hitPct = typeof bp.hit_ratio === "number" ? `${(bp.hit_ratio * 100).toFixed(1)}%` : "—";
+      const fmtUs = (hist) => {
+        if (!hist || !hist.count) return "0 calls";
+        const p50 = typeof hist.p50_us === "number" ? hist.p50_us.toFixed(1) : "0.0";
+        const p95 = typeof hist.p95_us === "number" ? hist.p95_us.toFixed(1) : "0.0";
+        return `${p50} / ${p95} us (${Number(hist.count).toLocaleString()})`;
+      };
+      const slowCount = Array.isArray(em.slow_queries) ? em.slow_queries.length : 0;
+      const slowThreshMs = typeof qr.slow_threshold_us === "number" ? (qr.slow_threshold_us / 1000).toFixed(0) : "10";
+      $("obsEngineBody").innerHTML = `
+        <div class="kv-grid">
+          <div class="kv-key">Buffer Pool Hit Rate</div>
+          <div class="kv-val mono">${escapeHtml(hitPct)} · ${Number(bp.resident_frames || 0).toLocaleString()}/${Number(bp.capacity_frames || 0).toLocaleString()} frames (${Number(bp.dirty_frames || 0)} dirty)</div>
+          <div class="kv-key">Storage Pages</div>
+          <div class="kv-val mono">${Number(st.pages_total || 0).toLocaleString()} pages × ${Number(st.page_size_bytes || 4096)} B · ${Number(st.disk_reads_total || 0).toLocaleString()} reads / ${Number(st.disk_writes_total || 0).toLocaleString()} writes</div>
+          <div class="kv-key">WAL &amp; Checkpoints</div>
+          <div class="kv-val mono">${Number(wal.frames || 0).toLocaleString()} frames · LSN #${Number(wal.current_lsn || 0)} · ${Number(wal.checkpoints_total || 0)} ckpts · ${Number(wal.syncs_total || 0)} syncs</div>
+          <div class="kv-key">VSQ8 &amp; Search Ops</div>
+          <div class="kv-val mono">${Number(qr.vector_indexes || 0)} scoped idx · ${Number(qr.vector_searches_total || 0).toLocaleString()} vec · ${Number(qr.fts_searches_total || 0).toLocaleString()} fts · ${Number(qr.ppr_runs_total || 0).toLocaleString()} ppr</div>
+          <div class="kv-key">FTS BM25 (p50 / p95)</div>
+          <div class="kv-val mono">${escapeHtml(fmtUs(lat.fts_search))}</div>
+          <div class="kv-key">VSQ8 HNSW (p50 / p95)</div>
+          <div class="kv-val mono">${escapeHtml(fmtUs(lat.vector_search))}</div>
+          <div class="kv-key">Local PPR (p50 / p95)</div>
+          <div class="kv-val mono">${escapeHtml(fmtUs(lat.ppr))}</div>
+          <div class="kv-key">WAL Commit (p50 / p95)</div>
+          <div class="kv-val mono">${escapeHtml(fmtUs(lat.commit))}</div>
+          <div class="kv-key">Slow Flight Recorder</div>
+          <div class="kv-val mono">${slowCount} captured (&gt;${escapeHtml(slowThreshMs)} ms)</div>
+        </div>
+      `;
+    } else {
+      engPanel.style.display = "none";
+    }
 
     const streams = (obs.streams || []).filter((s) => s.sampledEntries > 0 || s.latestSequence > 0);
     $("obsStreamsTbody").innerHTML = (streams.length ? streams : (obs.streams || []).slice(0, 8)).map((s) => `

@@ -1,15 +1,15 @@
 """Regenerate protocol/conformance/memory.retrieve.threads.json from the daemon test's real response.
 
 Run it after a change that moves qids or the rendered context of that test, then update the qids the two
-SDK protocol tests quote. Needs a LatticeDB 0.18.0 build: set LATTICE_INCLUDE and LATTICE_LIB_DIR, or
-keep one under artifacts/lattice/latticedb-0.18.0."""
+SDK protocol tests quote. Needs a LatticeDB 0.21.0 build: set LATTICE_INCLUDE and LATTICE_LIB_DIR, or
+keep one under artifacts/lattice/latticedb-0.21.0."""
 import json
 import os
 import pathlib
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-LATTICE = ROOT / "artifacts/lattice/latticedb-0.18.0/zig-out"
+LATTICE = ROOT / "artifacts/lattice/latticedb-0.21.0/zig-out"
 runtime = ROOT / "core/src/runtime.zig"
 source = runtime.read_text()
 anchor = """    const response = try threadRetrieve(&runtime, "How is my sourdough starter Bubbles doing?", 2000);

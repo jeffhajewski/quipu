@@ -60,6 +60,8 @@ def lattice_env() -> dict[str, str]:
     env = os.environ.copy()
     include = env.get("LATTICE_INCLUDE") or first_existing(
         [
+            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "include" / "lattice.h",
+            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "include" / "lattice.h",
             Path("/usr/local/include/lattice.h"),
             Path("/opt/homebrew/include/lattice.h"),
             Path.home() / ".local" / "include" / "lattice.h",
@@ -67,6 +69,8 @@ def lattice_env() -> dict[str, str]:
     )
     lib_dir = env.get("LATTICE_LIB_DIR") or lattice_lib_dir_from_env(env) or first_existing_parent(
         [
+            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "lib" / "liblattice.dylib",
+            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "lib" / "liblattice.so",
             Path("/usr/local/lib/liblattice.dylib"),
             Path("/usr/local/lib/liblattice.so"),
             Path("/opt/homebrew/lib/liblattice.dylib"),

@@ -48,7 +48,7 @@ Acceptance:
 ### 3. Packaging and Installation (Deferred Until Post-Dev Release Readiness)
 
 Status: Quipu is currently in active dev-release development; source builds use
-Zig `0.16.0` and a local `liblattice 0.18.0` build. CI/CD release automation and
+Zig `0.16.0` and a local `liblattice 0.21.0` build. CI/CD release automation and
 package publishing are intentionally deferred until runtime, daemon, and memory
 quality milestones settle.
 
@@ -56,7 +56,7 @@ Tracked for release CI/CD setup:
 
 - Add `.github/workflows/release.yml` to build and sign/notarize prebuilt
   `quipu` binaries for macOS (arm64/x86_64), Linux (x86_64/aarch64), and
-  Windows, statically linking or bundling `liblattice 0.18.0` so end-users do
+  Windows, statically linking or bundling `liblattice 0.21.0` so end-users do
   not need Zig `0.16.0`, `lattice.h`, or system `liblattice` installed.
 - Update `scripts/install.sh` (and add a Homebrew formula) to download
   checksum-verified prebuilt release binaries by default, keeping source build
