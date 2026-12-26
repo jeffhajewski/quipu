@@ -1,0 +1,24 @@
+{
+  "format": "quipu.crucible.v1",
+  "name": "quipu_crucible_smoke",
+  "version": "1.0.0",
+  "description": "Fast deterministic 4-world smoke suite (seed 42) for CI and live Web Arena matrix runs.",
+  "campaigns": [
+    {
+      "worldId": "shifting_labyrinth",
+      "seeds": [42]
+    },
+    {
+      "worldId": "alchemists_lockbox",
+      "seeds": [42]
+    },
+    {
+      "worldId": "isomorphic_worlds",
+      "seeds": [42]
+    },
+    {
+      "worldId": "quantum_fork_chambers",
+      "seeds": [42]
+    }
+  ]
+}

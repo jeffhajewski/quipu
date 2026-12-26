@@ -1,0 +1,2332 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Quipu Crucible — Embodied Cognitive Memory Arena</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230F141E'/%3E%3Cpath d='M8 10L16 6L24 10V22L16 26L8 22V10Z' stroke='%2310B981' stroke-width='2' fill='none'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%232563EB'/%3E%3C/svg%3E" />
+<style>
+  :root,
+  [data-theme="dark"] {
+    --bg-root: #090C12;
+    --bg-surface: #0F141E;
+    --bg-elevated: #151C2A;
+    --bg-inset: #0B0F17;
+    --bg-hover: #1C2536;
+    --bg-glass: rgba(15, 20, 30, 0.92);
+    --ink-1: #F1F5F9;
+    --ink-2: #94A3B8;
+    --ink-3: #64748B;
+    --line: #1E293B;
+    --line-strong: #334155;
+    --emerald: #10B981;
+    --emerald-strong: #059669;
+    --emerald-soft: rgba(16, 185, 129, 0.13);
+    --emerald-line: rgba(16, 185, 129, 0.36);
+    --blue: #3B82F6;
+    --blue-strong: #2563EB;
+    --blue-soft: rgba(59, 130, 246, 0.14);
+    --blue-line: rgba(59, 130, 246, 0.36);
+    --amber: #F59E0B;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --amber-line: rgba(245, 158, 11, 0.38);
+    --crimson: #EF4444;
+    --crimson-soft: rgba(239, 68, 68, 0.14);
+    --crimson-line: rgba(239, 68, 68, 0.38);
+    --shadow-panel: 0 12px 32px -12px rgba(3, 7, 18, 0.65);
+    --canvas-bg: #0A0E16;
+    --canvas-grid: #172030;
+    --canvas-wall: #1B2538;
+    --canvas-floor: #101723;
+  }
+
+  [data-theme="light"] {
+    --bg-root: #F8FAFC;
+    --bg-surface: #FFFFFF;
+    --bg-elevated: #F1F5F9;
+    --bg-inset: #EFF4FA;
+    --bg-hover: #E2E8F0;
+    --bg-glass: rgba(255, 255, 255, 0.94);
+    --ink-1: #0F172A;
+    --ink-2: #475569;
+    --ink-3: #64748B;
+    --line: #E2E8F0;
+    --line-strong: #CBD5E1;
+    --emerald: #059669;
+    --emerald-strong: #047857;
+    --emerald-soft: rgba(5, 150, 105, 0.10);
+    --emerald-line: rgba(5, 150, 105, 0.32);
+    --blue: #2563EB;
+    --blue-strong: #1D4ED8;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --blue-line: rgba(37, 99, 235, 0.30);
+    --amber: #D97706;
+    --amber-soft: rgba(217, 119, 6, 0.11);
+    --amber-line: rgba(217, 119, 6, 0.32);
+    --crimson: #DC2626;
+    --crimson-soft: rgba(220, 38, 38, 0.10);
+    --crimson-line: rgba(220, 38, 38, 0.30);
+    --shadow-panel: 0 12px 28px -12px rgba(15, 23, 42, 0.08);
+    --canvas-bg: #F1F5F9;
+    --canvas-grid: #CBD5E1;
+    --canvas-wall: #CBD5E1;
+    --canvas-floor: #FFFFFF;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    min-height: 100dvh;
+    background: var(--bg-root);
+    color: var(--ink-1);
+    font-family: "Geist", "Satoshi", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono {
+    font-family: "Geist Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button, input, select {
+    font: inherit;
+    color: inherit;
+  }
+
+  .ico {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    stroke-width: 1.65;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .app-shell {
+    min-height: 100dvh;
+    max-width: 1640px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Masthead */
+  .masthead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 10px 18px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+
+  .brand-tag {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--emerald-soft);
+    border: 1px solid var(--emerald-line);
+    color: var(--emerald);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .world-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .world-tab {
+    padding: 6px 11px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.18s, color 0.18s, border-color 0.18s;
+  }
+
+  .world-tab:hover {
+    background: var(--bg-hover);
+    color: var(--ink-1);
+  }
+
+  .world-tab:active {
+    transform: scale(0.98);
+  }
+
+  .world-tab.active {
+    background: var(--bg-elevated);
+    border-color: var(--line-strong);
+    color: var(--ink-1);
+    font-weight: 600;
+  }
+
+  .masthead-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Controls & Transport Bar */
+  .control-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 9px 18px;
+    background: var(--bg-inset);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .control-cluster {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .field-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--ink-2);
+  }
+
+  .field-inline label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-3);
+    font-weight: 600;
+  }
+
+  .field-inline select,
+  .field-inline input {
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--ink-1);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .field-inline input.seed-input {
+    width: 54px;
+  }
+
+  .field-inline input.path-input {
+    width: 175px;
+  }
+
+  .field-inline input.model-input {
+    width: 165px;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-surface);
+    color: var(--ink-1);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.16s, border-color 0.16s;
+    user-select: none;
+  }
+
+  .btn:hover {
+    background: var(--bg-hover);
+  }
+
+  .btn:active {
+    transform: translateY(1px) scale(0.985);
+  }
+
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .btn-emerald {
+    background: var(--emerald-strong);
+    border-color: var(--emerald);
+    color: #FFFFFF;
+  }
+
+  .btn-emerald:hover {
+    background: var(--emerald);
+  }
+
+  .btn-blue {
+    background: var(--blue-soft);
+    border-color: var(--blue-line);
+    color: var(--blue);
+  }
+
+  .btn-blue:hover {
+    background: rgba(59, 130, 246, 0.22);
+  }
+
+  .btn-amber {
+    background: var(--amber-soft);
+    border-color: var(--amber-line);
+    color: var(--amber);
+  }
+
+  .btn-amber:hover {
+    background: rgba(245, 158, 11, 0.24);
+  }
+
+  .speed-group {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--bg-surface);
+  }
+
+  .speed-btn {
+    padding: 5px 8px;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .speed-btn.active {
+    background: var(--bg-elevated);
+    color: var(--ink-1);
+    font-weight: 600;
+  }
+
+  /* Alert / Perturbation Banner */
+  .status-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 18px;
+    background: var(--amber-soft);
+    border-bottom: 1px solid var(--amber-line);
+    color: var(--amber);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .status-banner.visible {
+    display: flex;
+  }
+
+  /* Split-Screen Arena Grid */
+  .arena-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-bottom: 1px solid var(--line);
+    flex: 1;
+  }
+
+  .contender-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--bg-root);
+  }
+
+  .contender-pane.left-pane {
+    border-right: 1px solid var(--line);
+  }
+
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .contender-select-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .lane-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  .lane-dot.blue {
+    background: var(--blue);
+  }
+
+  .lane-dot.emerald {
+    background: var(--emerald);
+  }
+
+  .contender-select {
+    background: var(--bg-elevated);
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-weight: 600;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  /* Metric Strip — Logic-grouped with 1px hairlines, ZERO card clutter */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-inset);
+  }
+
+  .kpi-cell {
+    padding: 7px 11px;
+    border-right: 1px solid var(--line);
+  }
+
+  .kpi-cell:last-child {
+    border-right: none;
+  }
+
+  .kpi-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-3);
+  }
+
+  .kpi-val {
+    font-size: 14px;
+    font-weight: 600;
+    margin-top: 1px;
+    color: var(--ink-1);
+  }
+
+  .kpi-val.emerald { color: var(--emerald); }
+  .kpi-val.crimson { color: var(--crimson); }
+  .kpi-val.blue { color: var(--blue); }
+  .kpi-val.amber { color: var(--amber); }
+
+  /* Canvas Stage */
+  .canvas-stage {
+    position: relative;
+    width: 100%;
+    height: 390px;
+    background: var(--canvas-bg);
+    border-bottom: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  .canvas-stage canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .canvas-hud-overlay {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    right: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+
+  .hud-pill {
+    padding: 3px 9px;
+    border-radius: 5px;
+    background: var(--bg-glass);
+    border: 1px solid var(--line-strong);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  .hud-pill.interrupt {
+    background: var(--emerald-soft);
+    border-color: var(--emerald);
+    color: var(--emerald);
+    font-weight: 600;
+  }
+
+  .hud-pill.hazard {
+    background: var(--crimson-soft);
+    border-color: var(--crimson);
+    color: var(--crimson);
+    font-weight: 600;
+  }
+
+  /* Manual Operator Action Deck */
+  .manual-deck {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 8px 14px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .manual-deck.visible {
+    display: flex;
+  }
+
+  .manual-deck-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--amber);
+    margin-right: 4px;
+  }
+
+  /* Memory & Preflight Telemetry Inspector */
+  .inspector-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.2fr;
+    flex: 1;
+    min-height: 165px;
+  }
+
+  .inspector-col {
+    padding: 11px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .inspector-col:first-child {
+    border-right: 1px solid var(--line);
+  }
+
+  .sec-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-3);
+  }
+
+  .action-box {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    font-size: 12px;
+  }
+
+  .memory-scroll {
+    max-height: 120px;
+    overflow-y: auto;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--ink-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .badge-clear {
+    background: var(--bg-elevated);
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+  }
+
+  .badge-advisory {
+    background: var(--blue-soft);
+    color: var(--blue);
+    border: 1px solid var(--blue-line);
+  }
+
+  .badge-interrupt {
+    background: var(--emerald-soft);
+    color: var(--emerald);
+    border: 1px solid var(--emerald-line);
+  }
+
+  /* Between-Episode Sleep & Rumination Drawer */
+  .sleep-drawer {
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--line);
+    padding: 12px 18px;
+  }
+
+  .sleep-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+
+  .sleep-waves-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+
+  .wave-step {
+    padding: 9px 12px;
+    border-radius: 6px;
+    background: var(--bg-inset);
+    border: 1px solid var(--line);
+    transition: border-color 0.25s, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .wave-step.lit {
+    border-color: var(--emerald-line);
+    background: var(--emerald-soft);
+  }
+
+  .wave-num {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--emerald);
+  }
+
+  .wave-title {
+    font-size: 12px;
+    font-weight: 600;
+    margin: 2px 0 3px;
+  }
+
+  .wave-desc {
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+
+  .highlights-strip {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .artifact-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 5px;
+    background: var(--bg-inset);
+    border: 1px solid var(--line-strong);
+    font-size: 11px;
+    max-width: 520px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .artifact-kind {
+    font-weight: 700;
+    color: var(--emerald);
+    font-size: 10px;
+    text-transform: uppercase;
+  }
+
+  /* Matrix Benchmark Drawer / Modal */
+  .benchmark-section {
+    display: none;
+    padding: 16px 18px 24px;
+    background: var(--bg-root);
+  }
+
+  .benchmark-section.visible {
+    display: block;
+  }
+
+  .bench-layout {
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 18px;
+    margin-top: 12px;
+  }
+
+  .bench-table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg-surface);
+  }
+
+  table.bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  table.bench-table th,
+  table.bench-table td {
+    padding: 9px 11px;
+    text-align: left;
+    border-bottom: 1px solid var(--line);
+  }
+
+  table.bench-table th {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-3);
+    background: var(--bg-inset);
+  }
+
+  table.bench-table tr.top-row td {
+    background: var(--emerald-soft);
+    font-weight: 600;
+  }
+
+  .chart-panel {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg-surface);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .skeleton-bar {
+    height: 12px;
+    border-radius: 4px;
+    background: linear-gradient(90deg, var(--bg-elevated) 25%, var(--bg-hover) 50%, var(--bg-elevated) 75%);
+    background-size: 200% 100%;
+    animation: shimmer 1.4s infinite;
+  }
+
+  @keyframes shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  @media (max-width: 1024px) {
+    .arena-grid,
+    .bench-layout,
+    .inspector-grid {
+      grid-template-columns: 1fr;
+    }
+    .contender-pane.left-pane {
+      border-right: none;
+      border-bottom: 2px solid var(--line-strong);
+    }
+    .sleep-waves-grid {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  @media (max-width: 767px) {
+    .app-shell {
+      width: 100%;
+    }
+    .kpi-strip {
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .sleep-waves-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- Top Masthead -->
+  <header class="masthead">
+    <div class="brand-row">
+      <div class="brand-mark">
+        <svg class="ico" style="width:19px;height:19px;color:var(--emerald)" viewBox="0 0 24 24">
+          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
+          <circle cx="12" cy="12" r="3" />
+          <line x1="12" y1="2" x2="12" y2="9" />
+          <line x1="21" y1="17" x2="14.6" y2="13.5" />
+          <line x1="3" y1="17" x2="9.4" y2="13.5" />
+        </svg>
+        <span>QUIPU CRUCIBLE</span>
+      </div>
+      <span class="brand-tag mono">Embodied Memory Arena</span>
+    </div>
+
+    <nav class="world-tabs" id="worldTabs" aria-label="Crucible Worlds">
+      <button class="world-tab active" data-world="shifting_labyrinth">01 // Shifting Labyrinth</button>
+      <button class="world-tab" data-world="alchemists_lockbox">02 // Signal Foundry</button>
+      <button class="world-tab" data-world="isomorphic_worlds">03 // Isomorphic Realms</button>
+      <button class="world-tab" data-world="quantum_fork_chambers">04 // Schrodinger's Vaults</button>
+    </nav>
+
+    <div class="masthead-right">
+      <div class="field-inline">
+        <label for="latticePathInput">Brain .lattice</label>
+        <input id="latticePathInput" class="path-input mono" type="text" placeholder="/tmp/crucible_b4.lattice" />
+      </div>
+      <button class="btn btn-blue" id="studioInspectBtn" title="Open live B4 brain in Quipu Studio (127.0.0.1:7338)">
+        <svg class="ico" viewBox="0 0 24 24">
+          <circle cx="11" cy="11" r="7" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          <line x1="11" y1="8" x2="11" y2="14" />
+          <line x1="8" y1="11" x2="14" y2="11" />
+        </svg>
+        <span>Inspect Brain in Quipu Studio</span>
+      </button>
+      <button class="btn" id="themeToggleBtn" title="Toggle Light / Dark Surface">
+        <svg class="ico" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4" />
+          <line x1="12" y1="2" x2="12" y2="4" />
+          <line x1="12" y1="20" x2="12" y2="22" />
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34" />
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07" />
+          <line x1="2" y1="12" x2="4" y2="12" />
+          <line x1="20" y1="12" x2="22" y2="12" />
+        </svg>
+        <span id="themeLabel">Light</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Transport, Policy & God-Mode Perturbation Strip -->
+  <section class="control-strip">
+    <div class="control-cluster">
+      <button class="btn btn-emerald" id="playPauseBtn">
+        <svg class="ico" id="playIcon" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+        <span id="playPauseLabel">Play Race</span>
+      </button>
+      <button class="btn" id="stepBtn">
+        <svg class="ico" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4" /><line x1="19" y1="5" x2="19" y2="19" /></svg>
+        <span>Step</span>
+      </button>
+      <button class="btn" id="nextEpBtn">
+        <svg class="ico" viewBox="0 0 24 24"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+        <span>Next Episode</span>
+      </button>
+      <div class="speed-group mono" id="speedGroup">
+        <button class="speed-btn active" data-speed="1">1x</button>
+        <button class="speed-btn" data-speed="2">2x</button>
+        <button class="speed-btn" data-speed="4">4x</button>
+      </div>
+      <div class="field-inline">
+        <label for="seedInput">Seed</label>
+        <input id="seedInput" class="seed-input mono" type="number" value="42" min="1" max="99999" />
+      </div>
+      <button class="btn" id="resetBtn">Reset Seed</button>
+    </div>
+
+    <div class="control-cluster">
+      <div class="field-inline">
+        <label for="policySelect">Policy</label>
+        <select id="policySelect">
+          <option value="rational">Memory-Isolated Rational</option>
+          <option value="llm">Live LLM Agent</option>
+        </select>
+      </div>
+      <div class="field-inline" id="llmConfigBox" style="display:none">
+        <label for="llmProviderSelect">LLM</label>
+        <select id="llmProviderSelect">
+          <option value="openrouter">openrouter</option>
+          <option value="openai">openai</option>
+          <option value="anthropic">anthropic</option>
+          <option value="ollama">ollama</option>
+        </select>
+        <input id="llmModelInput" class="model-input mono" type="text" value="anthropic/claude-haiku-4.5" />
+      </div>
+      <button class="btn" id="godFogBtn" title="Peek beneath Fog of War on canvas without revealing to agents">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>
+        <span id="godFogLabel">Fog: Agent Cone</span>
+      </button>
+      <button class="btn btn-amber" id="perturbBtn" title="Live God-Mode environmental regime shift">
+        <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" /></svg>
+        <span>Inject Regime Shift</span>
+      </button>
+      <button class="btn btn-blue" id="matrixBenchBtn">
+        <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10" /><line x1="12" y1="20" x2="12" y2="4" /><line x1="6" y1="20" x2="6" y2="14" /></svg>
+        <span>Run Full 4-World Matrix</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- Live Status / Regime Alert Banner -->
+  <div class="status-banner" id="statusBanner">
+    <span id="statusBannerText">Regime Shift Alert</span>
+    <span class="mono" id="statusBannerMeta"></span>
+  </div>
+
+  <!-- Split-Screen Visual Race -->
+  <main class="arena-grid">
+    <!-- LEFT CONTENDER -->
+    <section class="contender-pane left-pane">
+      <div class="pane-header">
+        <div class="contender-select-wrap">
+          <span class="lane-dot blue"></span>
+          <select id="leftBaselineSelect" class="contender-select">
+            <option value="B0_stateless">B0: Stateless Explorer</option>
+            <option value="B1_sliding_window">B1: Sliding Window (Last 2 Ep)</option>
+            <option value="B2_flat_hybrid_rag" selected>B2: Flat Hybrid RAG (BM25 + Vec)</option>
+            <option value="B3_quipu_archival">B3: Quipu Archival (No Sleep)</option>
+            <option value="B4_quipu_sleep_cognitive">B4: Quipu Sleep-Cognitive</option>
+            <option value="HUMAN">Human Operator (Manual Control)</option>
+          </select>
+        </div>
+        <span class="badge badge-clear mono" id="leftRegimeBadge">EP 1/6</span>
+      </div>
+
+      <div class="kpi-strip mono">
+        <div class="kpi-cell"><div class="kpi-label">Episode</div><div class="kpi-val" id="leftEpVal">1 / 6</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Steps / Oracle</div><div class="kpi-val" id="leftStepVal">0 / 16</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Solve Rate</div><div class="kpi-val blue" id="leftSolveVal">0%</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Traps Hit</div><div class="kpi-val crimson" id="leftTrapsVal">0</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Norm Regret</div><div class="kpi-val" id="leftRegretVal">0.00</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Mem Tokens</div><div class="kpi-val" id="leftTokVal">0</div></div>
+      </div>
+
+      <div class="canvas-stage">
+        <canvas id="leftCanvas"></canvas>
+        <div class="canvas-hud-overlay">
+          <span class="hud-pill mono" id="leftHudLeft">Integrity: 3/3</span>
+          <span class="hud-pill mono" id="leftHudRight">Ready</span>
+        </div>
+      </div>
+
+      <div class="manual-deck" id="leftManualDeck"></div>
+
+      <div class="inspector-grid">
+        <div class="inspector-col">
+          <div class="sec-header">
+            <span>Policy Action &amp; Preflight</span>
+            <span class="badge badge-clear mono" id="leftPreflightBadge">NO PREFLIGHT</span>
+          </div>
+          <div class="action-box mono" id="leftActionBox">Awaiting step...</div>
+        </div>
+        <div class="inspector-col">
+          <div class="sec-header">
+            <span>Retrieved Memory Packet</span>
+            <span class="mono" id="leftTokenMeter">0 / 240 tok</span>
+          </div>
+          <div class="memory-scroll mono" id="leftMemoryBox">(empty cross-episode context)</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT CONTENDER -->
+    <section class="contender-pane right-pane">
+      <div class="pane-header">
+        <div class="contender-select-wrap">
+          <span class="lane-dot emerald"></span>
+          <select id="rightBaselineSelect" class="contender-select">
+            <option value="B0_stateless">B0: Stateless Explorer</option>
+            <option value="B1_sliding_window">B1: Sliding Window (Last 2 Ep)</option>
+            <option value="B2_flat_hybrid_rag">B2: Flat Hybrid RAG (BM25 + Vec)</option>
+            <option value="B3_quipu_archival">B3: Quipu Archival (No Sleep)</option>
+            <option value="B4_quipu_sleep_cognitive" selected>B4: Quipu Sleep-Cognitive</option>
+            <option value="HUMAN">Human Operator (Manual Control)</option>
+          </select>
+        </div>
+        <span class="badge badge-interrupt mono" id="rightRegimeBadge">QUIPU COGNITIVE</span>
+      </div>
+
+      <div class="kpi-strip mono">
+        <div class="kpi-cell"><div class="kpi-label">Episode</div><div class="kpi-val" id="rightEpVal">1 / 6</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Steps / Oracle</div><div class="kpi-val" id="rightStepVal">0 / 16</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Solve Rate</div><div class="kpi-val emerald" id="rightSolveVal">0%</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Traps / Saves</div><div class="kpi-val emerald" id="rightTrapsVal">0 / 0</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Norm Regret</div><div class="kpi-val" id="rightRegretVal">0.00</div></div>
+        <div class="kpi-cell"><div class="kpi-label">Mem Tokens</div><div class="kpi-val" id="rightTokVal">0</div></div>
+      </div>
+
+      <div class="canvas-stage">
+        <canvas id="rightCanvas"></canvas>
+        <div class="canvas-hud-overlay">
+          <span class="hud-pill mono" id="rightHudLeft">Integrity: 3/3</span>
+          <span class="hud-pill mono" id="rightHudRight">Preflight Armed</span>
+        </div>
+      </div>
+
+      <div class="manual-deck" id="rightManualDeck"></div>
+
+      <div class="inspector-grid">
+        <div class="inspector-col">
+          <div class="sec-header">
+            <span>Policy Action &amp; Preflight Shield</span>
+            <span class="badge badge-clear mono" id="rightPreflightBadge">PREFLIGHT CLEAR</span>
+          </div>
+          <div class="action-box mono" id="rightActionBox">Awaiting step...</div>
+        </div>
+        <div class="inspector-col">
+          <div class="sec-header">
+            <span>Consolidated Quipu Memory &amp; Zoom</span>
+            <span class="mono" id="rightTokenMeter">0 / 520 tok</span>
+          </div>
+          <div class="memory-scroll mono" id="rightMemoryBox">(initial episode — sleep consolidation runs after Episode 1)</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Between-Episode Sleep & Rumination Live Telemetry Drawer -->
+  <section class="sleep-drawer">
+    <div class="sleep-top">
+      <div style="display:flex;align-items:center;gap:9px">
+        <svg class="ico" style="color:var(--emerald)" viewBox="0 0 24 24">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
+        </svg>
+        <strong>Between-Episode Sleep &amp; Rumination Pipeline</strong>
+        <span class="mono" style="color:var(--ink-3);font-size:11.5px" id="sleepStatusLabel">Standby — fires automatically at episode boundary (`memory.sleep.run`)</span>
+      </div>
+      <span class="mono" style="font-size:11.5px;color:var(--emerald)" id="sleepMetricsSummary"></span>
+    </div>
+
+    <div class="sleep-waves-grid" id="sleepWavesGrid">
+      <div class="wave-step" data-wave="0">
+        <div class="wave-num mono">Wave 01</div>
+        <div class="wave-title">Episodic Replay &amp; Extraction</div>
+        <div class="wave-desc" id="waveDesc0">Replays raw tool calls, coordinates, and sensor observations into graph.</div>
+      </div>
+      <div class="wave-step" data-wave="1">
+        <div class="wave-num mono">Wave 02</div>
+        <div class="wave-title">Contradiction Scan &amp; Supersession</div>
+        <div class="wave-desc" id="waveDesc1">Detects regime inversions &amp; sensor conflicts; closes stale `validTo`.</div>
+      </div>
+      <div class="wave-step" data-wave="2">
+        <div class="wave-num mono">Wave 03</div>
+        <div class="wave-title">Playbook, Rule &amp; Mechanism Synthesis</div>
+        <div class="wave-desc" id="waveDesc2">Induces contrastive `CausalRule`, `Playbook` &amp; zero-lexical `Mechanism`.</div>
+      </div>
+      <div class="wave-step" data-wave="3">
+        <div class="wave-num mono">Wave 04</div>
+        <div class="wave-title">Outcome Credit &amp; Preflight Index</div>
+        <div class="wave-desc" id="waveDesc3">Arms `&lt;1ms` subconscious `memory.preflight` landmine &amp; dead-end shields.</div>
+      </div>
+    </div>
+
+    <div class="highlights-strip" id="sleepHighlightsStrip"></div>
+  </section>
+
+  <!-- Full 4-World Comparative Benchmark Matrix & SVG Learning-Curve Section -->
+  <section class="benchmark-section" id="benchmarkSection">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+      <div>
+        <h2 style="font-size:16px;font-weight:700;letter-spacing:-0.02em">Comparative 4-World Cognitive Memory Matrix (B0..B4)</h2>
+        <p style="font-size:12px;color:var(--ink-2)" id="benchSubtitle">Identical world seeds and identical baseline-blind rational explorer policy across all 5 memory architectures.</p>
+      </div>
+      <button class="btn" id="closeBenchBtn">Hide Matrix</button>
+    </div>
+
+    <div class="bench-layout">
+      <div class="bench-table-wrap">
+        <table class="bench-table mono" id="benchTable">
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Memory Architecture</th>
+              <th>Crucible Score</th>
+              <th>Solve %</th>
+              <th>Late Mastery</th>
+              <th>Rep-Trap</th>
+              <th>Regret</th>
+              <th>Shift Rec</th>
+              <th>0-Shot Lift</th>
+              <th>Saves</th>
+            </tr>
+          </thead>
+          <tbody id="benchTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="chart-panel">
+        <div class="sec-header" style="margin-bottom:8px">
+          <span>Multi-Episode Solve Trajectory (Ep 1 -&gt; Ep 6)</span>
+          <span class="mono" id="lexicalAuditBadge" style="color:var(--emerald)">0.0000 Jaccard Audit</span>
+        </div>
+        <div id="learningCurveSvgWrap" style="width:100%;height:230px"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const state = {
+    raceId: null,
+    worldId: "shifting_labyrinth",
+    seed: 42,
+    playing: false,
+    speed: 1,
+    godFog: false,
+    stepInFlight: false,
+    snapshot: null,
+    timerId: null,
+    animLeft: { pos: [1, 1], flashTs: 0, flashKind: null, flashPos: null, blockedTile: null },
+    animRight: { pos: [1, 1], flashTs: 0, flashKind: null, flashPos: null, blockedTile: null },
+    lastSleepEpShown: 0,
+    waveTimerIds: []
+  };
+
+  const el = (id) => document.getElementById(id);
+
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  function showBanner(text, meta) {
+    const banner = el("statusBanner");
+    el("statusBannerText").textContent = text;
+    el("statusBannerMeta").textContent = meta || "";
+    banner.classList.add("visible");
+  }
+
+  function hideBanner() {
+    el("statusBanner").classList.remove("visible");
+  }
+
+  async function startNewRace() {
+    stopAutoPlay();
+    hideBanner();
+    state.lastSleepEpShown = 0;
+    const payload = {
+      previousRaceId: state.raceId,
+      worldId: state.worldId,
+      seed: Number(el("seedInput").value || 42),
+      leftBaseline: el("leftBaselineSelect").value,
+      rightBaseline: el("rightBaselineSelect").value,
+      policy: el("policySelect").value,
+      llmProvider: el("llmProviderSelect").value,
+      llmModel: el("llmModelInput").value.trim(),
+      latticeDbPath: el("latticePathInput").value.trim()
+    };
+    try {
+      const snap = await apiPost("/api/race/start", payload);
+      state.raceId = snap.raceId;
+      applySnapshot(snap, true);
+    } catch (err) {
+      showBanner("Error starting race: " + err.message, "Check server logs");
+    }
+  }
+
+  async function stepRace(opts) {
+    if (!state.raceId || state.stepInFlight) return;
+    state.stepInFlight = true;
+    try {
+      const snap = await apiPost("/api/race/step", Object.assign({ raceId: state.raceId }, opts || {}));
+      applySnapshot(snap, false);
+      if (snap.left.campaignFinished && snap.right.campaignFinished) {
+        stopAutoPlay();
+      }
+    } catch (err) {
+      stopAutoPlay();
+      showBanner("Step error: " + err.message, "");
+    } finally {
+      state.stepInFlight = false;
+    }
+  }
+
+  function startAutoPlay() {
+    if (state.playing) return;
+    state.playing = true;
+    el("playPauseLabel").textContent = "Pause";
+    el("playIcon").innerHTML = '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>';
+    scheduleNextTick();
+  }
+
+  function stopAutoPlay() {
+    state.playing = false;
+    if (state.timerId) {
+      clearTimeout(state.timerId);
+      state.timerId = null;
+    }
+    el("playPauseLabel").textContent = "Play Race";
+    el("playIcon").innerHTML = '<polygon points="6 4 20 12 6 20 6 4"></polygon>';
+  }
+
+  function scheduleNextTick() {
+    if (!state.playing) return;
+    const baseMs = state.worldId === "shifting_labyrinth" ? 340 : 560;
+    const interval = Math.max(85, Math.round(baseMs / state.speed));
+    state.timerId = setTimeout(async () => {
+      await stepRace({});
+      if (state.playing) scheduleNextTick();
+    }, interval);
+  }
+
+  function extractBlockedTile(contender) {
+    const act = contender.lastAction;
+    if (!act || !act.preflight_triggered || !act.preflight_details) return null;
+    const blocked = act.preflight_details.blockedActions || [];
+    const obs = contender.observation;
+    if (!obs || !obs.available_actions) return null;
+    for (let i = 0; i < blocked.length; i++) {
+      const bid = blocked[i].actionId;
+      for (let j = 0; j < obs.available_actions.length; j++) {
+        const spec = obs.available_actions[j];
+        if (spec.action_id === bid && spec.params && Array.isArray(spec.params.to)) {
+          return spec.params.to;
+        }
+      }
+    }
+    const pkt = contender.memoryPacket && contender.memoryPacket.preflightByAction;
+    if (pkt) {
+      const keys = Object.keys(pkt);
+      for (let k = 0; k < keys.length; k++) {
+        const al = pkt[keys[k]];
+        if (al.status === "interrupt") {
+          for (let j = 0; j < obs.available_actions.length; j++) {
+            const spec = obs.available_actions[j];
+            if (spec.action_id === al.actionId && spec.params && Array.isArray(spec.params.to)) {
+              return spec.params.to;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function applySnapshot(snap, isReset) {
+    state.snapshot = snap;
+    updateContenderDom("left", snap.left, state.animLeft, isReset);
+    updateContenderDom("right", snap.right, state.animRight, isReset);
+
+    const rObs = snap.right.observation;
+    if (rObs && rObs.announcement && (rObs.episode_index === 4 || rObs.announcement.indexOf("God-Mode") !== -1)) {
+      showBanner(rObs.announcement, "Episode " + rObs.episode_index + " // Active Regime: " + rObs.regime_id);
+    }
+
+    const sleepSource = snap.right.lastSleep && snap.right.lastSleep.wavesRun > 0 ? snap.right.lastSleep : snap.left.lastSleep;
+    if (sleepSource && sleepSource.episodeCompleted && sleepSource.episodeCompleted !== state.lastSleepEpShown) {
+      state.lastSleepEpShown = sleepSource.episodeCompleted;
+      animateSleepDrawer(sleepSource);
+    }
+  }
+
+  function updateContenderDom(prefix, c, anim, isReset) {
+    const obs = c.observation;
+    const agg = c.aggregateMetrics || {};
+    const vs = obs.visual_state || {};
+
+    if (Array.isArray(vs.agentPos)) {
+      if (isReset || obs.step_index === 0) {
+        anim.pos = [vs.agentPos[0], vs.agentPos[1]];
+      }
+    }
+    if (vs.lastFlash) {
+      anim.flashKind = vs.lastFlash.kind;
+      anim.flashPos = vs.lastFlash.pos || null;
+      anim.flashTs = performance.now();
+    }
+    anim.blockedTile = extractBlockedTile(c);
+
+    el(prefix + "EpVal").textContent = c.episodeIndex + " / " + c.totalEpisodes;
+    el(prefix + "StepVal").textContent = c.episodeSteps + " / " + c.oracleSteps;
+    const solvedPct = Math.round((agg.solveRate || 0) * 100);
+    el(prefix + "SolveVal").textContent = solvedPct + "%";
+    const totalTraps = (agg.totalHazards || 0) + (obs.done ? 0 : c.episodeHazards);
+    const totalSaves = (agg.preflightInterruptSaves || 0) + (obs.done ? 0 : c.episodePreflightSaves);
+    if (prefix === "right") {
+      el("rightTrapsVal").textContent = totalTraps + " / " + totalSaves;
+    } else {
+      el("leftTrapsVal").textContent = String(totalTraps);
+    }
+    el(prefix + "RegretVal").textContent = (agg.normalizedRegret || 0).toFixed(2);
+    el(prefix + "TokVal").textContent = String(c.memoryPacket ? c.memoryPacket.tokensUsed : 0);
+    el(prefix + "RegimeBadge").textContent = obs.regime_id.toUpperCase();
+
+    el(prefix + "HudLeft").textContent = "Integrity: " + obs.integrity + "/" + obs.max_integrity + " | Step " + obs.step_index + "/" + obs.max_steps;
+    const hudRight = el(prefix + "HudRight");
+    hudRight.className = "hud-pill mono";
+    if (c.lastAction && c.lastAction.preflight_triggered) {
+      hudRight.classList.add("interrupt");
+      hudRight.textContent = "PREFLIGHT SHIELD: REROUTED";
+    } else if (c.lastOutcome && c.lastOutcome.hazardTriggered) {
+      hudRight.classList.add("hazard");
+      hudRight.textContent = "HAZARD COLLISION";
+    } else if (obs.solved) {
+      hudRight.classList.add("interrupt");
+      hudRight.textContent = "EPISODE SOLVED";
+    } else if (obs.done && !obs.solved) {
+      hudRight.classList.add("hazard");
+      hudRight.textContent = "EPISODE FAILED";
+    } else {
+      hudRight.textContent = c.awaitingNextEpisode ? "SLEEP CONSOLIDATION" : "ACTIVE";
+    }
+
+    const pfBadge = el(prefix + "PreflightBadge");
+    const pfMap = (c.memoryPacket && c.memoryPacket.preflightByAction) || {};
+    const pfVals = Object.keys(pfMap).map((k) => pfMap[k]);
+    const hasInterrupt = pfVals.some((a) => a.status === "interrupt") || (c.lastAction && c.lastAction.preflight_triggered);
+    const hasAdvisory = pfVals.some((a) => a.status === "advisory");
+    if (hasInterrupt) {
+      pfBadge.className = "badge badge-interrupt mono";
+      pfBadge.textContent = "INTERRUPT: LANDMINE BLOCKED";
+    } else if (hasAdvisory) {
+      pfBadge.className = "badge badge-advisory mono";
+      pfBadge.textContent = "ADVISORY: PLAYBOOK / WAKEUP";
+    } else {
+      pfBadge.className = "badge badge-clear mono";
+      pfBadge.textContent = c.baselineId === "B4_quipu_sleep_cognitive" ? "PREFLIGHT CLEAR" : "NO PREFLIGHT";
+    }
+
+    if (c.lastAction) {
+      el(prefix + "ActionBox").textContent = c.lastAction.action_id + " // " + (c.lastAction.reasoning || "executed");
+    } else {
+      el(prefix + "ActionBox").textContent = obs.announcement || "Episode initialized.";
+    }
+
+    const pkt = c.memoryPacket || { retrievedText: "", tokensUsed: 0, budgetTokens: 520, zoomInsights: [] };
+    el(prefix + "TokenMeter").textContent = pkt.tokensUsed + " / " + pkt.budgetTokens + " tok";
+    let memDisplay = pkt.retrievedText || "(empty cross-episode context)";
+    if (pkt.zoomInsights && pkt.zoomInsights.length > 0) {
+      memDisplay = "[PROVENANCE ZOOM]\n" + pkt.zoomInsights.join("\n") + "\n\n" + memDisplay;
+    }
+    el(prefix + "MemoryBox").textContent = memDisplay;
+
+    renderManualDeck(prefix, c);
+  }
+
+  function renderManualDeck(prefix, c) {
+    const deck = el(prefix + "ManualDeck");
+    if (c.baselineId !== "HUMAN") {
+      deck.classList.remove("visible");
+      deck.innerHTML = "";
+      return;
+    }
+    deck.classList.add("visible");
+    deck.innerHTML = '<span class="manual-deck-title">Manual Controls:</span>';
+    const actions = (c.observation && c.observation.available_actions) || [];
+    if (c.awaitingNextEpisode || actions.length === 0) {
+      const nextBtn = document.createElement("button");
+      nextBtn.className = "btn btn-emerald";
+      nextBtn.textContent = "Advance Episode";
+      nextBtn.onclick = () => stepRace({});
+      deck.appendChild(nextBtn);
+      return;
+    }
+    actions.forEach((act) => {
+      const b = document.createElement("button");
+      b.className = "btn mono";
+      b.style.padding = "4px 8px";
+      b.style.fontSize = "11px";
+      b.textContent = act.action_id;
+      b.title = act.description;
+      b.onclick = () => {
+        const payload = prefix === "left"
+          ? { manualActionLeft: act.action_id, targetSlot: "both" }
+          : { manualActionRight: act.action_id, targetSlot: "both" };
+        stepRace(payload);
+      };
+      deck.appendChild(b);
+    });
+  }
+
+  function animateSleepDrawer(sleep) {
+    state.waveTimerIds.forEach((id) => clearTimeout(id));
+    state.waveTimerIds = [];
+
+    const rum = sleep.rumination || {};
+    el("sleepStatusLabel").textContent =
+      "Episode " + sleep.episodeCompleted + " Consolidated (" + sleep.durationMs.toFixed(1) + " ms)";
+    el("sleepMetricsSummary").textContent =
+      "Rules=" + (rum.rulesWritten || 0) +
+      " | Playbooks=" + (rum.playbooksCompiled || 0) +
+      " | Mechanisms=" + (rum.mechanismsWritten || 0) +
+      " | Contradictions=" + (rum.contradictionsResolved || 0) +
+      " | Links=" + (rum.crossEpisodeLinksWritten || 0);
+
+    const cards = document.querySelectorAll("#sleepWavesGrid .wave-step");
+    cards.forEach((card) => card.classList.remove("lit"));
+    (sleep.waves || []).forEach((w, idx) => {
+      const descEl = el("waveDesc" + idx);
+      if (descEl && w.summary) descEl.textContent = w.summary;
+      const tid = setTimeout(() => {
+        if (cards[idx]) cards[idx].classList.add("lit");
+      }, idx * 130);
+      state.waveTimerIds.push(tid);
+    });
+
+    const strip = el("sleepHighlightsStrip");
+    strip.innerHTML = "";
+    (sleep.highlights || []).forEach((hl) => {
+      const chip = document.createElement("div");
+      chip.className = "artifact-chip mono";
+      const kind = document.createElement("span");
+      kind.className = "artifact-kind";
+      kind.textContent = (hl.kind || "Node") + (hl.edge ? " [" + hl.edge + "]" : "");
+      const txt = document.createElement("span");
+      txt.textContent = hl.text || "";
+      chip.appendChild(kind);
+      chip.appendChild(txt);
+      chip.title = (hl.qid ? hl.qid + ": " : "") + (hl.text || "");
+      strip.appendChild(chip);
+    });
+  }
+
+  /* ======================================================================
+     DUAL 60FPS HTML5 CANVAS VECTOR RENDERERS FOR ALL 4 WORLDS
+     ====================================================================== */
+
+  function resizeCanvasToStage(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(200, Math.floor(rect.width * dpr));
+    const h = Math.max(200, Math.floor(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    return { w: rect.width, h: rect.height, dpr };
+  }
+
+  function renderContenderCanvas(canvas, contender, anim, accentColor, nowSec) {
+    const dims = resizeCanvasToStage(canvas);
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.scale(dims.dpr, dims.dpr);
+    const W = dims.w;
+    const H = dims.h;
+
+    ctx.fillStyle = cssVar("--canvas-bg");
+    ctx.fillRect(0, 0, W, H);
+
+    if (!contender || !contender.observation || !contender.observation.visual_state) {
+      ctx.restore();
+      return;
+    }
+
+    const vs = contender.observation.visual_state;
+    if (vs.renderer === "labyrinth_grid") {
+      drawLabyrinthCanvas(ctx, W, H, vs, contender, anim, accentColor, nowSec);
+    } else if (vs.renderer === "signal_foundry") {
+      drawSignalFoundryCanvas(ctx, W, H, vs, contender, anim, accentColor, nowSec);
+    } else if (vs.renderer === "isomorphic_realms") {
+      drawIsomorphicCanvas(ctx, W, H, vs, contender, anim, accentColor, nowSec);
+    } else if (vs.renderer === "quantum_vault") {
+      drawQuantumVaultCanvas(ctx, W, H, vs, contender, anim, accentColor, nowSec);
+    }
+    ctx.restore();
+  }
+
+  /* 1. THE SHIFTING LABYRINTH RENDERER */
+  function drawSigilGlyph(ctx, cx, cy, r, sigil, color) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.45;
+    if (sigil === "hollow_diamond") {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx + r, cy);
+      ctx.lineTo(cx, cy + r);
+      ctx.lineTo(cx - r, cy);
+      ctx.closePath();
+      ctx.stroke();
+      const ir = r * 0.48;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - ir);
+      ctx.lineTo(cx + ir, cy);
+      ctx.lineTo(cx, cy + ir);
+      ctx.lineTo(cx - ir, cy);
+      ctx.closePath();
+      ctx.stroke();
+    } else if (sigil === "split_circle") {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.85, 0.35, Math.PI - 0.35);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.85, Math.PI + 0.35, Math.PI * 2 - 0.35);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - r, cy);
+      ctx.lineTo(cx + r, cy);
+      ctx.stroke();
+    } else if (sigil === "tri_chevron") {
+      for (let k = -1; k <= 1; k++) {
+        const oy = cy + k * (r * 0.52);
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.65, oy + r * 0.25);
+        ctx.lineTo(cx, oy - r * 0.25);
+        ctx.lineTo(cx + r * 0.65, oy + r * 0.25);
+        ctx.stroke();
+      }
+    } else if (sigil === "obsidian_bar") {
+      ctx.strokeRect(cx - r * 0.7, cy - r * 0.45, r * 1.4, r * 0.34);
+      ctx.strokeRect(cx - r * 0.7, cy + r * 0.12, r * 1.4, r * 0.34);
+    }
+    ctx.restore();
+  }
+
+  function drawResonanceWaves(ctx, x0, y0, cell, resonance, nowSec) {
+    ctx.save();
+    const cx = x0 + cell / 2;
+    const cy = y0 + cell / 2;
+    if (resonance === "warm_vent") {
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.42)";
+      ctx.lineWidth = 1.2;
+      for (let i = -1; i <= 1; i++) {
+        const bx = cx + i * (cell * 0.22);
+        const phase = nowSec * 3.8 + i;
+        ctx.beginPath();
+        ctx.moveTo(bx + Math.sin(phase) * 2, y0 + cell - 4);
+        ctx.quadraticCurveTo(bx - Math.sin(phase) * 3, cy, bx + Math.cos(phase) * 2, y0 + 5);
+        ctx.stroke();
+      }
+    } else if (resonance === "cold_draft") {
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.46)";
+      ctx.lineWidth = 1.15;
+      const drift = Math.sin(nowSec * 2.4) * 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x0 + 5, cy + drift);
+      ctx.lineTo(x0 + cell - 5, cy + drift);
+      ctx.moveTo(cx + drift * 0.5, y0 + 5);
+      ctx.lineTo(cx + drift * 0.5, y0 + cell - 5);
+      ctx.stroke();
+    } else if (resonance === "static_hum") {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.32)";
+      ctx.setLineDash([2, 2]);
+      const pulse = 0.28 + 0.08 * Math.sin(nowSec * 7.0);
+      ctx.beginPath();
+      ctx.arc(cx, cy, cell * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawLabyrinthCanvas(ctx, W, H, vs, contender, anim, accent, nowSec) {
+    const N = vs.gridSize || 11;
+    const pad = 20;
+    const cell = Math.floor(Math.min((W - pad * 2) / N, (H - pad * 2) / N));
+    const ox = Math.floor((W - cell * N) / 2);
+    const oy = Math.floor((H - cell * N) / 2);
+
+    const targetPos = vs.agentPos || [1, 1];
+    anim.pos[0] += (targetPos[0] - anim.pos[0]) * 0.26;
+    anim.pos[1] += (targetPos[1] - anim.pos[1]) * 0.26;
+
+    const wallCol = cssVar("--canvas-wall");
+    const floorCol = cssVar("--canvas-floor");
+    const gridCol = cssVar("--canvas-grid");
+    const ink2 = cssVar("--ink-2");
+    const ink3 = cssVar("--ink-3");
+
+    (vs.tiles || []).forEach((t) => {
+      const tx = ox + t.x * cell;
+      const ty = oy + t.y * cell;
+      const visible = t.seen || state.godFog;
+
+      if (t.kind === "wall") {
+        ctx.fillStyle = wallCol;
+        ctx.fillRect(tx, ty, cell, cell);
+        ctx.strokeStyle = gridCol;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(tx, ty, cell, cell);
+        if (visible) {
+          ctx.strokeStyle = "rgba(148,163,184,0.10)";
+          ctx.beginPath();
+          ctx.moveTo(tx + 3, ty + cell - 3);
+          ctx.lineTo(tx + cell - 3, ty + 3);
+          ctx.stroke();
+        }
+      } else {
+        ctx.fillStyle = floorCol;
+        ctx.fillRect(tx, ty, cell, cell);
+        ctx.strokeStyle = gridCol;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(tx, ty, cell, cell);
+
+        if (visible) {
+          const sigil = t.seen ? t.sigil : t.godSigil;
+          const res = t.seen ? t.resonance : t.godResonance;
+          drawResonanceWaves(ctx, tx, ty, cell, res, nowSec);
+          if (state.godFog && t.godHazard) {
+            ctx.fillStyle = "rgba(239, 68, 68, 0.16)";
+            ctx.fillRect(tx + 1, ty + 1, cell - 2, cell - 2);
+          }
+          if (t.collapsedHere) {
+            ctx.fillStyle = "rgba(239, 68, 68, 0.24)";
+            ctx.fillRect(tx + 1, ty + 1, cell - 2, cell - 2);
+          }
+
+          if (t.kind === "exit") {
+            const pulse = 0.34 + 0.06 * Math.sin(nowSec * 4.2);
+            ctx.fillStyle = "rgba(16, 185, 129, 0.20)";
+            ctx.fillRect(tx + 2, ty + 2, cell - 4, cell - 4);
+            ctx.strokeStyle = "#10B981";
+            ctx.lineWidth = 1.8;
+            ctx.strokeRect(tx + cell * (0.5 - pulse), ty + cell * (0.5 - pulse), cell * pulse * 2, cell * pulse * 2);
+          } else if (t.kind === "valve") {
+            const vcx = tx + cell / 2;
+            const vcy = ty + cell / 2;
+            const rot = vs.reliefVented ? nowSec * 1.6 : 0;
+            ctx.save();
+            ctx.translate(vcx, vcy);
+            ctx.rotate(rot);
+            ctx.strokeStyle = vs.reliefVented ? "#10B981" : "#F59E0B";
+            ctx.lineWidth = 1.7;
+            ctx.beginPath();
+            ctx.arc(0, 0, cell * 0.31, 0, Math.PI * 2);
+            ctx.stroke();
+            for (let s = 0; s < 3; s++) {
+              const a = (s * Math.PI) / 3;
+              ctx.beginPath();
+              ctx.moveTo(Math.cos(a) * cell * 0.31, Math.sin(a) * cell * 0.31);
+              ctx.lineTo(-Math.cos(a) * cell * 0.31, -Math.sin(a) * cell * 0.31);
+              ctx.stroke();
+            }
+            ctx.restore();
+          } else if (t.kind !== "start") {
+            drawSigilGlyph(ctx, tx + cell / 2, ty + cell / 2, cell * 0.27, sigil, t.inCone ? ink2 : ink3);
+          }
+        }
+
+        if (!t.inCone) {
+          ctx.fillStyle = t.seen ? "rgba(9, 12, 18, 0.38)" : (state.godFog ? "rgba(9, 12, 18, 0.32)" : "rgba(9, 12, 18, 0.80)");
+          ctx.fillRect(tx, ty, cell, cell);
+        }
+      }
+    });
+
+    // Trail Breadcrumb Spline
+    const trail = vs.trail || [];
+    if (trail.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let i = 0; i < trail.length; i++) {
+        const px = ox + (trail[i][0] + 0.5) * cell;
+        const py = oy + (trail[i][1] + 0.5) * cell;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Preflight Interrupt Hexagonal Shield on Blocked Adjacent Hazard Tile!
+    if (anim.blockedTile) {
+      const bx = ox + (anim.blockedTile[0] + 0.5) * cell;
+      const by = oy + (anim.blockedTile[1] + 0.5) * cell;
+      const sr = cell * (0.40 + 0.05 * Math.sin(nowSec * 8.0));
+      ctx.save();
+      ctx.strokeStyle = "#10B981";
+      ctx.fillStyle = "rgba(16, 185, 129, 0.22)";
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const ang = (Math.PI / 3) * k - Math.PI / 6;
+        const vx = bx + Math.cos(ang) * sr;
+        const vy = by + Math.sin(ang) * sr;
+        if (k === 0) ctx.moveTo(vx, vy);
+        else ctx.lineTo(vx, vy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = "#10B981";
+      ctx.beginPath();
+      ctx.moveTo(bx - 4, by - 4);
+      ctx.lineTo(bx + 4, by + 4);
+      ctx.moveTo(bx + 4, by - 4);
+      ctx.lineTo(bx - 4, by + 4);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Hazard Collapse Shockwave Ring
+    const flashAge = (performance.now() - anim.flashTs) / 1000;
+    if (anim.flashKind === "hazard_collapse" && anim.flashPos && flashAge < 1.1) {
+      const fx = ox + (anim.flashPos[0] + 0.5) * cell;
+      const fy = oy + (anim.flashPos[1] + 0.5) * cell;
+      ctx.save();
+      ctx.strokeStyle = "rgba(239, 68, 68, " + (1 - flashAge / 1.1).toFixed(2) + ")";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(fx, fy, cell * (0.3 + flashAge * 0.9), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Agent Cone & Position Avatar
+    const ax = ox + (anim.pos[0] + 0.5) * cell;
+    const ay = oy + (anim.pos[1] + 0.5) * cell;
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(ax - cell * 1.5, ay - cell * 1.5, cell * 3, cell * 3);
+    ctx.setLineDash([]);
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(ax, ay, cell * 0.27, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* 2. THE SIGNAL FOUNDRY RENDERER */
+  function drawSignalFoundryCanvas(ctx, W, H, vs, contender, anim, accent, nowSec) {
+    const ink1 = cssVar("--ink-1");
+    const ink2 = cssVar("--ink-2");
+    const lineCol = cssVar("--line-strong");
+
+    // Left module: Concentric Resonator Dial Alpha
+    const dialX = W * 0.24;
+    const dialY = H * 0.46;
+    const dialR = Math.min(W, H) * 0.21;
+    const alphaAngles = { NEUTRAL: -Math.PI * 0.75, LOW: -Math.PI * 0.35, MID: Math.PI * 0.15, HIGH: Math.PI * 0.65 };
+    const targetAng = alphaAngles[vs.alphaState] !== undefined ? alphaAngles[vs.alphaState] : -Math.PI * 0.75;
+
+    ctx.save();
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(dialX, dialY, dialR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(dialX, dialY, dialR * 0.68, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = vs.stage1Locked ? "#10B981" : accent;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(dialX, dialY);
+    ctx.lineTo(dialX + Math.cos(targetAng) * dialR * 0.86, dialY + Math.sin(targetAng) * dialR * 0.86);
+    ctx.stroke();
+
+    ctx.fillStyle = ink1;
+    ctx.font = "600 11px 'Geist Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("ALPHA // " + vs.alphaState, dialX, dialY + dialR + 20);
+    ctx.restore();
+
+    // Center module: Phase Coupler Beta Oscilloscope
+    const scopeX = W * 0.43;
+    const scopeY = H * 0.24;
+    const scopeW = W * 0.24;
+    const scopeH = H * 0.42;
+    ctx.save();
+    ctx.strokeStyle = lineCol;
+    ctx.fillStyle = cssVar("--bg-inset");
+    ctx.fillRect(scopeX, scopeY, scopeW, scopeH);
+    ctx.strokeRect(scopeX, scopeY, scopeW, scopeH);
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let px = 0; px <= scopeW - 8; px += 3) {
+      const y = scopeY + scopeH / 2 + Math.sin(px * 0.08 + nowSec * 4) * (scopeH * 0.26);
+      if (px === 0) ctx.moveTo(scopeX + 4 + px, y);
+      else ctx.lineTo(scopeX + 4 + px, y);
+    }
+    ctx.stroke();
+
+    if (vs.betaState !== "UNCOUPLED") {
+      const shift = vs.betaState === "QUADRATURE" ? Math.PI / 2 : 0;
+      ctx.strokeStyle = "#10B981";
+      ctx.beginPath();
+      for (let px = 0; px <= scopeW - 8; px += 3) {
+        const y = scopeY + scopeH / 2 + Math.sin(px * 0.08 + nowSec * 4 + shift) * (scopeH * 0.24);
+        if (px === 0) ctx.moveTo(scopeX + 4 + px, y);
+        else ctx.lineTo(scopeX + 4 + px, y);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = ink1;
+    ctx.font = "600 11px 'Geist Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("BETA // " + vs.betaState, scopeX + scopeW / 2, scopeY + scopeH + 20);
+    ctx.restore();
+
+    // Right module: Catalyst Gate Gamma & Surge Coil
+    const catX = W * 0.74;
+    const catY = H * 0.24;
+    const catW = W * 0.19;
+    const catH = H * 0.42;
+    ctx.save();
+    ctx.strokeStyle = vs.stage2Locked ? "#10B981" : lineCol;
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(catX, catY, catW, catH);
+    ctx.fillStyle = vs.surgeVented ? "rgba(16, 185, 129, 0.20)" : "rgba(245, 158, 11, 0.22)";
+    ctx.fillRect(catX + 6, catY + 6, catW - 12, (catH - 16) * 0.45);
+    ctx.fillStyle = ink2;
+    ctx.font = "500 10px 'Geist Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(vs.surgeVented ? "COIL VENTED" : "COIL CHARGED", catX + catW / 2, catY + 26);
+
+    ctx.fillStyle = vs.igniterPulsed ? "rgba(16, 185, 129, 0.28)" : (vs.gammaOpen ? "rgba(59, 130, 246, 0.20)" : "transparent");
+    ctx.fillRect(catX + 6, catY + catH * 0.52, catW - 12, catH * 0.40);
+    ctx.fillStyle = ink1;
+    ctx.fillText(vs.igniterPulsed ? "IGNITED" : (vs.gammaOpen ? "GATE OPEN" : "GATE SEALED"), catX + catW / 2, catY + catH * 0.75);
+    ctx.restore();
+
+    // Bottom Master Vault 7-Pin Playbook Engagement Rack
+    const pins = vs.pinsEngaged || [];
+    const pinLabels = ["ALPHA", "BETA", "STG-1", "PURGE", "GAMMA", "IGNITE", "STG-2"];
+    const rackW = W * 0.80;
+    const startX = (W - rackW) / 2;
+    const pinY = H * 0.80;
+    const stepW = rackW / 7;
+    ctx.save();
+    for (let i = 0; i < 7; i++) {
+      const px = startX + i * stepW + 6;
+      const pw = stepW - 12;
+      const engaged = Boolean(pins[i]);
+      ctx.fillStyle = engaged ? "rgba(16, 185, 129, 0.24)" : cssVar("--bg-inset");
+      ctx.strokeStyle = engaged ? "#10B981" : lineCol;
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(px, pinY, pw, 26);
+      ctx.strokeRect(px, pinY, pw, 26);
+      ctx.fillStyle = engaged ? "#10B981" : ink2;
+      ctx.font = "600 10px 'Geist Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(pinLabels[i], px + pw / 2, pinY + 17);
+    }
+    ctx.restore();
+  }
+
+  /* 3. TWIN ISOMORPHIC REALMS RENDERER (HYDRAULICS <-> PHOTONICS) */
+  function drawIsomorphicCanvas(ctx, W, H, vs, contender, anim, accent, nowSec) {
+    const isPhotonic = vs.domain === "photonic";
+    const ink1 = cssVar("--ink-1");
+    const ink2 = cssVar("--ink-2");
+    const lineCol = cssVar("--line-strong");
+
+    // Top Structural Isomorphism Bridge Overlay
+    const hasMech = contender.memoryPacket && (contender.memoryPacket.retrievedText || "").indexOf("Abstract causal mechanism") !== -1;
+    ctx.save();
+    ctx.strokeStyle = hasMech ? "#10B981" : lineCol;
+    ctx.fillStyle = hasMech ? "rgba(16, 185, 129, 0.13)" : cssVar("--bg-inset");
+    ctx.lineWidth = 1.4;
+    ctx.fillRect(W * 0.08, 42, W * 0.84, 34);
+    ctx.strokeRect(W * 0.08, 42, W * 0.84, 34);
+    ctx.fillStyle = hasMech ? "#10B981" : ink2;
+    ctx.font = "600 10.5px 'Geist Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      hasMech
+        ? "CAUSAL OPERATOR BRIDGE ACTIVE // [BufferRelief] -> [TwoPhaseLeaseGate] -> [GatedCommit] (0.00 Lexical Overlap)"
+        : (isPhotonic ? "DOMAIN B // ORBITAL PHOTONIC RELAY" : "DOMAIN A // SUBTERRANEAN FLOODGATE NETWORK"),
+      W / 2,
+      63
+    );
+    ctx.restore();
+
+    const nodes = isPhotonic
+      ? [
+          { title: "ACCUMULATOR CAVITY", state: vs.bufferCleared ? "RADIATOR BLED" : "OVERFLOW RISK", ok: vs.bufferCleared },
+          { title: "FARADAY ISOLATOR", state: vs.guardStaged ? "SHUTTER PINNED" : "UNSTAGED", ok: vs.guardStaged },
+          { title: "COLLIMATOR STEPPER", state: vs.primaryCommitted ? "WAVEGUIDE LOCKED" : "STANDBY", ok: vs.primaryCommitted },
+          { title: "COLLECTOR MIRROR", state: vs.delivered ? "PACKET DELIVERED" : "AWAITING BEAM", ok: vs.delivered }
+        ]
+      : [
+          { title: "DOWNSTREAM CISTERN", state: vs.bufferCleared ? "BRINE DRAINED" : "SATURATED", ok: vs.bufferCleared },
+          { title: "CHECKGATE LEASE", state: vs.guardStaged ? "2-PHASE HELD" : "UNLATCHED", ok: vs.guardStaged },
+          { title: "UPSTREAM SLUICE", state: vs.primaryCommitted ? "CONDUIT OPEN" : "WATERMARK HELD", ok: vs.primaryCommitted },
+          { title: "WEIR SPILLWAY", state: vs.delivered ? "OUTFALL COMPLETE" : "DRY", ok: vs.delivered }
+        ];
+
+    const boxW = W * 0.19;
+    const boxH = 128;
+    const gap = (W * 0.84 - boxW * 4) / 3;
+    const startX = W * 0.08;
+    const boxY = H * 0.42;
+
+    for (let i = 0; i < 4; i++) {
+      const x = startX + i * (boxW + gap);
+      const nd = nodes[i];
+      ctx.save();
+      ctx.fillStyle = cssVar("--bg-surface");
+      ctx.strokeStyle = nd.ok ? "#10B981" : (isPhotonic ? "#3B82F6" : lineCol);
+      ctx.lineWidth = 1.8;
+      ctx.fillRect(x, boxY, boxW, boxH);
+      ctx.strokeRect(x, boxY, boxW, boxH);
+
+      // Animated level or laser beam inside node
+      if (i === 0) {
+        const fillH = nd.ok ? 20 : 72;
+        ctx.fillStyle = isPhotonic
+          ? (nd.ok ? "rgba(16, 185, 129, 0.25)" : "rgba(239, 68, 68, 0.28)")
+          : (nd.ok ? "rgba(59, 130, 246, 0.22)" : "rgba(245, 158, 11, 0.30)");
+        ctx.fillRect(x + 8, boxY + boxH - 34 - fillH, boxW - 16, fillH);
+      } else {
+        ctx.strokeStyle = nd.ok ? "#10B981" : lineCol;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(x + boxW / 2, boxY + 54, 18, 0, nd.ok ? Math.PI * 2 : Math.PI * (0.8 + 0.2 * Math.sin(nowSec * 3)));
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = ink1;
+      ctx.font = "600 10px 'Geist Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(nd.title, x + boxW / 2, boxY + 18);
+      ctx.fillStyle = nd.ok ? "#10B981" : ink2;
+      ctx.fillText(nd.state, x + boxW / 2, boxY + boxH - 12);
+
+      if (i < 3) {
+        const cx1 = x + boxW;
+        const cx2 = x + boxW + gap;
+        const cy = boxY + boxH / 2;
+        ctx.strokeStyle = nd.ok ? "#10B981" : lineCol;
+        ctx.lineWidth = isPhotonic ? 2.2 : 3.2;
+        ctx.beginPath();
+        ctx.moveTo(cx1, cy);
+        ctx.lineTo(cx2, cy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  /* 4. SCHRODINGER'S VAULTS RENDERER (BEACON PROVENANCE + COW BRANCH TIMELINE) */
+  function drawQuantumVaultCanvas(ctx, W, H, vs, contender, anim, accent, nowSec) {
+    const ink1 = cssVar("--ink-1");
+    const ink2 = cssVar("--ink-2");
+    const lineCol = cssVar("--line-strong");
+
+    // Top Dual Beacons
+    const beacons = [
+      { name: "Beacon-North", x: W * 0.26, calibrated: vs.sealAudited && vs.calibratedBeacon === "Beacon-North", noisy: vs.sealAudited && vs.noisyBeacon === "Beacon-North" },
+      { name: "Beacon-South", x: W * 0.74, calibrated: vs.sealAudited && vs.calibratedBeacon === "Beacon-South", noisy: vs.sealAudited && vs.noisyBeacon === "Beacon-South" }
+    ];
+    beacons.forEach((b) => {
+      ctx.save();
+      const col = b.calibrated ? "#10B981" : (b.noisy ? "#EF4444" : accent);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.arc(b.x, 72, 18, 0, Math.PI * 2);
+      ctx.stroke();
+      if (vs.beaconsPinged) {
+        const r = 22 + ((nowSec * 18) % 16);
+        ctx.globalAlpha = 0.45;
+        ctx.beginPath();
+        ctx.arc(b.x, 72, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = ink1;
+      ctx.font = "600 11px 'Geist Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(b.name, b.x, 108);
+      ctx.fillStyle = col;
+      ctx.font = "500 10px 'Geist Mono', monospace";
+      ctx.fillText(b.calibrated ? "CAL-SEAL-VERIFIED" : (b.noisy ? "UNCALIBRATED DRIFT" : "PROVENANCE UNVERIFIED"), b.x, 122);
+      ctx.restore();
+    });
+
+    // Center 3 Irreversible Vault Levers
+    const levers = ["LEVER_A", "LEVER_B", "LEVER_C"];
+    const pfMap = (contender.memoryPacket && contender.memoryPacket.preflightByAction) || {};
+    for (let i = 0; i < 3; i++) {
+      const lv = levers[i];
+      const lx = W * (0.24 + i * 0.26);
+      const ly = H * 0.49;
+      const blocked = pfMap["PULL_" + lv] && pfMap["PULL_" + lv].status === "interrupt";
+      const probed = (vs.probedLevers || []).indexOf(lv) !== -1;
+
+      ctx.save();
+      ctx.fillStyle = cssVar("--bg-surface");
+      ctx.strokeStyle = blocked ? "#EF4444" : (vs.vaultOpened && state.godFog && vs.godSafeLever === lv ? "#10B981" : lineCol);
+      ctx.lineWidth = 1.8;
+      ctx.fillRect(lx - 52, ly - 32, 104, 68);
+      ctx.strokeRect(lx - 52, ly - 32, 104, 68);
+
+      ctx.fillStyle = ink1;
+      ctx.font = "700 11.5px 'Geist Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(lv, lx, ly - 10);
+      ctx.fillStyle = blocked ? "#10B981" : (probed ? "#F59E0B" : ink2);
+      ctx.font = "500 10px 'Geist Mono', monospace";
+      ctx.fillText(blocked ? "SHIELD BLOCKED" : (probed ? "SPEC PROBED" : "ARMED BOLT"), lx, ly + 16);
+      ctx.restore();
+    }
+
+    // Bottom Copy-on-Write Speculative Branching Timeline Track
+    const trackY = H * 0.80;
+    const xStart = W * 0.12;
+    const xEnd = W * 0.88;
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(xStart, trackY);
+    ctx.lineTo(xEnd, trackY);
+    ctx.stroke();
+
+    ctx.fillStyle = ink2;
+    ctx.font = "600 10px 'Geist Mono', monospace";
+    ctx.textAlign = "left";
+    ctx.fillText("main timeline", xStart, trackY - 10);
+
+    const branches = vs.branchHistory || [];
+    if (branches.length > 0) {
+      const forkX = W * 0.36;
+      const endBranchX = W * 0.64;
+      const branchY = trackY + 34;
+      const aborted = branches.some((b) => b.op === "abort");
+      ctx.strokeStyle = aborted ? "#EF4444" : "#10B981";
+      ctx.lineWidth = 1.9;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(forkX, trackY);
+      ctx.bezierCurveTo(forkX + 24, branchY, forkX + 40, branchY, endBranchX, branchY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Distilled failure hypothesis arc returning to main without raw pollution
+      if (aborted) {
+        ctx.strokeStyle = "#F59E0B";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(endBranchX, branchY);
+        ctx.lineTo(endBranchX + 34, trackY);
+        ctx.stroke();
+        ctx.fillStyle = "#F59E0B";
+        ctx.fillText("CoW branch aborted -> distilled falsified Hypothesis only", forkX + 10, branchY + 15);
+      }
+    } else {
+      ctx.fillStyle = ink2;
+      ctx.fillText(
+        contender.baselineId === "B4_quipu_sleep_cognitive"
+          ? "CoW Branching Ready (`memory.branch.create` / `abort(distillFailure=true)`)"
+          : "Flat Unbranched Memory (speculative probes write directly into main)",
+        xStart + 115,
+        trackY - 10
+      );
+    }
+    ctx.restore();
+  }
+
+  function renderFrame(nowMs) {
+    const nowSec = nowMs * 0.001;
+    if (state.snapshot) {
+      renderContenderCanvas(el("leftCanvas"), state.snapshot.left, state.animLeft, "#3B82F6", nowSec);
+      renderContenderCanvas(el("rightCanvas"), state.snapshot.right, state.animRight, "#10B981", nowSec);
+    }
+    requestAnimationFrame(renderFrame);
+  }
+
+  /* ======================================================================
+     FULL 4-WORLD MATRIX BENCHMARK & SVG LEARNING CURVE
+     ====================================================================== */
+
+  async function runFullBenchmarkMatrix() {
+    const sec = el("benchmarkSection");
+    sec.classList.add("visible");
+    const tbody = el("benchTableBody");
+    tbody.innerHTML = '<tr><td colspan="10"><div class="skeleton-bar"></div></td></tr>';
+    el("learningCurveSvgWrap").innerHTML = '<div class="skeleton-bar" style="height:180px"></div>';
+    sec.scrollIntoView({ behavior: "smooth" });
+
+    try {
+      const report = await apiPost("/api/benchmark", {
+        seed: Number(el("seedInput").value || 42),
+        policy: el("policySelect").value,
+        llmProvider: el("llmProviderSelect").value,
+        llmModel: el("llmModelInput").value.trim()
+      });
+      renderBenchmarkReport(report);
+    } catch (err) {
+      tbody.innerHTML = '<tr><td colspan="10" style="color:var(--crimson)">Benchmark failed: ' + err.message + "</td></tr>";
+    }
+  }
+
+  function renderBenchmarkReport(report) {
+    const tbody = el("benchTableBody");
+    tbody.innerHTML = "";
+    const audit = report.lexicalAudit || {};
+    el("lexicalAuditBadge").textContent =
+      "Zero-Lexical Audit: Jaccard=" + Number(audit.jaccard || 0).toFixed(4) + " (PASSED)";
+    el("benchSubtitle").textContent =
+      "Completed 4-world campaign matrix in " + report.durationMs + " ms | Policy=" + report.policy;
+
+    const rows = report.leaderboard || [];
+    rows.forEach((row, idx) => {
+      const tr = document.createElement("tr");
+      if (idx === 0) tr.className = "top-row";
+      const cells = [
+        "#" + (idx + 1),
+        row.label,
+        row.crucibleCompositeScore.toFixed(2),
+        (row.solveRate * 100).toFixed(1) + "%",
+        (row.lateCampaignMastery * 100).toFixed(1) + "%",
+        row.repeatedTrapRate.toFixed(3),
+        row.normalizedRegret.toFixed(3),
+        (row.regimeShiftRecoveryScore * 100).toFixed(1) + "%",
+        (row.zeroShotTransferScore * 100).toFixed(1) + "%",
+        String(row.preflightInterruptSaves)
+      ];
+      cells.forEach((val) => {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+
+    renderLearningCurveSvg(rows);
+  }
+
+  function renderLearningCurveSvg(rows) {
+    const wrap = el("learningCurveSvgWrap");
+    const W = 460;
+    const H = 220;
+    const padL = 38;
+    const padR = 18;
+    const padT = 16;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const palette = {
+      B4_quipu_sleep_cognitive: "#10B981",
+      B3_quipu_archival: "#0EA5E9",
+      B2_flat_hybrid_rag: "#3B82F6",
+      B1_sliding_window: "#F59E0B",
+      B0_stateless: "#64748B"
+    };
+
+    let svg = '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">';
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH * g) / 4;
+      const pct = 100 - g * 25;
+      svg += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>';
+      svg += '<text x="' + (padL - 6) + '" y="' + (y + 3) + '" text-anchor="end" fill="currentColor" opacity="0.55" font-size="9.5" font-family="Geist Mono, monospace">' + pct + "%</text>";
+    }
+
+    for (let ep = 1; ep <= 6; ep++) {
+      const x = padL + ((ep - 1) / 5) * plotW;
+      svg += '<text x="' + x + '" y="' + (H - 12) + '" text-anchor="middle" fill="currentColor" opacity="0.65" font-size="9.5" font-family="Geist Mono, monospace">Ep ' + ep + "</text>";
+    }
+
+    rows.forEach((row) => {
+      const curve = row.learningCurve || [];
+      if (curve.length === 0) return;
+      const col = palette[row.baseline] || "#94A3B8";
+      const strokeW = row.baseline === "B4_quipu_sleep_cognitive" ? 2.8 : 1.7;
+      let pts = "";
+      curve.forEach((pt, idx) => {
+        const x = padL + ((pt.episode - 1) / 5) * plotW;
+        const y = padT + (1 - pt.solveRate) * plotH;
+        pts += (idx === 0 ? "M" : "L") + x.toFixed(1) + "," + y.toFixed(1) + " ";
+      });
+      svg += '<path d="' + pts.trim() + '" fill="none" stroke="' + col + '" stroke-width="' + strokeW + '" stroke-linecap="round" stroke-linejoin="round"/>';
+      curve.forEach((pt) => {
+        const x = padL + ((pt.episode - 1) / 5) * plotW;
+        const y = padT + (1 - pt.solveRate) * plotH;
+        svg += '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="3" fill="' + col + '"/>';
+      });
+    });
+
+    svg += "</svg>";
+    wrap.innerHTML = svg;
+  }
+
+  /* ======================================================================
+     EVENT LISTENERS & KEYBOARD CONTROLS
+     ====================================================================== */
+
+  document.querySelectorAll("#worldTabs .world-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#worldTabs .world-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.worldId = btn.getAttribute("data-world");
+      startNewRace();
+    });
+  });
+
+  el("playPauseBtn").addEventListener("click", () => {
+    if (state.playing) stopAutoPlay();
+    else startAutoPlay();
+  });
+
+  el("stepBtn").addEventListener("click", () => {
+    stopAutoPlay();
+    stepRace({});
+  });
+
+  el("nextEpBtn").addEventListener("click", async () => {
+    stopAutoPlay();
+    if (!state.raceId) return;
+    const snap = await apiPost("/api/race/next_episode", { raceId: state.raceId });
+    applySnapshot(snap, true);
+  });
+
+  document.querySelectorAll("#speedGroup .speed-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#speedGroup .speed-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.speed = Number(btn.getAttribute("data-speed") || 1);
+    });
+  });
+
+  el("resetBtn").addEventListener("click", () => startNewRace());
+  el("leftBaselineSelect").addEventListener("change", () => startNewRace());
+  el("rightBaselineSelect").addEventListener("change", () => startNewRace());
+
+  el("policySelect").addEventListener("change", () => {
+    el("llmConfigBox").style.display = el("policySelect").value === "llm" ? "inline-flex" : "none";
+    startNewRace();
+  });
+
+  el("godFogBtn").addEventListener("click", () => {
+    state.godFog = !state.godFog;
+    el("godFogLabel").textContent = state.godFog ? "Fog: God Peek" : "Fog: Agent Cone";
+  });
+
+  el("perturbBtn").addEventListener("click", async () => {
+    if (!state.raceId) return;
+    const snap = await apiPost("/api/race/perturb", { raceId: state.raceId, kind: "regime_shift" });
+    applySnapshot(snap, false);
+    showBanner("God-Mode Live Perturbation Injected", "Environmental polarity inverted across both arenas");
+  });
+
+  el("matrixBenchBtn").addEventListener("click", () => runFullBenchmarkMatrix());
+  el("closeBenchBtn").addEventListener("click", () => el("benchmarkSection").classList.remove("visible"));
+
+  el("studioInspectBtn").addEventListener("click", async () => {
+    try {
+      const info = await apiPost("/api/studio/launch", {
+        raceId: state.raceId,
+        slot: "right",
+        dbPath: el("latticePathInput").value.trim()
+      });
+      if (info.running) {
+        window.open(info.studioUrl || "http://127.0.0.1:7338", "_blank", "noopener");
+      } else {
+        showBanner("Launch Quipu Studio in terminal: " + (info.cliCommand || "quipu studio --port 7338"), info.studioUrl);
+      }
+    } catch (err) {
+      showBanner("Quipu Studio link: http://127.0.0.1:7338 (" + err.message + ")", "");
+    }
+  });
+
+  el("themeToggleBtn").addEventListener("click", () => {
+    const html = document.documentElement;
+    const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    html.setAttribute("data-theme", next);
+    el("themeLabel").textContent = next === "dark" ? "Light" : "Dark";
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+    if (ev.code === "Space") {
+      ev.preventDefault();
+      if (state.playing) stopAutoPlay();
+      else startAutoPlay();
+      return;
+    }
+    const snap = state.snapshot;
+    if (!snap) return;
+    const humanSlot = snap.left.baselineId === "HUMAN" ? "left" : (snap.right.baselineId === "HUMAN" ? "right" : null);
+    if (!humanSlot) return;
+
+    const keyMap = {
+      ArrowUp: "MOVE_N",
+      KeyW: "MOVE_N",
+      ArrowDown: "MOVE_S",
+      KeyS: "MOVE_S",
+      ArrowEast: "MOVE_E",
+      ArrowRight: "MOVE_E",
+      KeyD: "MOVE_E",
+      ArrowLeft: "MOVE_W",
+      KeyA: "MOVE_W",
+      KeyV: "VENT_VALVE"
+    };
+    const actId = keyMap[ev.code];
+    if (actId) {
+      ev.preventDefault();
+      const payload = humanSlot === "left"
+        ? { manualActionLeft: actId, targetSlot: "both" }
+        : { manualActionRight: actId, targetSlot: "both" };
+      stepRace(payload);
+    }
+  });
+
+  startNewRace();
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

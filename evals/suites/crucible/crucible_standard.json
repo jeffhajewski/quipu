@@ -1,0 +1,24 @@
+{
+  "format": "quipu.crucible.v1",
+  "name": "quipu_crucible_standard",
+  "version": "1.0.0",
+  "description": "Multi-seed 4-world embodied cognitive memory benchmark across Shifting Labyrinth, Signal Foundry, Twin Isomorphic Realms, and Schrodinger's Vaults.",
+  "campaigns": [
+    {
+      "worldId": "shifting_labyrinth",
+      "seeds": [42, 101, 202]
+    },
+    {
+      "worldId": "alchemists_lockbox",
+      "seeds": [42, 101, 202]
+    },
+    {
+      "worldId": "isomorphic_worlds",
+      "seeds": [42, 101, 202]
+    },
+    {
+      "worldId": "quantum_fork_chambers",
+      "seeds": [42, 101, 202]
+    }
+  ]
+}
