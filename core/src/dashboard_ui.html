@@ -2097,9 +2097,51 @@
     toast(state.liveTail ? "Live Tail enabled: auto-following incoming agent activity" : "Live Tail paused");
   });
 
-  // ── Workspace Switcher ─────────────────────────────────────────
-  function switchWorkspace(ws) {
+  // ── Workspace Switcher & URL Hash Persistence ──────────────────
+  const VALID_WORKSPACES = new Set(["memories", "qa", "graph", "interact", "observability"]);
+  function parseWorkspaceFromHash(rawHash) {
+    const clean = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
+    if (clean === "write-ops") return "interact";
+    if (VALID_WORKSPACES.has(clean)) return clean;
+    return "";
+  }
+  function hashForWorkspace(ws) {
+    return ws === "interact" ? "write-ops" : ws;
+  }
+
+  // Synchronously restore saved Graph preferences & active tab before initial paint!
+  {
+    const savedGStyle = localStorage.getItem("quipu_studio_gstyle");
+    if (savedGStyle === "cards" || savedGStyle === "orbs") {
+      state.graphNodeStyle = savedGStyle;
+      document.querySelectorAll("[data-gstyle]").forEach((b) => b.classList.toggle("active", b.dataset.gstyle === savedGStyle));
+    }
+    const savedGLayout = localStorage.getItem("quipu_studio_glayout");
+    if (savedGLayout === "force" || savedGLayout === "layered" || savedGLayout === "radial") {
+      state.graphLayout = savedGLayout;
+      $("graphLayoutSelect").value = savedGLayout;
+    }
+    const savedGRaw = localStorage.getItem("quipu_studio_graw");
+    if (savedGRaw === "1") {
+      state.graphIncludeRawTurns = true;
+      $("chkGraphRawTurns").checked = true;
+    }
+
+    const initialWs = parseWorkspaceFromHash(window.location.hash) ||
+      (VALID_WORKSPACES.has(localStorage.getItem("quipu_studio_ws")) ? localStorage.getItem("quipu_studio_ws") : "memories");
+    state.activeWorkspace = initialWs;
+    document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.ws === initialWs));
+    document.querySelectorAll(".workspace").forEach((sec) => sec.classList.toggle("active", sec.id === `ws-${initialWs}`));
+  }
+
+  function switchWorkspace(ws, opts = {}) {
+    if (!VALID_WORKSPACES.has(ws)) ws = "memories";
     state.activeWorkspace = ws;
+    localStorage.setItem("quipu_studio_ws", ws);
+    const targetHash = "#" + hashForWorkspace(ws);
+    if (opts.updateHash !== false && window.location.hash !== targetHash) {
+      history.pushState(null, "", targetHash);
+    }
     document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.ws === ws));
     document.querySelectorAll(".workspace").forEach((sec) => sec.classList.toggle("active", sec.id === `ws-${ws}`));
     if (ws === "memories") {
@@ -2119,6 +2161,13 @@
       loadObservability();
     }
   }
+
+  window.addEventListener("hashchange", () => {
+    const fromHash = parseWorkspaceFromHash(window.location.hash);
+    if (fromHash && fromHash !== state.activeWorkspace) {
+      switchWorkspace(fromHash, { updateHash: false });
+    }
+  });
 
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchWorkspace(btn.dataset.ws));
@@ -4575,6 +4624,20 @@
     return e.edgeType === f;
   }
 
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  function hashEdgePhase(key) {
+    let h = 2166136261;
+    const s = String(key || "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0);
+  }
+
   function drawGraph(now = 0) {
     const stage = $("canvasStage");
     if (!stage || state.activeWorkspace !== "graph") return;
@@ -4584,18 +4647,39 @@
     const isDark = document.documentElement.getAttribute("data-theme") === "dark";
     const zoom = state.camera.zoom;
     const isCards = state.graphNodeStyle === "cards";
-    const showFullCardText = isCards && zoom >= 0.54;
+
+    // Damped fractional world stroke unit: screen thickness scales gently as zoom^0.44
+    // (0.68px crisp retina hairline at 25% zoom, 1.0px at 100%, 1.48px at 240%)
+    const strokeUnit = 1 / Math.pow(zoom, 0.56);
+
+    // Continuous multi-band semantic zoom alpha weights (zero sudden cliff pops!)
+    const detailAlpha = clamp01((zoom - 0.60) / 0.16);
+    const badgeAlpha = clamp01((zoom - 0.40) / 0.14);
+    const innerTitleAlpha = clamp01((zoom - 0.29) / 0.11);
+    const landmarkAlpha = isCards ? clamp01((0.37 - zoom) / 0.10) : 1.0;
 
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Screen-space blueprint dot grid
-    const step = 32 * zoom;
-    if (step >= 11) {
-      ctx.fillStyle = isDark ? "rgba(151,169,190,0.11)" : "rgba(75,94,115,0.13)";
-      const offX = ((w / 2 - state.camera.x * zoom) % step + step) % step;
-      const offY = ((h / 2 - state.camera.y * zoom) % step + step) % step;
-      for (let gx = offX; gx < w; gx += step) {
-        for (let gy = offY; gy < h; gy += step) ctx.fillRect(gx - 0.7, gy - 0.7, 1.4, 1.4);
+    // 1. Multi-Octave Infinite Blueprint Dot Grid (minor 28px + major 140px octaves)
+    const minorStep = 28 * zoom;
+    const majorStep = 140 * zoom;
+    const minorAlpha = clamp01((minorStep - 9.5) / 13.5);
+    if (minorAlpha > 0.01) {
+      const baseA = (isDark ? 0.095 : 0.115) * minorAlpha;
+      ctx.fillStyle = isDark ? `rgba(151,169,190,${baseA.toFixed(3)})` : `rgba(75,94,115,${baseA.toFixed(3)})`;
+      const offX = ((w / 2 - state.camera.x * zoom) % minorStep + minorStep) % minorStep;
+      const offY = ((h / 2 - state.camera.y * zoom) % minorStep + minorStep) % minorStep;
+      for (let gx = offX; gx < w; gx += minorStep) {
+        for (let gy = offY; gy < h; gy += minorStep) ctx.fillRect(gx - 0.6, gy - 0.6, 1.25, 1.25);
+      }
+    }
+    if (majorStep >= 16) {
+      const majA = isDark ? 0.16 : 0.19;
+      ctx.fillStyle = isDark ? `rgba(151,169,190,${majA})` : `rgba(75,94,115,${majA})`;
+      const mOffX = ((w / 2 - state.camera.x * zoom) % majorStep + majorStep) % majorStep;
+      const mOffY = ((h / 2 - state.camera.y * zoom) % majorStep + majorStep) % majorStep;
+      for (let gx = mOffX; gx < w; gx += majorStep) {
+        for (let gy = mOffY; gy < h; gy += majorStep) ctx.fillRect(gx - 0.85, gy - 0.85, 1.7, 1.7);
       }
     }
 
@@ -4636,21 +4720,22 @@
     ctx.scale(zoom, zoom);
     ctx.translate(-state.camera.x, -state.camera.y);
 
-    // Optional Layered Swimlane Backdrops
+    // Optional Layered Swimlane Backdrops with zoom-adaptive readable headers
     if (state.graphLayout === "layered" && state.graphSwimlanes.length) {
+      const laneHeaderPx = Math.min(22, Math.max(11, 11.5 / Math.pow(zoom, 0.45)));
       state.graphSwimlanes.forEach((sl) => {
         roundRectPath(ctx, sl.x, sl.y, sl.w, sl.h, 16);
-        ctx.fillStyle = isDark ? "rgba(22, 30, 41, 0.48)" : "rgba(255, 255, 255, 0.52)";
+        ctx.fillStyle = isDark ? "rgba(22, 30, 41, 0.46)" : "rgba(255, 255, 255, 0.54)";
         ctx.fill();
         ctx.lineWidth = 1 / zoom;
         ctx.strokeStyle = isDark ? "rgba(148, 163, 184, 0.16)" : "rgba(100, 116, 139, 0.18)";
         ctx.stroke();
 
-        ctx.font = '700 11px "Geist Mono", ui-monospace, monospace';
+        ctx.font = `700 ${laneHeaderPx.toFixed(1)}px "Geist Mono", ui-monospace, monospace`;
         ctx.fillStyle = isDark ? "#94A3B8" : "#475569";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
-        ctx.fillText(sl.title, sl.x + 16, sl.y + 11);
+        ctx.fillText(sl.title, sl.x + 18, sl.y + 11);
       });
     }
 
@@ -4669,9 +4754,16 @@
       ctx.restore();
     }
 
-    // 3. Draw Curved Boundary-Clipped Bezier Edges
+    // 3. Draw Curved Boundary-Clipped Bezier Edges + Constant-Velocity Signal Pulses
+    const PULSE_SPEED = 74;    // Constant world-space velocity (px / sec) regardless of edge length!
+    const PULSE_SPACING = 230; // Constant world-space interval (px) between consecutive pulses
+    const ARC_STEPS = 22;
+    const sampleX = new Float64Array(ARC_STEPS + 1);
+    const sampleY = new Float64Array(ARC_STEPS + 1);
+    const cumDist = new Float64Array(ARC_STEPS + 1);
+
     const pendingEdgeBadges = [];
-    state.graphEdges.forEach((e, eIdx) => {
+    state.graphEdges.forEach((e) => {
       if (!edgeMatchesFilter(e)) return;
       const a = state.graphNodes.get(e.from);
       const b = state.graphNodes.get(e.to);
@@ -4698,11 +4790,11 @@
       const p0 = clipPointToGraphNodeBoundary(a, ctrlX, ctrlY, 1);
       const p3 = clipPointToGraphNodeBoundary(b, ctrlX, ctrlY, 3);
 
-      let strokeColor = isDark ? "rgba(148,163,184,0.28)" : "rgba(71,85,105,0.26)";
+      let strokeColor = isDark ? "rgba(148,163,184,0.26)" : "rgba(71,85,105,0.24)";
       if (e.edgeType === "SUPERSEDES") {
-        strokeColor = isActiveEdge ? "#F59E0B" : (activeQid || hasOverlay ? "rgba(245,158,11,0.18)" : "rgba(217,119,6,0.72)");
+        strokeColor = isActiveEdge ? "#F59E0B" : (activeQid || hasOverlay ? "rgba(245,158,11,0.16)" : "rgba(217,119,6,0.70)");
       } else if (e.edgeType === "MENTIONS") {
-        strokeColor = isActiveEdge ? "#14B8A6" : (activeQid || hasOverlay ? "rgba(20,184,166,0.12)" : "rgba(15,118,110,0.36)");
+        strokeColor = isActiveEdge ? "#14B8A6" : (activeQid || hasOverlay ? "rgba(20,184,166,0.12)" : "rgba(15,118,110,0.34)");
       } else if (isActiveEdge) {
         strokeColor = isDark ? "#60A5FA" : "#2563EB";
       } else if (activeQid || hasOverlay) {
@@ -4710,26 +4802,26 @@
       }
 
       ctx.save();
-      if (e.edgeType === "SUPERSEDES") ctx.setLineDash([6, 4]);
+      if (e.edgeType === "SUPERSEDES") ctx.setLineDash([6 * strokeUnit, 4 * strokeUnit]);
       ctx.beginPath();
       ctx.moveTo(p0.x, p0.y);
       ctx.quadraticCurveTo(ctrlX, ctrlY, p3.x, p3.y);
-      ctx.lineWidth = isActiveEdge ? 2.2 : 1.25;
+      ctx.lineWidth = (isActiveEdge ? 2.05 : 1.18) * strokeUnit;
       ctx.strokeStyle = strokeColor;
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Source port dot
+      // Source port micro-dot
       if (isActiveEdge || (!activeQid && !hasOverlay)) {
         ctx.beginPath();
-        ctx.arc(p0.x, p0.y, isActiveEdge ? 2.5 : 1.6, 0, Math.PI * 2);
+        ctx.arc(p0.x, p0.y, (isActiveEdge ? 2.3 : 1.5) * strokeUnit, 0, Math.PI * 2);
         ctx.fillStyle = strokeColor;
         ctx.fill();
       }
 
       // Tapered directional arrowhead at target perimeter
       const endAngle = Math.atan2(p3.y - ctrlY, p3.x - ctrlX);
-      const arrowLen = isActiveEdge ? 8.5 : 6.5;
+      const arrowLen = (isActiveEdge ? 8.2 : 6.2) * Math.pow(1 / zoom, 0.38);
       ctx.beginPath();
       ctx.moveTo(p3.x, p3.y);
       ctx.lineTo(p3.x - arrowLen * Math.cos(endAngle - 0.38), p3.y - arrowLen * Math.sin(endAngle - 0.38));
@@ -4739,29 +4831,66 @@
       ctx.fillStyle = strokeColor;
       ctx.fill();
 
-      // Animated signal pulse along active edges
+      // Arc-length parameterized constant-velocity pulses with smooth boundary fades!
       if (isActiveEdge) {
-        const u = ((now * 0.00075) + (eIdx * 0.23)) % 1;
-        const iu = 1 - u;
-        const px = iu * iu * p0.x + 2 * iu * u * ctrlX + u * u * p3.x;
-        const py = iu * iu * p0.y + 2 * iu * u * ctrlY + u * u * p3.y;
-        ctx.beginPath();
-        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-        ctx.fillStyle = e.edgeType === "SUPERSEDES" ? "#F59E0B" : (e.edgeType === "MENTIONS" ? "#14B8A6" : (isDark ? "#93C5FD" : "#2563EB"));
-        ctx.fill();
+        sampleX[0] = p0.x;
+        sampleY[0] = p0.y;
+        cumDist[0] = 0;
+        for (let sIdx = 1; sIdx <= ARC_STEPS; sIdx++) {
+          const u = sIdx / ARC_STEPS;
+          const iu = 1 - u;
+          const sx = iu * iu * p0.x + 2 * iu * u * ctrlX + u * u * p3.x;
+          const sy = iu * iu * p0.y + 2 * iu * u * ctrlY + u * u * p3.y;
+          sampleX[sIdx] = sx;
+          sampleY[sIdx] = sy;
+          cumDist[sIdx] = cumDist[sIdx - 1] + Math.hypot(sx - sampleX[sIdx - 1], sy - sampleY[sIdx - 1]);
+        }
+
+        const totalArc = cumDist[ARC_STEPS];
+        if (totalArc > 24) {
+          const phasePx = (hashEdgePhase(e.qid || `${e.from}|${e.to}|${e.edgeType}`) % 1000) * 0.001 * PULSE_SPACING;
+          const firstDist = ((now * 0.001 * PULSE_SPEED) + phasePx) % PULSE_SPACING;
+          const pulseColor = e.edgeType === "SUPERSEDES"
+            ? "#F59E0B"
+            : (e.edgeType === "MENTIONS" ? "#14B8A6" : (isDark ? "#93C5FD" : "#2563EB"));
+          let segCursor = 0;
+          ctx.fillStyle = pulseColor;
+
+          for (let d = firstDist; d < totalArc; d += PULSE_SPACING) {
+            while (segCursor < ARC_STEPS - 1 && cumDist[segCursor + 1] < d) segCursor++;
+            const segLen = Math.max(0.0001, cumDist[segCursor + 1] - cumDist[segCursor]);
+            const frac = (d - cumDist[segCursor]) / segLen;
+            const px = sampleX[segCursor] + (sampleX[segCursor + 1] - sampleX[segCursor]) * frac;
+            const py = sampleY[segCursor] + (sampleY[segCursor + 1] - sampleY[segCursor]) * frac;
+            const fade = Math.max(0, Math.min(1, d / 24, (totalArc - d) / 24));
+            if (fade > 0.03) {
+              ctx.globalAlpha = 0.22 * fade;
+              ctx.beginPath();
+              ctx.arc(px, py, 4.3 * strokeUnit, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.globalAlpha = 0.94 * fade;
+              ctx.beginPath();
+              ctx.arc(px, py, 2.15 * strokeUnit, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          ctx.globalAlpha = 1.0;
+        }
       }
       ctx.restore();
 
-      if (isActiveEdge || (e.edgeType === "SUPERSEDES" && !activeQid && !hasOverlay && zoom >= 0.65)) {
+      if ((isActiveEdge && zoom >= 0.36) || (e.edgeType === "SUPERSEDES" && !activeQid && !hasOverlay && zoom >= 0.68)) {
         const midX = 0.25 * p0.x + 0.5 * ctrlX + 0.25 * p3.x;
         const midY = 0.25 * p0.y + 0.5 * ctrlY + 0.25 * p3.y;
         pendingEdgeBadges.push({ text: e.edgeType, wx: midX, wy: midY, active: isActiveEdge });
       }
     });
 
-    // 4. Draw Nodes (Architectural 2-Line Memory Cards or Constellation Orbs)
+    // 4. Draw Nodes (Continuous Semantic Zoom Memory Cards or Constellation Orbs)
     const nowMs = Date.now();
     const screenCalloutCandidates = [];
+    const shadowScale = Math.max(0.22, Math.min(1.15, zoom));
 
     state.graphNodes.forEach((n) => {
       const visibleInTime = nodeVisibleAtCutoff(n);
@@ -4788,8 +4917,9 @@
         (hasOverlay && !inOverlay) ||
         (Boolean(searchTerm) && !matchesSearch);
 
+      const baseNodeAlpha = !visibleInTime ? 0.06 : (dimmed ? 0.17 : 1.0);
       ctx.save();
-      ctx.globalAlpha = !visibleInTime ? 0.06 : (dimmed ? 0.18 : 1.0);
+      ctx.globalAlpha = baseNodeAlpha;
 
       if (isCards) {
         const x = n.x - GRAPH_CARD_W / 2;
@@ -4797,95 +4927,135 @@
 
         // Selection / Q&A Overlay / Live Pulse Outer Halo
         if (isSel || isHov || inOverlay || isPulsing || (searchTerm && matchesSearch)) {
-          roundRectPath(ctx, x - 4, y - 4, GRAPH_CARD_W + 8, GRAPH_CARD_H + 8, 13);
+          const pad = 4 * strokeUnit;
+          roundRectPath(ctx, x - pad, y - pad, GRAPH_CARD_W + pad * 2, GRAPH_CARD_H + pad * 2, 13);
           ctx.fillStyle = isPulsing
             ? "rgba(34, 197, 94, 0.20)"
             : inOverlay
-              ? "rgba(37, 99, 235, 0.18)"
-              : (isDark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.14)");
+              ? "rgba(37, 99, 235, 0.17)"
+              : (isDark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.13)");
           ctx.fill();
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 1.9 * strokeUnit;
           ctx.strokeStyle = isPulsing ? "#22C55E" : (isSel || inOverlay ? "#2563EB" : th.stroke);
           ctx.stroke();
         }
 
-        // Crisp Card Surface + Elevation Shadow
+        // Crisp Card Surface + Zoom-Scaled Elevation Shadow
         ctx.save();
         if (!dimmed) {
-          ctx.shadowColor = isDark ? "rgba(0, 0, 0, 0.45)" : "rgba(15, 23, 42, 0.09)";
-          ctx.shadowBlur = isSel || isHov ? 18 : 10;
-          ctx.shadowOffsetY = isSel || isHov ? 5 : 2.5;
+          ctx.shadowColor = isDark ? "rgba(0, 0, 0, 0.44)" : "rgba(15, 23, 42, 0.085)";
+          ctx.shadowBlur = (isSel || isHov ? 18 : 10) * shadowScale;
+          ctx.shadowOffsetY = (isSel || isHov ? 4.5 : 2.2) * shadowScale;
         }
-        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10.5);
         ctx.fillStyle = isDark ? th.darkFill : th.fill;
         ctx.fill();
         ctx.restore();
 
-        // Card Border
-        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
-        ctx.lineWidth = isSel || isHov ? 1.9 : 1.15;
-        ctx.strokeStyle = isSel || isHov ? th.stroke : (isDark ? "rgba(148, 163, 184, 0.25)" : "rgba(100, 116, 139, 0.28)");
+        // Crisp Damped Card Border
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10.5);
+        ctx.lineWidth = (isSel || isHov ? 1.85 : 1.1) * strokeUnit;
+        ctx.strokeStyle = isSel || isHov
+          ? th.stroke
+          : (zoom < 0.42
+              ? th.stroke + (isDark ? "AA" : "88")
+              : (isDark ? "rgba(148, 163, 184, 0.25)" : "rgba(100, 116, 139, 0.28)"));
         ctx.stroke();
 
-        // Left Semantic Accent Stripe
+        // Left Semantic Accent Stripe (slightly wider proportionally at macro zoom so color reads clearly)
+        const stripeW = zoom < 0.45 ? 7.5 : 5;
         ctx.save();
-        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10.5);
         ctx.clip();
         ctx.fillStyle = th.stroke;
-        ctx.fillRect(x, y, 5, GRAPH_CARD_H);
+        ctx.fillRect(x, y, stripeW, GRAPH_CARD_H);
         ctx.restore();
 
-        if (showFullCardText) {
-          // Header Row: Semantic Type Pill + Right Status/Meta Tag
-          ctx.font = '700 9.5px "Geist Mono", ui-monospace, monospace';
+        // Top Semantic Badge Row (fades smoothly across zoom 0.40..0.54)
+        if (badgeAlpha > 0.02) {
+          ctx.save();
+          ctx.globalAlpha = baseNodeAlpha * badgeAlpha;
+          const badgeFontPx = zoom >= 0.85 ? 9.5 : Math.min(13, 9.5 / Math.pow(zoom, 0.28));
+          ctx.font = `700 ${badgeFontPx.toFixed(1)}px "Geist Mono", ui-monospace, monospace`;
           const badgeW = ctx.measureText(th.tag).width + 11;
-          roundRectPath(ctx, x + 13, y + 9, badgeW, 16, 4.5);
+          const badgeH = Math.max(15.5, badgeFontPx + 6);
+          roundRectPath(ctx, x + 13, y + 8.5, badgeW, badgeH, 4.5);
           ctx.fillStyle = isDark ? th.darkBadgeBg : th.badgeBg;
           ctx.fill();
           ctx.fillStyle = isDark ? th.darkBadgeInk : th.badgeInk;
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
-          ctx.fillText(th.tag, x + 18.5, y + 17.5);
+          ctx.fillText(th.tag, x + 18.5, y + 8.5 + badgeH / 2 + 0.3);
 
-          const rightTag = inOverlay
-            ? "Q&A HIT"
-            : (n.state === "superseded" ? "SUPERSEDED" : (n.state === "open" ? "OPEN" : `${n.degree || 0} link${(n.degree || 0) === 1 ? "" : "s"}`));
-          ctx.font = '500 9.5px "Geist Mono", ui-monospace, monospace';
-          ctx.fillStyle = inOverlay ? "#2563EB" : (n.state === "superseded" ? "#D97706" : (isDark ? "#94A3B8" : "#64748B"));
-          ctx.textAlign = "right";
-          ctx.fillText(rightTag, x + GRAPH_CARD_W - 11, y + 17.5);
+          if (detailAlpha > 0.02 || inOverlay || n.state === "superseded") {
+            ctx.globalAlpha = baseNodeAlpha * (inOverlay || n.state === "superseded" ? badgeAlpha : detailAlpha);
+            const rightTag = inOverlay
+              ? "Q&A HIT"
+              : (n.state === "superseded" ? "SUPERSEDED" : (n.state === "open" ? "OPEN" : `${n.degree || 0} link${(n.degree || 0) === 1 ? "" : "s"}`));
+            ctx.font = '500 9.5px "Geist Mono", ui-monospace, monospace';
+            ctx.fillStyle = inOverlay ? "#2563EB" : (n.state === "superseded" ? "#D97706" : (isDark ? "#94A3B8" : "#64748B"));
+            ctx.textAlign = "right";
+            ctx.fillText(rightTag, x + GRAPH_CARD_W - 11, y + 17);
+          }
+          ctx.restore();
+        }
 
-          // Primary 1- or 2-Line Crisp Title
+        // Primary Title Inside Card (counter-scales smoothly in meso zoom 0.30..0.85 so words stay legible!)
+        if (innerTitleAlpha > 0.02) {
+          ctx.save();
+          ctx.globalAlpha = baseNodeAlpha * innerTitleAlpha;
           ctx.textAlign = "left";
           ctx.textBaseline = "alphabetic";
-          ctx.fillStyle = isDark ? "#F1F5F9" : "#0F172A";
-          ctx.font = '600 12.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
-          const lines = wrapCanvasTwoLines(ctx, titleText, GRAPH_CARD_W - 26);
-          if (lines.length === 1) {
-            ctx.font = '650 13.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
-            ctx.fillText(truncateCanvasText(ctx, lines[0], GRAPH_CARD_W - 26), x + 13, y + 48);
-          } else {
-            ctx.fillText(lines[0], x + 13, y + 42);
-            ctx.fillText(lines[1], x + 13, y + 58);
-          }
+          ctx.fillStyle = isDark ? "#F8FAFC" : "#0F172A";
 
-          // Footer Metadata Line
+          const titleFontPx = zoom >= 0.88 ? 12.6 : Math.min(18.5, 12.6 / Math.pow(zoom, 0.44));
+          const lineStep = titleFontPx * 1.24;
+          const weight = zoom < 0.65 ? 650 : 600;
+          ctx.font = `${weight} ${titleFontPx.toFixed(1)}px "Geist", -apple-system, BlinkMacSystemFont, sans-serif`;
+          const padLeft = zoom < 0.45 ? 16 : 13;
+          const availW = GRAPH_CARD_W - padLeft - 12;
+          const lines = wrapCanvasTwoLines(ctx, titleText, availW);
+
+          // Optical vertical centering smoothly shifts as header/footer dissolve
+          const topShift = (1 - badgeAlpha) * -9 + (1 - detailAlpha) * 4;
+          if (lines.length === 1) {
+            const singlePx = Math.min(20, titleFontPx * 1.06);
+            ctx.font = `650 ${singlePx.toFixed(1)}px "Geist", -apple-system, BlinkMacSystemFont, sans-serif`;
+            ctx.fillText(truncateCanvasText(ctx, lines[0], availW), x + padLeft, y + 48 + topShift * 0.55);
+          } else {
+            ctx.fillText(lines[0], x + padLeft, y + 42 + topShift);
+            ctx.fillText(lines[1], x + padLeft, y + 42 + topShift + lineStep);
+          }
+          ctx.restore();
+        }
+
+        // Footer Metadata Line (only at comfortable close zoom >= 60%, fades smoothly)
+        if (detailAlpha > 0.02) {
+          ctx.save();
+          ctx.globalAlpha = baseNodeAlpha * detailAlpha;
           ctx.font = '400 10px "Geist Mono", ui-monospace, monospace';
           ctx.fillStyle = isDark ? "#94A3B8" : "#64748B";
-          ctx.fillText(truncateCanvasText(ctx, subText, GRAPH_CARD_W - 26), x + 13, y + 75);
-        } else if (visibleInTime && !dimmed) {
-          // Bird's-eye zoom (< 0.54): queue screen-space crisp pill callout for hubs/focus
-          const priority = (isSel ? 1000 : 0) + (isHov ? 900 : 0) + (inOverlay ? 700 : 0) +
-            ((searchTerm && matchesSearch) ? 600 : 0) +
-            (["Core", "CausalRule", "Mechanism", "Entity"].includes(n.label) ? 80 : 0) +
-            (n.degree || 0) * 8;
-          if (priority >= 24 || state.graphNodes.size <= 30) {
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(truncateCanvasText(ctx, subText, GRAPH_CARD_W - 26), x + 13, y + 75.5);
+          ctx.restore();
+        }
+
+        // Macro Galaxy Landmark Badges ONLY below 37% zoom for major hubs / focus nodes (cross-fades smoothly)
+        if (landmarkAlpha > 0.02 && visibleInTime && !dimmed) {
+          const isLandmarkHub = isSel || isHov || inOverlay || (searchTerm && matchesSearch) ||
+            n.label === "Core" || n.label === "CausalRule" || (n.label === "Entity" && (n.degree || 0) >= 3) ||
+            (n.degree || 0) >= 5;
+          if (isLandmarkHub) {
+            const priority = (isSel ? 1000 : 0) + (isHov ? 900 : 0) + (inOverlay ? 700 : 0) +
+              ((searchTerm && matchesSearch) ? 600 : 0) + (n.degree || 0) * 12;
             screenCalloutCandidates.push({
               sx: sp.x,
-              sy: sp.y + (GRAPH_CARD_H / 2) * zoom + 11,
+              sy: sp.y + (GRAPH_CARD_H / 2) * zoom + 10,
               text: titleText,
               stroke: th.stroke,
               priority,
+              alpha: landmarkAlpha,
               force: isSel || isHov,
             });
           }
@@ -4895,10 +5065,10 @@
         const r = orbRadius(n);
         if (isSel || isHov || inOverlay || isPulsing || (searchTerm && matchesSearch)) {
           ctx.beginPath();
-          ctx.arc(n.x, n.y, r + 6, 0, Math.PI * 2);
+          ctx.arc(n.x, n.y, r + 5.5 * strokeUnit, 0, Math.PI * 2);
           ctx.fillStyle = isDark ? "rgba(96,165,250,0.22)" : "rgba(37,99,235,0.18)";
           ctx.fill();
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 1.8 * strokeUnit;
           ctx.strokeStyle = isSel || inOverlay ? "#2563EB" : th.stroke;
           ctx.stroke();
         }
@@ -4907,27 +5077,32 @@
         ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
         ctx.fillStyle = th.stroke;
         ctx.fill();
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 1.8 * strokeUnit;
         ctx.strokeStyle = isDark ? "#0F172A" : "#FFFFFF";
         ctx.stroke();
 
-        ctx.font = '700 9.5px "Geist Mono", ui-monospace, monospace';
-        ctx.fillStyle = "#FFFFFF";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(th.tag.slice(0, 3), n.x, n.y + 0.5);
+        if (zoom >= 0.42) {
+          ctx.font = '700 9px "Geist Mono", ui-monospace, monospace';
+          ctx.fillStyle = "#FFFFFF";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(th.tag.slice(0, 3), n.x, n.y + 0.5);
+        }
 
         if (visibleInTime && !dimmed) {
           const priority = (isSel ? 1000 : 0) + (isHov ? 900 : 0) + (inOverlay ? 700 : 0) +
             ((searchTerm && matchesSearch) ? 600 : 0) + (n.degree || 0) * 10;
-          screenCalloutCandidates.push({
-            sx: sp.x,
-            sy: sp.y + r * zoom + 13,
-            text: titleText,
-            stroke: th.stroke,
-            priority,
-            force: isSel || isHov,
-          });
+          if (zoom >= 0.42 || priority >= 30 || state.graphNodes.size <= 28) {
+            screenCalloutCandidates.push({
+              sx: sp.x,
+              sy: sp.y + r * zoom + 12,
+              text: titleText,
+              stroke: th.stroke,
+              priority,
+              alpha: 1.0,
+              force: isSel || isHov,
+            });
+          }
         }
       }
       ctx.restore();
@@ -4935,11 +5110,9 @@
 
     ctx.restore(); // Exit World-Space Camera Transform
 
-    // 5. Screen-Space Collision-Free Pill Labels (Edge Badges & Orb/Bird's-Eye Node Callouts)
-    // Drawn at 1:1 screen DPR AFTER all lines & nodes so every visible word is >= 11px crisp and NEVER overlaps!
+    // 5. Screen-Space Collision-Free Frosted Pill Labels
     const placedBoxes = [];
-    if (showFullCardText) {
-      // Reserve visible card screen boxes so edge relationship pills never cover card text!
+    if (isCards && innerTitleAlpha > 0.15) {
       state.graphNodes.forEach((n) => {
         if (!nodeVisibleAtCutoff(n)) return;
         const sp = worldToScreen(n.x, n.y, w, h);
@@ -4959,14 +5132,15 @@
       return false;
     };
 
-    // Node screen-space callout pills (used in Orbs mode & bird's-eye zoom < 0.54)
+    // Node callout pills (Orbs mode & Macro Galaxy < 37% landmark hubs)
     screenCalloutCandidates.sort((a, b) => b.priority - a.priority);
-    ctx.font = '600 11.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
+    const pillFontPx = zoom < 0.40 ? 10.5 : 11.2;
+    ctx.font = `600 ${pillFontPx}px "Geist", -apple-system, BlinkMacSystemFont, sans-serif`;
     screenCalloutCandidates.forEach((c) => {
-      const cap = truncateCanvasText(ctx, c.text, 188);
+      const cap = truncateCanvasText(ctx, c.text, zoom < 0.40 ? 148 : 182);
       const tw = ctx.measureText(cap).width;
-      const bw = tw + 14;
-      const bh = 21;
+      const bw = tw + 20;
+      const bh = zoom < 0.40 ? 19 : 20.5;
       const bx = c.sx - bw / 2;
       const by = c.sy - bh / 2;
       if (bx < 6 || bx + bw > w - 6 || by < 44 || by + bh > h - 54) {
@@ -4975,17 +5149,26 @@
       if (!c.force && overlapsPlaced(bx, by, bw, bh, 6)) return;
       placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
 
-      roundRectPath(ctx, bx, by, bw, bh, 6);
-      ctx.fillStyle = isDark ? "rgba(20, 28, 39, 0.96)" : "rgba(255, 255, 255, 0.97)";
+      ctx.save();
+      ctx.globalAlpha = c.alpha ?? 1.0;
+      roundRectPath(ctx, bx, by, bw, bh, bh / 2);
+      ctx.fillStyle = isDark ? "rgba(18, 25, 36, 0.92)" : "rgba(255, 255, 255, 0.94)";
       ctx.fill();
-      ctx.lineWidth = c.force ? 1.5 : 1;
-      ctx.strokeStyle = c.force ? c.stroke : (isDark ? "rgba(148, 163, 184, 0.34)" : "rgba(100, 116, 139, 0.32)");
+      ctx.lineWidth = c.force ? 1.4 : 1;
+      ctx.strokeStyle = c.force ? c.stroke : (isDark ? "rgba(148, 163, 184, 0.30)" : "rgba(100, 116, 139, 0.28)");
       ctx.stroke();
 
+      // Tiny semantic color dot inside pill
+      ctx.beginPath();
+      ctx.arc(bx + 8.5, c.sy + 0.3, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = c.stroke;
+      ctx.fill();
+
       ctx.fillStyle = isDark ? "#F1F5F9" : "#0F172A";
-      ctx.textAlign = "center";
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText(cap, c.sx, c.sy + 0.5);
+      ctx.fillText(cap, bx + 15, c.sy + 0.5);
+      ctx.restore();
     });
 
     // Edge relationship pill badges
@@ -4994,14 +5177,14 @@
       const sp = worldToScreen(eb.wx, eb.wy, w, h);
       const tw = ctx.measureText(eb.text).width;
       const bw = tw + 12;
-      const bh = 17;
+      const bh = 16.5;
       const bx = sp.x - bw / 2;
       const by = sp.y - bh / 2;
       if (overlapsPlaced(bx, by, bw, bh, 3)) return;
       placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
 
-      roundRectPath(ctx, bx, by, bw, bh, 8.5);
-      ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.94)" : "rgba(255, 255, 255, 0.96)";
+      roundRectPath(ctx, bx, by, bw, bh, 8.25);
+      ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.93)" : "rgba(255, 255, 255, 0.95)";
       ctx.fill();
       ctx.lineWidth = 1;
       ctx.strokeStyle = eb.text === "SUPERSEDES"
@@ -5209,15 +5392,16 @@
     }
   });
 
-  // Cursor-anchored smooth wheel / pinch zoom!
+  // Cursor-anchored smooth wheel / pinch zoom with damped delta!
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const beforeWorld = screenToWorld(sx, sy, rect.width, rect.height);
-    const factor = Math.exp(-e.deltaY * 0.0014);
-    const nextZoom = Math.min(2.6, Math.max(0.22, state.camera.zoom * factor));
+    const clampedDelta = Math.max(-62, Math.min(62, e.deltaY));
+    const factor = Math.exp(-clampedDelta * 0.00145);
+    const nextZoom = Math.min(2.6, Math.max(0.20, state.camera.zoom * factor));
     state.camera.animating = false;
     state.camera.zoom = state.camera.targetZoom = nextZoom;
     state.camera.x = state.camera.targetX = beforeWorld.x - (sx - rect.width / 2) / nextZoom;
@@ -5227,7 +5411,7 @@
   }, { passive: false });
 
   function zoomByStep(mult) {
-    const nextZoom = Math.min(2.6, Math.max(0.22, state.camera.zoom * mult));
+    const nextZoom = Math.min(2.6, Math.max(0.20, state.camera.zoom * mult));
     state.camera.targetX = state.camera.x;
     state.camera.targetY = state.camera.y;
     state.camera.targetZoom = nextZoom;
@@ -5242,6 +5426,7 @@
   document.querySelectorAll("[data-gstyle]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.graphNodeStyle = btn.dataset.gstyle;
+      localStorage.setItem("quipu_studio_gstyle", state.graphNodeStyle);
       document.querySelectorAll("[data-gstyle]").forEach((b) => b.classList.toggle("active", b === btn));
       if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
     });
@@ -5249,10 +5434,12 @@
 
   $("graphLayoutSelect").addEventListener("change", (e) => {
     state.graphLayout = e.target.value;
+    localStorage.setItem("quipu_studio_glayout", state.graphLayout);
     if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
   });
   $("chkGraphRawTurns").addEventListener("change", (e) => {
     state.graphIncludeRawTurns = e.target.checked;
+    localStorage.setItem("quipu_studio_graw", state.graphIncludeRawTurns ? "1" : "0");
     if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
   });
   $("graphEdgeFilter").addEventListener("change", (e) => { state.edgeTypeFilter = e.target.value; scheduleGraphRender(); });
@@ -5985,7 +6172,11 @@
   (async () => {
     try {
       await refreshGlobalHeader();
-      await loadMemoriesWorkspace();
+      const targetHash = "#" + hashForWorkspace(state.activeWorkspace);
+      if (window.location.hash !== targetHash) {
+        history.replaceState(null, "", targetHash);
+      }
+      switchWorkspace(state.activeWorkspace, { updateHash: false });
       connectSse();
     } catch (err) {
       toast(`Startup error: ${err.message}`, true);
