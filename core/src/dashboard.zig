@@ -440,6 +440,12 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/snapshot")) {
             return try handleGetSnapshot(allocator, state, query);
         }
+        if (std.mem.eql(u8, path, "/api/memories")) {
+            return try handleGetMemories(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/observability")) {
+            return try handleGetObservability(allocator, state);
+        }
         if (std.mem.eql(u8, path, "/api/node")) {
             return try handleGetNode(allocator, state, query);
         }
@@ -459,7 +465,7 @@ pub fn handleHttpRequest(
             return try forwardRpc(allocator, state, "memory.retrieve", clean_body);
         }
         if (std.mem.eql(u8, path, "/api/answer")) {
-            return try forwardRpc(allocator, state, "memory.answer", clean_body);
+            return try handleAnswer(allocator, state, clean_body);
         }
         if (std.mem.eql(u8, path, "/api/search")) {
             return try forwardRpc(allocator, state, "memory.search", clean_body);
@@ -476,11 +482,17 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/remember")) {
             return try forwardRpc(allocator, state, "memory.remember", clean_body);
         }
+        if (std.mem.eql(u8, path, "/api/feedback")) {
+            return try forwardRpc(allocator, state, "memory.feedback", clean_body);
+        }
         if (std.mem.eql(u8, path, "/api/forget")) {
             return try forwardRpc(allocator, state, "memory.forget", clean_body);
         }
         if (std.mem.eql(u8, path, "/api/sleep")) {
             return try handleRunSleepCycle(allocator, state, clean_body);
+        }
+        if (std.mem.eql(u8, path, "/api/worker")) {
+            return try handleRunWorker(allocator, state, clean_body);
         }
         if (std.mem.eql(u8, path, "/api/core-consolidate")) {
             return try forwardRpc(allocator, state, "memory.core.consolidate", clean_body);
@@ -500,9 +512,131 @@ fn handleGetInfo(allocator: Allocator, state: *DashboardState) !HttpResponse {
         .readOnly = state.read_only,
         .backendMode = state.backendModeName(),
         .dbPath = state.db_path,
+        .dbFileSizeBytes = statDbFileSizeBytes(state.io, state.db_path),
         .health = health_val,
     });
     return .{ .body = body };
+}
+
+fn statDbFileSizeBytes(io: std.Io, db_path: []const u8) ?u64 {
+    if (db_path.len == 0 or std.mem.eql(u8, db_path, ":memory:")) return null;
+    const file = (if (std.fs.path.isAbsolute(db_path))
+        std.Io.Dir.openFileAbsolute(io, db_path, .{})
+    else
+        std.Io.Dir.cwd().openFile(io, db_path, .{})) catch return null;
+    defer file.close(io);
+    return file.length(io) catch null;
+}
+
+fn handleGetMemories(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const tenant_id = try parseQueryString(allocator, query, "tenantId");
+    const user_id = try parseQueryString(allocator, query, "userId");
+    const agent_id = try parseQueryString(allocator, query, "agentId");
+    const project_id = try parseQueryString(allocator, query, "projectId");
+    const category = try parseQueryString(allocator, query, "category");
+    const label = try parseQueryString(allocator, query, "label");
+    const privacy_class = try parseQueryString(allocator, query, "privacyClass");
+    const item_state = try parseQueryString(allocator, query, "state");
+    const search_q = try parseQueryString(allocator, query, "q");
+    const sort = try parseQueryString(allocator, query, "sort");
+    const offset = parseQueryU64(allocator, query, "offset") orelse 0;
+    const limit = parseQueryU64(allocator, query, "limit") orelse 100;
+
+    const params_json = try stringifyAlloc(allocator, .{
+        .scope = .{
+            .tenantId = nonEmptyOpt(tenant_id),
+            .userId = nonEmptyOpt(user_id),
+            .agentId = nonEmptyOpt(agent_id),
+            .projectId = nonEmptyOpt(project_id),
+        },
+        .category = nonEmptyOpt(category),
+        .label = nonEmptyOpt(label),
+        .privacyClass = nonEmptyOpt(privacy_class),
+        .state = nonEmptyOpt(item_state),
+        .q = nonEmptyOpt(search_q),
+        .sort = nonEmptyOpt(sort),
+        .offset = offset,
+        .limit = limit,
+    });
+    return forwardRpc(allocator, state, "memory.dashboard.memories", params_json);
+}
+
+fn handleGetObservability(allocator: Allocator, state: *DashboardState) !HttpResponse {
+    var obs_val = try callRpcResultValue(allocator, state, "memory.dashboard.observability", "{}");
+    const health_val = callRpcResultValue(allocator, state, "system.health", "{}") catch Value.null;
+    if (obs_val == .object) {
+        if (statDbFileSizeBytes(state.io, state.db_path)) |sz| {
+            try obs_val.object.put(allocator, "dbFileSizeBytes", .{ .integer = @intCast(sz) });
+        } else {
+            try obs_val.object.put(allocator, "dbFileSizeBytes", Value.null);
+        }
+        try obs_val.object.put(allocator, "dbPath", .{ .string = state.db_path });
+        try obs_val.object.put(allocator, "backendMode", .{ .string = state.backendModeName() });
+        try obs_val.object.put(allocator, "readOnly", .{ .bool = state.read_only });
+        try obs_val.object.put(allocator, "health", health_val);
+    }
+    return .{ .body = try stringifyAlloc(allocator, obs_val) };
+}
+
+fn handleAnswer(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSliceLeaky(Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed != .object) {
+        return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    }
+    var obj = parsed.object;
+    var opts: std.json.ObjectMap = if (obj.get("options")) |ov|
+        (if (ov == .object) ov.object else .empty)
+    else
+        .empty;
+    if (opts.get("fallbackDeterministic") == null) {
+        try opts.put(allocator, "fallbackDeterministic", .{ .bool = true });
+    }
+    if (opts.get("includeDebug") == null) {
+        try opts.put(allocator, "includeDebug", .{ .bool = true });
+    }
+    if (opts.get("includeEvidence") == null) {
+        try opts.put(allocator, "includeEvidence", .{ .bool = true });
+    }
+    if (state.read_only and opts.get("logRetrieval") == null) {
+        try opts.put(allocator, "logRetrieval", .{ .bool = false });
+    }
+    try obj.put(allocator, "options", .{ .object = opts });
+    const forced_json = try stringifyAlloc(allocator, Value{ .object = obj });
+    return forwardRpc(allocator, state, "memory.answer", forced_json);
+}
+
+fn handleRunWorker(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSliceLeaky(Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed != .object) {
+        return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    }
+    const worker = if (parsed.object.get("worker")) |wv|
+        (if (wv == .string) wv.string else "all")
+    else
+        "all";
+    if (std.mem.eql(u8, worker, "all")) {
+        return handleRunSleepCycle(allocator, state, body);
+    }
+    const rpc_method: []const u8 = if (std.mem.eql(u8, worker, "extract"))
+        "memory.extract.run"
+    else if (std.mem.eql(u8, worker, "entity_resolve"))
+        "memory.entityResolve.run"
+    else if (std.mem.eql(u8, worker, "consolidate"))
+        "memory.consolidate.run"
+    else if (std.mem.eql(u8, worker, "summaries"))
+        "memory.summaries.run"
+    else if (std.mem.eql(u8, worker, "patterns"))
+        "memory.patterns.run"
+    else if (std.mem.eql(u8, worker, "cognition"))
+        "memory.cognition.run"
+    else
+        return jsonError(allocator, 400, "Bad Request", "Unknown worker; expected extract, entity_resolve, consolidate, summaries, patterns, cognition, or all");
+    const params = if (std.mem.eql(u8, worker, "cognition")) "{}" else "{\"limit\":100}";
+    return forwardRpc(allocator, state, rpc_method, params);
 }
 
 fn handleGetSnapshot(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
@@ -774,9 +908,10 @@ test "Quipu Studio router serves UI, snapshot, retrieval lab, dry-run forget, ve
     const html_resp = try handleHttpRequest(arena, &state, "GET", "/", "");
     try std.testing.expectEqual(@as(u16, 200), html_resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "Quipu") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-memories") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-qa") != null);
     try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-graph") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-retrieve") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-beliefs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "ws-observability") != null);
 
     // 2. Remember an episode via /api/remember
     const rem_resp = try handleHttpRequest(
@@ -784,9 +919,37 @@ test "Quipu Studio router serves UI, snapshot, retrieval lab, dry-run forget, ve
         &state,
         "POST",
         "/api/remember",
-        "{\"scope\":{\"projectId\":\"repo:quipu\",\"userId\":\"u_ada\"},\"sessionId\":\"sess_01\",\"messages\":[{\"role\":\"user\",\"content\":\"We use Zig 0.16 and LatticeDB for agent memory.\"}]}",
+        "{\"scope\":{\"projectId\":\"repo:quipu\",\"userId\":\"u_ada\"},\"sessionId\":\"sess_01\",\"messages\":[{\"role\":\"user\",\"content\":\"For this repo, use Zig 0.16 and LatticeDB for agent memory.\"}],\"extract\":true}",
     );
     try std.testing.expectEqual(@as(u16, 200), rem_resp.status_code);
+
+    // 3. Memories catalog returns categorized memories and counts
+    const mem_resp = try handleHttpRequest(arena, &state, "GET", "/api/memories?projectId=repo%3Aquipu", "");
+    try std.testing.expectEqual(@as(u16, 200), mem_resp.status_code);
+    const mem_val = try std.json.parseFromSliceLeaky(Value, arena, mem_resp.body, .{});
+    try std.testing.expect(mem_val.object.get("totalMatching").?.integer >= 1);
+
+    // 4. Q&A (/api/answer) synthesizes a grounded answer and logs a retrievalId for /api/feedback
+    const ans_resp = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/answer",
+        "{\"query\":\"Which Zig version do we use?\",\"scope\":{\"projectId\":\"repo:quipu\"},\"budgetTokens\":1200}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), ans_resp.status_code);
+    const ans_val = try std.json.parseFromSliceLeaky(Value, arena, ans_resp.body, .{});
+    const ret_id = ans_val.object.get("retrievalId").?.string;
+    const fb_body = try std.fmt.allocPrint(arena, "{{\"retrievalId\":\"{s}\",\"rating\":\"helpful\"}}", .{ret_id});
+    const fb_resp = try handleHttpRequest(arena, &state, "POST", "/api/feedback", fb_body);
+    try std.testing.expectEqual(@as(u16, 200), fb_resp.status_code);
+
+    // 5. Observability endpoint aggregates counts, retrieval telemetry, and streams
+    const obs_resp = try handleHttpRequest(arena, &state, "GET", "/api/observability", "");
+    try std.testing.expectEqual(@as(u16, 200), obs_resp.status_code);
+    const obs_val = try std.json.parseFromSliceLeaky(Value, arena, obs_resp.body, .{});
+    try std.testing.expect(obs_val.object.get("counts").?.object.get("liveNodes").?.integer >= 1);
+    try std.testing.expect(obs_val.object.get("retrievalTelemetry").?.object.get("loggedCalls").?.integer >= 1);
 
     // 3. Snapshot returns nodes, scopes, and totals
     const snap_resp = try handleHttpRequest(arena, &state, "GET", "/api/snapshot?projectId=repo%3Aquipu", "");
