@@ -1,0 +1,3098 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Quipu Studio — Agentic Memory &amp; Cognition Workbench</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111923'/%3E%3Cpath d='M7 9h18M11 9v15M16 9v13M21 9v15' stroke='%2325968a' stroke-width='2.1' stroke-linecap='round'/%3E%3Ccircle cx='11' cy='15' r='2.5' fill='%234fd1c5'/%3E%3Ccircle cx='16' cy='18' r='2.5' fill='%235ca2ea'/%3E%3Ccircle cx='21' cy='14' r='2.5' fill='%234fd1c5'/%3E%3Ccircle cx='11' cy='21' r='2.1' fill='%2393c5fd'/%3E%3C/svg%3E" />
+<style>
+  :root,
+  [data-theme="light"] {
+    --bg-canvas: #F3F7FB;
+    --bg-ground: #F6F9FC;
+    --bg-panel: #FFFFFF;
+    --bg-well: #EDF3F9;
+    --bg-hover: #E3ECF6;
+    --bg-glass: rgba(255, 255, 255, 0.90);
+    --ink-primary: #121A24;
+    --ink-secondary: #485B70;
+    --ink-muted: #788CA3;
+    --line: #DAE5F1;
+    --line-strong: #BFD0E3;
+    --accent: #0F766E;
+    --accent-brand: #138A80;
+    --accent-hover: #0B5E58;
+    --accent-soft: #E6F6F4;
+    --accent-ring: rgba(19, 138, 128, 0.22);
+    --cobalt: #2E75C7;
+    --cobalt-soft: #EAF3FE;
+    --ok: #1C7C54;
+    --ok-soft: #E5F6EE;
+    --warn: #B4680E;
+    --warn-soft: #FEF3E1;
+    --danger: #C53030;
+    --danger-soft: #FEEBEB;
+    --canvas-dot: rgba(72, 91, 112, 0.14);
+    --canvas-edge: rgba(72, 91, 112, 0.34);
+    --canvas-edge-dim: rgba(72, 91, 112, 0.08);
+    --shadow-sm: 0 1px 2px rgba(18, 26, 36, 0.05);
+    --shadow-float: 0 8px 24px rgba(18, 26, 36, 0.08);
+    --shadow-modal: 0 22px 48px rgba(15, 23, 42, 0.16);
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 11px;
+  }
+
+  [data-theme="dark"] {
+    --bg-canvas: #0B1017;
+    --bg-ground: #0E141D;
+    --bg-panel: #131B27;
+    --bg-well: #192434;
+    --bg-hover: #213046;
+    --bg-glass: rgba(19, 27, 39, 0.90);
+    --ink-primary: #ECF2F8;
+    --ink-secondary: #96A9BF;
+    --ink-muted: #5F738B;
+    --line: #213045;
+    --line-strong: #2E425E;
+    --accent: #2BB5A8;
+    --accent-brand: #38C6B9;
+    --accent-hover: #53D6CA;
+    --accent-soft: rgba(43, 181, 168, 0.15);
+    --accent-ring: rgba(43, 181, 168, 0.28);
+    --cobalt: #5CA2EA;
+    --cobalt-soft: rgba(92, 162, 234, 0.16);
+    --ok: #38B27B;
+    --ok-soft: rgba(56, 178, 123, 0.15);
+    --warn: #E59A38;
+    --warn-soft: rgba(229, 154, 56, 0.16);
+    --danger: #F06060;
+    --danger-soft: rgba(240, 96, 96, 0.16);
+    --canvas-dot: rgba(150, 169, 191, 0.11);
+    --canvas-edge: rgba(150, 169, 191, 0.34);
+    --canvas-edge-dim: rgba(150, 169, 191, 0.07);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --shadow-float: 0 10px 26px rgba(0, 0, 0, 0.42);
+    --shadow-modal: 0 24px 56px rgba(0, 0, 0, 0.62);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    min-height: 100dvh;
+    overflow: hidden;
+    background: var(--bg-ground);
+    color: var(--ink-primary);
+    font-family: "Geist", "Satoshi", "Cabinet Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono {
+    font-family: "Geist Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button, input, select, textarea { font: inherit; color: inherit; }
+
+  .ico {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  /* ── Top Masthead ───────────────────────────────────────────── */
+  .masthead {
+    height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--line);
+    gap: 12px;
+    user-select: none;
+  }
+
+  .brand-cluster {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .brand-logo {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: var(--ink-primary);
+    white-space: nowrap;
+  }
+
+  .brand-logo .accent-word { color: var(--accent-brand); }
+
+  .studio-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-secondary);
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+
+  .db-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .status-badge.live { background: var(--ok-soft); color: var(--ok); }
+  .status-badge.ro { background: var(--warn-soft); color: var(--warn); }
+  .status-badge.bad { background: var(--danger-soft); color: var(--danger); }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .status-badge.live .status-dot { animation: pulseDot 2.4s infinite ease-in-out; }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.42; transform: scale(0.84); }
+  }
+
+  /* ── Navigation Tabs ────────────────────────────────────────── */
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .nav-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    white-space: nowrap;
+  }
+  .nav-tab:hover { color: var(--ink-primary); }
+  .nav-tab.active {
+    background: var(--bg-panel);
+    color: var(--ink-primary);
+    border-color: var(--line);
+    box-shadow: var(--shadow-sm);
+    font-weight: 600;
+  }
+
+  .kbd-hint {
+    font-size: 10px;
+    color: var(--ink-muted);
+    padding: 0 4.5px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--bg-ground);
+    line-height: 1.45;
+  }
+
+  /* ── Telemetry & Controls ───────────────────────────────────── */
+  .telemetry-cluster { display: flex; align-items: center; gap: 8px; }
+  .metric-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-right: 10px;
+    border-right: 1px solid var(--line);
+  }
+  .metric-item { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.12; }
+  .metric-label {
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+  }
+  .metric-val { font-size: 12px; font-weight: 600; color: var(--ink-primary); }
+
+  @media (max-width: 1260px) { .metric-group { display: none; } }
+  @media (max-width: 980px) { .db-pill, .kbd-hint { display: none; } }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--ink-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #FFFFFF; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-danger { color: var(--danger); }
+  .btn-danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
+  .btn-sm { height: 26px; padding: 0 8.5px; font-size: 11.5px; }
+  .btn-icon { width: 28px; padding: 0; }
+
+  .seg-group {
+    display: inline-flex;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 1px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg-btn:hover { color: var(--ink-primary); }
+  .seg-btn.active {
+    background: var(--bg-panel);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .input, .select, .textarea {
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--ink-primary);
+    padding: 5px 9px;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .input:focus, .select:focus, .textarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-ring);
+  }
+
+  .section-eyebrow {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+  }
+
+  /* ── App Body & Workspaces ──────────────────────────────────── */
+  .app-body {
+    height: calc(100dvh - 52px);
+    width: 100%;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .workspace {
+    display: none;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+  .workspace.active { display: flex; }
+
+  /* ── Workspace 1: Graph & Provenance Canvas ─────────────────── */
+  .workbench-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100%;
+    position: relative;
+  }
+
+  .canvas-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+
+  #graphCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  #graphCanvas:active { cursor: grabbing; }
+
+  .canvas-top-left {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    right: 330px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .canvas-top-left > * { pointer-events: auto; }
+
+  .canvas-search-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 0 9px;
+    height: 28px;
+    box-shadow: var(--shadow-sm);
+  }
+  .canvas-search-box input {
+    border: none;
+    background: transparent;
+    outline: none;
+    font-size: 12px;
+    width: 145px;
+  }
+
+  .legend-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 120ms ease, transform 80ms ease;
+  }
+  .legend-chip:hover { border-color: var(--accent); }
+  .legend-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .legend-dot { width: 7px; height: 7px; border-radius: 50%; }
+
+  .canvas-top-right {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .canvas-overlay-banner {
+    position: absolute;
+    top: 48px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 12px;
+    background: var(--bg-panel);
+    border: 1px solid var(--accent);
+    border-radius: 999px;
+    box-shadow: var(--shadow-float);
+    font-size: 11.5px;
+  }
+  .canvas-overlay-banner.danger { border-color: var(--danger); color: var(--danger); }
+  .hidden { display: none !important; }
+
+  .canvas-toolbar {
+    position: absolute;
+    bottom: 14px;
+    left: 14px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(8px);
+    padding: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-float);
+  }
+
+  .minimap-card {
+    position: absolute;
+    bottom: 14px;
+    right: 14px;
+    width: 164px;
+    height: 104px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+    cursor: crosshair;
+  }
+  #minimapCanvas { width: 100%; height: 100%; display: block; }
+
+  .canvas-empty {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+  .canvas-empty-card {
+    pointer-events: auto;
+    max-width: 430px;
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    padding: 24px 26px;
+    box-shadow: var(--shadow-float);
+  }
+
+  /* ── Slide-In Provenance & Blast-Radius Inspector ───────────── */
+  .inspector-drawer {
+    width: 380px;
+    height: 100%;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  @media (max-width: 920px) {
+    .inspector-drawer {
+      position: absolute;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      z-index: 25;
+      width: min(380px, 92vw);
+      box-shadow: var(--shadow-modal);
+    }
+  }
+  .drawer-header {
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-well);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .drawer-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    background: var(--bg-well);
+    color: var(--ink-secondary);
+  }
+  .pill.current, .pill.open { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .pill.superseded, .pill.falsified { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .pill.deleted, .pill.secret { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .pill.cognition { background: var(--cobalt-soft); color: var(--cobalt); border-color: transparent; }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+  .prov-card {
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg-ground);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    cursor: pointer;
+    transition: border-color 120ms ease;
+  }
+  .prov-card:hover { border-color: var(--accent); }
+
+  /* ── Workspace 2: Retrieval & Thinking Lab ──────────────────── */
+  .split-layout {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 360px 1fr;
+    overflow: hidden;
+  }
+  @media (max-width: 940px) { .split-layout { grid-template-columns: 1fr; overflow-y: auto; } }
+
+  .sidebar-form {
+    background: var(--bg-panel);
+    border-right: 1px solid var(--line);
+    padding: 18px 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  .panel-heading { font-size: 20px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
+  .panel-sub { font-size: 12.5px; color: var(--ink-secondary); margin-top: 3px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field-label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--ink-secondary);
+  }
+  .field-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .check-row { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+
+  .lab-results {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-ground);
+  }
+  .budget-strip {
+    padding: 11px 18px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .meter-track {
+    width: 200px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+  .meter-fill { height: 100%; background: var(--accent); transition: width 180ms ease; }
+  .meter-fill.over { background: var(--danger); }
+
+  .lab-panes {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.08fr 1fr;
+    min-height: 0;
+  }
+  @media (max-width: 1100px) { .lab-panes { grid-template-columns: 1fr; } }
+
+  .lab-col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--line);
+    background: var(--bg-panel);
+  }
+  .lab-col:last-child { border-right: none; }
+  .col-bar {
+    height: 36px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bg-well);
+    border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
+  }
+  .scroll-area { flex: 1; overflow: auto; }
+
+  .retr-item {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    cursor: pointer;
+    transition: background 120ms ease;
+  }
+  .retr-item:hover { background: var(--bg-ground); }
+
+  .score-bar-wrap {
+    width: 72px;
+    height: 5px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg-well);
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .score-bar-fill { height: 100%; background: var(--accent); }
+
+  .prompt-preview {
+    padding: 14px 16px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 11.8px;
+    line-height: 1.58;
+    color: var(--ink-primary);
+  }
+
+  .answer-banner {
+    margin: 12px 16px 0;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  /* ── Workspaces 3, 4, 5: Scrollable Asymmetric Grids ────────── */
+  .page-scroll {
+    width: 100%;
+    height: 100%;
+    overflow-y: auto;
+    padding: 22px 26px;
+  }
+  .page-max {
+    max-width: 1360px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding-bottom: 13px;
+    border-bottom: 1px solid var(--line);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .asymmetric-2 {
+    display: grid;
+    grid-template-columns: 1.32fr 1fr;
+    gap: 16px;
+  }
+  .split-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 1000px) {
+    .asymmetric-2, .split-2 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--bg-panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 10px 15px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-well);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-body {
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .slot-chain {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 11px 13px;
+    background: var(--bg-ground);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .slot-claim-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--line);
+    font-size: 12px;
+  }
+  .slot-claim-row:first-of-type { border-top: none; padding-top: 0; }
+
+  .session-card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    overflow: hidden;
+  }
+  .session-head {
+    padding: 11px 15px;
+    background: var(--bg-well);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .turn-row {
+    padding: 9px 15px;
+    border-bottom: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: 92px 1fr auto;
+    gap: 10px;
+    font-size: 12.3px;
+  }
+  .turn-row:last-child { border-bottom: none; }
+
+  .verify-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }
+  .verify-tile {
+    padding: 11px 13px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg-ground);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .spec-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1px;
+    background: var(--line);
+  }
+  .spec-cell {
+    background: var(--bg-panel);
+    padding: 10px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  table.clean-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  table.clean-table th, table.clean-table td {
+    padding: 8px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--line);
+  }
+  table.clean-table th {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-muted);
+    background: var(--bg-ground);
+  }
+
+  /* ── Modals & Toasts ────────────────────────────────────────── */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(11, 16, 24, 0.50);
+    backdrop-filter: blur(3px);
+    display: grid;
+    place-items: start center;
+    padding-top: 10vh;
+    z-index: 50;
+  }
+  .palette-box {
+    width: min(560px, 92vw);
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+    overflow: hidden;
+  }
+  .palette-input-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 15px;
+    border-bottom: 1px solid var(--line);
+  }
+  #paletteInput {
+    flex: 1;
+    border: none;
+    background: transparent;
+    font-size: 14px;
+    outline: none;
+  }
+  .palette-list { max-height: 340px; overflow-y: auto; }
+  .palette-item {
+    padding: 10px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    border-bottom: 1px solid var(--line);
+  }
+  .palette-item:hover, .palette-item.selected { background: var(--accent-soft); }
+  .palette-cat { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-muted); }
+
+  .toast-stack {
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 60;
+  }
+  .toast {
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
+    background: var(--ink-primary);
+    color: var(--bg-panel);
+    box-shadow: var(--shadow-float);
+    font-size: 12px;
+    max-width: 380px;
+  }
+  .toast.error { background: var(--danger); color: #FFFFFF; }
+</style>
+</head>
+<body>
+
+  <!-- ── Top Masthead ───────────────────────────────────────────── -->
+  <header class="masthead">
+    <div class="brand-cluster">
+      <div class="brand-logo" title="Quipu Local-First Agentic Memory &amp; Cognition Workbench">
+        <svg width="24" height="24" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="6" fill="var(--accent-soft)" stroke="var(--line-strong)"/>
+          <path d="M6.5 8.5h15M10 8.5v13M14 8.5v11M18 8.5v13" stroke="var(--accent-brand)" stroke-width="1.7" stroke-linecap="round"/>
+          <circle cx="10" cy="13.5" r="2.1" fill="var(--accent-brand)"/>
+          <circle cx="14" cy="16.5" r="2.1" fill="var(--cobalt)"/>
+          <circle cx="18" cy="12.5" r="2.1" fill="var(--accent-brand)"/>
+          <circle cx="10" cy="18.5" r="1.7" fill="var(--cobalt)"/>
+        </svg>
+        <span>Qui<span class="accent-word">pu</span></span>
+        <span class="studio-tag mono">Studio</span>
+      </div>
+
+      <span id="dbPathBadge" class="db-pill mono" title="Active Memory Store">loading...</span>
+      <span id="modeBadge" class="status-badge live">
+        <span class="status-dot"></span>
+        <span id="modeBadgeText">LIVE</span>
+      </span>
+
+      <select id="globalScopeSelect" class="select btn-sm mono" style="max-width:210px" title="Filter active memory scope">
+        <option value="">All Scopes</option>
+      </select>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Workspaces">
+      <button class="nav-tab active" data-ws="graph">
+        <span>Memory Graph</span>
+        <span class="kbd-hint mono">1</span>
+      </button>
+      <button class="nav-tab" data-ws="retrieve">
+        <span>Retrieval Lab</span>
+        <span class="kbd-hint mono">2</span>
+      </button>
+      <button class="nav-tab" data-ws="beliefs">
+        <span>Beliefs &amp; Frontier</span>
+        <span class="kbd-hint mono">3</span>
+      </button>
+      <button class="nav-tab" data-ws="timeline">
+        <span>Timeline</span>
+        <span class="kbd-hint mono">4</span>
+      </button>
+      <button class="nav-tab" data-ws="verify">
+        <span>Sleep &amp; Verify</span>
+        <span class="kbd-hint mono">5</span>
+      </button>
+    </nav>
+
+    <div class="telemetry-cluster">
+      <div class="metric-group mono">
+        <div class="metric-item">
+          <span class="metric-label">Nodes</span>
+          <span id="statNodes" class="metric-val">0</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Edges</span>
+          <span id="statEdges" class="metric-val">0</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Beliefs</span>
+          <span id="statBeliefs" class="metric-val">0</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Cognition</span>
+          <span id="statCognition" class="metric-val">0</span>
+        </div>
+      </div>
+
+      <button id="btnQuickRemember" class="btn btn-sm write-only" title="Remember New Episode">
+        <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+        <span>Remember</span>
+      </button>
+
+      <button id="btnPalette" class="btn btn-sm" title="Command Palette (Cmd/Ctrl+K)">
+        <svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.4" y1="10.4" x2="13.8" y2="13.8"/></svg>
+        <span class="mono" style="font-size:11px">Cmd+K</span>
+      </button>
+
+      <button id="btnTheme" class="btn btn-sm btn-icon" title="Toggle Crisp Light / Midnight Dark">
+        <svg id="themeIcon" class="ico" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="3.4"/>
+          <line x1="8" y1="1.5" x2="8" y2="3"/><line x1="8" y1="13" x2="8" y2="14.5"/>
+          <line x1="1.5" y1="8" x2="3" y2="8"/><line x1="13" y1="8" x2="14.5" y2="8"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="app-body">
+
+    <!-- ═══════════════════════════════════════════════════════════
+         WORKSPACE 1: MEMORY & PROVENANCE GRAPH
+         ═══════════════════════════════════════════════════════════ -->
+    <section id="ws-graph" class="workspace active">
+      <div class="workbench-main">
+        <div class="canvas-stage" id="canvasStage">
+          <canvas id="graphCanvas"></canvas>
+
+          <div class="canvas-top-left">
+            <div class="canvas-search-box">
+              <svg class="ico" style="width:12.5px;height:12.5px;color:var(--ink-muted)" viewBox="0 0 16 16">
+                <circle cx="7" cy="7" r="4.5"/><line x1="10.4" y1="10.4" x2="13.8" y2="13.8"/>
+              </svg>
+              <input id="canvasFilterInput" placeholder="Highlight memory or qid..." autocomplete="off" />
+            </div>
+            <div id="canvasLegend" style="display:contents"></div>
+          </div>
+
+          <div class="canvas-top-right">
+            <div class="seg-group" id="layoutSegGroup" title="Memory Graph Layout">
+              <button class="seg-btn active" data-layout="tiers">Cognitive Tiers</button>
+              <button class="seg-btn" data-layout="force">Force</button>
+              <button class="seg-btn" data-layout="radial">Radial</button>
+            </div>
+            <div class="seg-group" id="styleSegGroup" title="Node Representation">
+              <button class="seg-btn active" data-nstyle="cards">Cards</button>
+              <button class="seg-btn" data-nstyle="orbs">Orbs</button>
+            </div>
+            <button id="btnToggleTombstones" class="btn btn-sm" style="height:25px;font-size:11px" title="Show or hide forgotten tombstones">
+              Tombstones: Off
+            </button>
+          </div>
+
+          <div id="overlayBanner" class="canvas-overlay-banner hidden">
+            <span id="overlayBannerText" class="mono">Overlay active</span>
+            <button id="btnClearOverlay" class="btn btn-sm" style="height:22px">Clear</button>
+          </div>
+
+          <div id="canvasEmpty" class="canvas-empty hidden">
+            <div class="canvas-empty-card">
+              <div style="font-size:19px;font-weight:700;letter-spacing:-0.02em;margin-bottom:6px">No Memories in Current View</div>
+              <p style="color:var(--ink-secondary);margin-bottom:15px">
+                This store currently holds zero visible memory nodes for the selected scope or label filter. Ingest an episode or clear active filters to inspect provenance.
+              </p>
+              <div style="display:flex;gap:8px">
+                <button id="btnEmptyRemember" class="btn btn-primary write-only">Remember Sample Episode</button>
+                <button id="btnResetGraphFilters" class="btn">Reset Filters</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="canvas-toolbar">
+            <button id="btnZoomIn" class="btn btn-sm btn-icon" title="Zoom In">+</button>
+            <button id="btnZoomOut" class="btn btn-sm btn-icon" title="Zoom Out">&minus;</button>
+            <button id="btnFitView" class="btn btn-sm" title="Fit Graph to Viewport">Fit View</button>
+            <button id="btnRelayout" class="btn btn-sm" title="Recompute Layout">Re-layout</button>
+            <button id="btnReloadGraph" class="btn btn-sm" title="Reload Full Memory Overview">Overview</button>
+          </div>
+
+          <div class="minimap-card" title="Viewport Radar (click to pan)">
+            <canvas id="minimapCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <aside id="inspectorDrawer" class="inspector-drawer hidden">
+        <div class="drawer-header">
+          <div style="min-width:0">
+            <div id="inspLayerEyebrow" class="section-eyebrow">Memory Inspector</div>
+            <div id="inspQidTitle" class="mono" style="font-size:13.5px;font-weight:700;word-break:break-all">q_msg_1</div>
+          </div>
+          <button id="btnCloseInspector" class="btn btn-sm btn-icon" title="Close Inspector">&times;</button>
+        </div>
+        <div id="inspectorContent" class="drawer-scroll"></div>
+      </aside>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════
+         WORKSPACE 2: RETRIEVAL & THINKING LAB
+         ═══════════════════════════════════════════════════════════ -->
+    <section id="ws-retrieve" class="workspace">
+      <div class="split-layout">
+        <div class="sidebar-form">
+          <div>
+            <h2 class="panel-heading">Retrieval &amp; Thinking Lab</h2>
+            <p class="panel-sub">Simulate <span class="mono">memory.retrieve</span> and <span class="mono">memory.answer</span> across bitemporal points in time and cognitive thinking modes.</p>
+          </div>
+
+          <div class="field">
+            <label class="field-label">
+              <span>Query / Prompt</span>
+              <select id="labStarterSelect" class="select" style="height:22px;padding:0 5px;font-size:10.5px">
+                <option value="">Templates...</option>
+                <option value="What are the active constraints and policies for this project?">Project constraints &amp; invariants</option>
+                <option value="Where did we leave off on our unresolved debugging hypotheses?">Resume open investigation</option>
+                <option value="Summarize what changed recently and what was superseded.">Recent belief revisions</option>
+              </select>
+            </label>
+            <textarea id="labQuery" class="textarea" rows="3" placeholder="Ask a question, pitch an architecture, or probe a specific fact..."></textarea>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label"><span>Retrieval Mode</span></label>
+              <select id="labMode" class="select">
+                <option value="hybrid">hybrid (BM25 + Vector)</option>
+                <option value="fts">fts (BM25 lexical)</option>
+                <option value="vector">vector (dense k-NN)</option>
+                <option value="graph">graph (entity + hop)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label"><span>Thinking Mode</span></label>
+              <select id="labThinkingMode" class="select">
+                <option value="auto">auto (intent-routed)</option>
+                <option value="convergent">convergent (focused)</option>
+                <option value="continuation">continuation (frontier)</option>
+                <option value="expansive">expansive (cross-MMR)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="field-label"><span>Project ID</span></label>
+              <input id="labProjectId" class="input mono" placeholder="inherit global" />
+            </div>
+            <div class="field">
+              <label class="field-label"><span>User ID</span></label>
+              <input id="labUserId" class="input mono" placeholder="inherit global" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label">
+              <span>Token Budget</span>
+              <span id="lblLabBudget" class="mono">1,500 tok</span>
+            </label>
+            <input id="labBudget" type="range" min="250" max="6000" step="50" value="1500" />
+          </div>
+
+          <div class="field">
+            <label class="field-label">
+              <span>Point-in-Time Travel (<span class="mono">time.validAt</span>)</span>
+              <button id="btnClearValidAt" type="button" class="btn btn-sm" style="height:19px;font-size:10px;padding:0 5px">Now</button>
+            </label>
+            <input id="labValidAt" class="input mono" placeholder="e.g. 2026-01-20T23:59:59Z (blank = current)" />
+          </div>
+
+          <label class="check-row">
+            <input id="labIncludeEvidence" type="checkbox" checked />
+            <span>Attach verbatim source evidence quotes</span>
+          </label>
+          <label class="check-row">
+            <input id="labFactKeys" type="checkbox" checked />
+            <span>Enable assertion <span class="mono">factKeys</span> expansion</span>
+          </label>
+          <label class="check-row">
+            <input id="labFactsSection" type="checkbox" checked />
+            <span>Render dated current &amp; superseded <span class="mono">&lt;facts&gt;</span></span>
+          </label>
+
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button id="btnRunRetrieve" class="btn btn-primary" style="flex:1;height:33px">Retrieve Context</button>
+            <button id="btnRunAnswer" class="btn" style="flex:1;height:33px">Ask Reader</button>
+          </div>
+          <button id="btnCompareModes" class="btn btn-sm" style="width:100%">
+            Compare Convergent vs Continuation vs Expansive
+          </button>
+        </div>
+
+        <div class="lab-results">
+          <div class="budget-strip">
+            <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+              <div>
+                <div class="section-eyebrow">Strict Rendered Token Budget</div>
+                <div id="labBudgetStats" class="mono" style="font-size:12.5px;font-weight:600">0 / 1,500 tokens</div>
+              </div>
+              <div class="meter-track">
+                <div id="labMeterFill" class="meter-fill" style="width:0%"></div>
+              </div>
+              <div id="labTraceBadges" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button id="btnProjectRetrieval" class="btn btn-sm" disabled>Project onto Graph</button>
+              <button id="btnCopyPrompt" class="btn btn-sm" disabled>Copy Prompt</button>
+            </div>
+          </div>
+
+          <div id="labAnswerBox" class="answer-banner hidden"></div>
+
+          <div class="lab-panes">
+            <div class="lab-col">
+              <div class="col-bar">
+                <span class="section-eyebrow">Selected Memory Items &amp; Provenance</span>
+                <span id="labItemCount" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 items</span>
+              </div>
+              <div id="labItemsList" class="scroll-area">
+                <div style="padding:20px;color:var(--ink-muted)">
+                  Enter a query and run <span class="mono">Retrieve Context</span> to inspect ranked cognitive rules, threads, beliefs, and raw episodes packed within your token budget.
+                </div>
+              </div>
+            </div>
+
+            <div class="lab-col">
+              <div class="col-bar">
+                <span class="section-eyebrow">Exact Rendered &lt;memory&gt; Prompt</span>
+                <span id="labPromptChars" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 chars</span>
+              </div>
+              <div class="scroll-area">
+                <pre id="labPromptOut" class="prompt-preview mono">No memory packet rendered yet.</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════
+         WORKSPACE 3: BELIEFS, EPISTEMIC FRONTIER & CORE
+         ═══════════════════════════════════════════════════════════ -->
+    <section id="ws-beliefs" class="workspace">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2 class="panel-heading">Beliefs, Epistemic Frontier &amp; Core Memory</h2>
+              <p class="panel-sub">Active hypotheses, de-lexicalized causal mechanisms, operational invariants, pinned core blocks, and bitemporal belief-revision chains.</p>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button id="btnCompileCore" class="btn write-only">Compile Core Summary</button>
+              <button id="btnRefreshBeliefs" class="btn">Refresh Ledger</button>
+            </div>
+          </div>
+
+          <div class="asymmetric-2">
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Epistemic Frontier (Open &amp; Falsified Hypotheses)</span>
+                <span id="cntHypotheses" class="mono" style="font-size:11px;color:var(--ink-secondary)">0</span>
+              </div>
+              <div id="hypothesesBody" class="card-body"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Pinned Core Memory Blocks</span>
+                <span id="cntCoreBlocks" class="mono" style="font-size:11px;color:var(--ink-secondary)">0</span>
+              </div>
+              <div id="coreBlocksBody" class="card-body"></div>
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Induced Mechanisms &amp; Operational Invariants</span>
+                <span id="cntMechanismsRules" class="mono" style="font-size:11px;color:var(--ink-secondary)">0</span>
+              </div>
+              <div id="mechanismsRulesBody" class="card-body" style="max-height:460px;overflow-y:auto"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Bitemporal Belief-Revision Ledger (Slot History)</span>
+                <span id="cntSlots" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 slots</span>
+              </div>
+              <div id="slotChainsBody" class="card-body" style="max-height:460px;overflow-y:auto"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════
+         WORKSPACE 4: EPISODIC TIMELINE & INGEST
+         ═══════════════════════════════════════════════════════════ -->
+    <section id="ws-timeline" class="workspace">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2 class="panel-heading">Episodic Session Timeline</h2>
+              <p class="panel-sub">Chronological raw conversations, observations, tool invocations, and background session summaries.</p>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button id="btnTimelineRemember" class="btn btn-primary write-only">Remember Episode</button>
+              <button id="btnRefreshTimeline" class="btn">Refresh Timeline</button>
+            </div>
+          </div>
+
+          <div id="timelineSessionsWrap" style="display:flex;flex-direction:column;gap:14px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════
+         WORKSPACE 5: SLEEP, VERIFICATION & LIVE STREAM
+         ═══════════════════════════════════════════════════════════ -->
+    <section id="ws-verify" class="workspace">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2 class="panel-heading">Cognitive Sleep, Formal Verification &amp; Live Stream</h2>
+              <p class="panel-sub">Background consolidation workers, zero-leak forgetting verification (<span class="mono">system.verify</span>), and real-time memory stream telemetry.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <span id="sseStatusBadge" class="status-badge live"><span class="status-dot"></span><span id="sseStatusText">SSE LIVE</span></span>
+              <button id="btnRunSleepCycle" class="btn btn-primary write-only">Run Sleep &amp; Cognition Pass</button>
+              <button id="btnRunVerify" class="btn">Run Formal Verify</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="section-eyebrow">Formal Invariant &amp; Forgetting Leak Auditor</span>
+              <span id="verifySummaryBadge" class="mono" style="font-size:11.5px;color:var(--ink-secondary)">Not run yet</span>
+            </div>
+            <div class="card-body">
+              <div id="verifyChecksGrid" class="verify-grid"></div>
+              <div id="verifyIssuesBox"></div>
+            </div>
+          </div>
+
+          <div class="asymmetric-2">
+            <div class="card" style="min-height:400px">
+              <div class="card-head">
+                <div style="display:flex;align-items:center;gap:10px">
+                  <span class="section-eyebrow">Live Memory Lifecycle Tape</span>
+                  <select id="streamFilter" class="select" style="height:24px;padding:0 6px;font-size:11px">
+                    <option value="">All Streams</option>
+                    <option value="raw_event">quipu.raw_event</option>
+                    <option value="fact.upserted">quipu.fact.upserted</option>
+                    <option value="forget">quipu.forget.*</option>
+                    <option value="retrieval">quipu.retrieval.logged</option>
+                  </select>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button id="btnPauseStream" class="btn btn-sm">Pause</button>
+                  <button id="btnClearStream" class="btn btn-sm">Clear</button>
+                </div>
+              </div>
+              <div id="streamTape" style="flex:1;max-height:450px;overflow-y:auto"></div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:16px">
+              <div class="card">
+                <div class="card-head">
+                  <span class="section-eyebrow">Background Job Queue</span>
+                </div>
+                <div id="jobsTableWrap"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="section-eyebrow">Runtime &amp; Storage Capabilities</span>
+                </div>
+                <div id="runtimeSpecs" class="spec-grid mono"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ── Command Palette (Cmd/Ctrl + K) ─────────────────────────── -->
+  <div id="paletteModal" class="modal-backdrop hidden">
+    <div class="palette-box">
+      <div class="palette-input-wrap">
+        <svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.4" y1="10.4" x2="13.8" y2="13.8"/></svg>
+        <input id="paletteInput" placeholder="Jump to q_..., :Label, workspace, verify, or sleep action..." autocomplete="off" />
+        <span class="kbd-hint mono">ESC</span>
+      </div>
+      <div id="paletteList" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- ── Remember Episode Modal ─────────────────────────────────── -->
+  <div id="rememberModal" class="modal-backdrop hidden">
+    <div class="palette-box" style="padding:18px;display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 style="font-size:17px;font-weight:700;letter-spacing:-0.02em">Remember New Episode</h3>
+        <button id="btnCloseRememberModal" class="btn btn-sm btn-icon">&times;</button>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label"><span>Project ID</span></label>
+          <input id="remProjectId" class="input mono" value="repo:quipu" />
+        </div>
+        <div class="field">
+          <label class="field-label"><span>User ID</span></label>
+          <input id="remUserId" class="input mono" value="u_local" />
+        </div>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label"><span>Session ID</span></label>
+          <input id="remSessionId" class="input mono" placeholder="sess_studio_01" />
+        </div>
+        <div class="field">
+          <label class="field-label"><span>Privacy Class</span></label>
+          <select id="remPrivacy" class="select">
+            <option value="normal">normal</option>
+            <option value="private">private (no cross-project)</option>
+            <option value="secret">secret</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label"><span>Speaker Role</span></label>
+          <select id="remRole" class="select">
+            <option value="user">user</option>
+            <option value="assistant">assistant</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label"><span>Extract Facts</span></label>
+          <select id="remExtract" class="select">
+            <option value="true">Queue extraction job</option>
+            <option value="false">Raw episode only</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label"><span>Message / Observation Content</span></label>
+        <textarea id="remContent" class="textarea" rows="4" placeholder="Record an engineering finding, user preference, or operational decision..."></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button id="btnCancelRemember" class="btn">Cancel</button>
+        <button id="btnSubmitRemember" class="btn btn-primary">Commit to Memory</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // Calibrated semantic themes matching LatticeDB Studio craft without AI purple/neon
+  const THEMES = {
+    cognition_mech: { stroke: "#2E75C7", lightFill: "#F1F7FF", lightBadge: "#DAE9FC", lightText: "#194C8A", darkFill: "#142338", darkBadge: "#1D3554", darkText: "#82C0FF" },
+    cognition_hyp:  { stroke: "#D98A2B", lightFill: "#FFFDF5", lightBadge: "#FCECC8", lightText: "#8A5009", darkFill: "#2A2012", darkBadge: "#3F2F16", darkText: "#FCD34D" },
+    cognition_rule: { stroke: "#0F766E", lightFill: "#EFFCFA", lightBadge: "#CCF3EE", lightText: "#0B5852", darkFill: "#102826", darkBadge: "#173C39", darkText: "#5EEAD4" },
+    belief:         { stroke: "#2F9E66", lightFill: "#F2FBF6", lightBadge: "#D8F3E4", lightText: "#16603B", darkFill: "#122920", darkBadge: "#1A3D2E", darkText: "#6EE7A8" },
+    summary:        { stroke: "#4F6D8E", lightFill: "#F4F7FA", lightBadge: "#E0E8F1", lightText: "#2F4761", darkFill: "#18222E", darkBadge: "#243345", darkText: "#A3BBD4" },
+    episode:        { stroke: "#64748B", lightFill: "#F8FAFC", lightBadge: "#E2E8F0", lightText: "#334155", darkFill: "#161E29", darkBadge: "#222E3E", darkText: "#CBD5E1" },
+    tombstone:      { stroke: "#C53030", lightFill: "#FFF5F5", lightBadge: "#FED7D7", lightText: "#9B2C2C", darkFill: "#2A1518", darkBadge: "#401C21", darkText: "#FCA5A5" },
+  };
+
+  function themeForNode(n) {
+    if (n.deleted) return THEMES.tombstone;
+    if (n.label === "Mechanism" || n.label === "Pattern") return THEMES.cognition_mech;
+    if (n.label === "Hypothesis") return THEMES.cognition_hyp;
+    if (n.label === "CausalRule") return THEMES.cognition_rule;
+    if (n.label === "Summary" || n.label === "Core") return THEMES.summary;
+    if (n.layer === "belief") return THEMES.belief;
+    return THEMES.episode;
+  }
+
+  const CARD_W = 214;
+  const CARD_H = 72;
+
+  const state = {
+    info: null,
+    snapshot: null,
+    readOnly: false,
+    activeWorkspace: "graph",
+    activeScope: { tenantId: "", userId: "", agentId: "", projectId: "" },
+    activeLabelFilter: "",
+    focusQid: "",
+    includeDeleted: false,
+    searchHighlight: "",
+
+    layoutMode: "tiers", // "tiers" | "force" | "radial"
+    nodeStyle: "cards",  // "cards" | "orbs"
+
+    nodes: new Map(), // qid -> graph node with x,y,vx,vy
+    edges: [],
+    selectedQid: null,
+    hoveredQid: null,
+    draggingQid: null,
+    isPanning: false,
+    panStartX: 0,
+    panStartY: 0,
+
+    overlay: null, // null | { kind: "retrieval" | "blast", qidSet: Set, label: string }
+
+    camX: 0,
+    camY: 0,
+    camZoom: 1.0,
+    simAlpha: 0,
+
+    lastRetrieval: null,
+    streamPaused: false,
+    streamEvents: [],
+    eventSource: null,
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function toast(msg, isError = false) {
+    const el = document.createElement("div");
+    el.className = "toast" + (isError ? " error" : "");
+    el.textContent = msg;
+    $("toastStack").appendChild(el);
+    setTimeout(() => el.remove(), 3600);
+  }
+
+  async function api(path, opts = {}) {
+    const init = {
+      method: opts.method || "GET",
+      headers: { "Accept": "application/json" },
+    };
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, init);
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function isDark() {
+    return document.documentElement.getAttribute("data-theme") === "dark";
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("quipu_studio_theme", theme);
+    $("themeIcon").innerHTML = theme === "dark"
+      ? '<path d="M13.2 10.4A5.5 5.5 0 0 1 5.6 2.8a5.5 5.5 0 1 0 7.6 7.6z"/>'
+      : '<circle cx="8" cy="8" r="3.4"/><line x1="8" y1="1.5" x2="8" y2="3"/><line x1="8" y1="13" x2="8" y2="14.5"/><line x1="1.5" y1="8" x2="3" y2="8"/><line x1="13" y1="8" x2="14.5" y2="8"/>';
+    requestAnimationFrame(drawGraph);
+  }
+
+  applyTheme(localStorage.getItem("quipu_studio_theme") || "light");
+  $("btnTheme").addEventListener("click", () => applyTheme(isDark() ? "light" : "dark"));
+
+  function scopeQueryParams(extra = {}) {
+    const qs = new URLSearchParams();
+    for (const k of ["tenantId", "userId", "agentId", "projectId"]) {
+      if (state.activeScope[k]) qs.set(k, state.activeScope[k]);
+    }
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return qs.toString();
+  }
+
+  function activeScopeObject(overrideProject = "", overrideUser = "") {
+    const sc = {};
+    if (state.activeScope.tenantId) sc.tenantId = state.activeScope.tenantId;
+    if (overrideUser || state.activeScope.userId) sc.userId = overrideUser || state.activeScope.userId;
+    if (state.activeScope.agentId) sc.agentId = state.activeScope.agentId;
+    if (overrideProject || state.activeScope.projectId) sc.projectId = overrideProject || state.activeScope.projectId;
+    return sc;
+  }
+
+  // ── Workspace Switching ────────────────────────────────────────
+  function switchWorkspace(ws) {
+    state.activeWorkspace = ws;
+    document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.ws === ws));
+    document.querySelectorAll(".workspace").forEach((el) => el.classList.toggle("active", el.id === `ws-${ws}`));
+    if (ws === "graph") {
+      resizeCanvas();
+      requestAnimationFrame(drawGraph);
+    } else if (ws === "beliefs") {
+      renderBeliefsWorkspace();
+      loadCoreBlocks();
+    } else if (ws === "timeline") {
+      renderTimelineWorkspace();
+    } else if (ws === "verify") {
+      renderJobsAndSpecs();
+    }
+  }
+
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchWorkspace(btn.dataset.ws));
+  });
+
+  // ── Load Info & Snapshot ───────────────────────────────────────
+  async function loadInfo() {
+    const info = await api("/api/info");
+    state.info = info;
+    state.readOnly = Boolean(info.readOnly);
+    $("dbPathBadge").textContent = info.dbPath || ":memory:";
+    $("dbPathBadge").title = `${info.dbPath || ":memory:"} (${info.backendMode})`;
+
+    const badge = $("modeBadge");
+    if (state.readOnly) {
+      badge.className = "status-badge ro";
+      $("modeBadgeText").textContent = "READ-ONLY";
+    } else {
+      badge.className = "status-badge live";
+      $("modeBadgeText").textContent = info.backendMode === "daemon_socket" ? "DAEMON LIVE" : "LIVE";
+    }
+
+    document.querySelectorAll(".write-only").forEach((el) => {
+      el.disabled = state.readOnly;
+    });
+  }
+
+  async function loadSnapshot(preserveCamera = false) {
+    const qs = scopeQueryParams({
+      label: state.activeLabelFilter,
+      focusQid: state.focusQid,
+      includeDeleted: state.includeDeleted ? "1" : "",
+      limit: 180,
+      hops: 2,
+    });
+    const snap = await api("/api/snapshot" + (qs ? "?" + qs : ""));
+    state.snapshot = snap;
+
+    const t = snap.totals || {};
+    $("statNodes").textContent = (t.nodes ?? 0).toLocaleString();
+    $("statEdges").textContent = (t.edges ?? 0).toLocaleString();
+    $("statBeliefs").textContent = ((t.activeFacts ?? 0) + (t.summaries ?? 0)).toLocaleString();
+    $("statCognition").textContent = ((t.mechanisms ?? 0) + (t.openHypotheses ?? 0) + (t.causalRules ?? 0) + (t.patterns ?? 0)).toLocaleString();
+
+    populateScopeDropdown(snap.scopes || []);
+    renderCanvasLegend(snap.labelCounts || []);
+    hydrateGraph(snap.nodes || [], snap.edges || [], preserveCamera);
+
+    if (state.activeWorkspace === "beliefs") {
+      renderBeliefsWorkspace();
+      loadCoreBlocks();
+    } else if (state.activeWorkspace === "timeline") {
+      renderTimelineWorkspace();
+    } else if (state.activeWorkspace === "verify") {
+      renderJobsAndSpecs();
+    }
+  }
+
+  function populateScopeDropdown(scopes) {
+    const sel = $("globalScopeSelect");
+    const prev = sel.value;
+    let html = '<option value="">All Scopes</option>';
+    scopes.forEach((sc, idx) => {
+      const val = JSON.stringify({
+        tenantId: sc.tenantId || "",
+        userId: sc.userId || "",
+        agentId: sc.agentId || "",
+        projectId: sc.projectId || "",
+      });
+      const parts = [];
+      if (sc.projectId) parts.push(sc.projectId);
+      if (sc.userId) parts.push(`@${sc.userId}`);
+      if (!parts.length && sc.tenantId) parts.push(sc.tenantId);
+      const label = `${parts.join(" · ") || `scope_${idx + 1}`} (${sc.count})`;
+      html += `<option value='${escapeHtml(val)}'>${escapeHtml(label)}</option>`;
+    });
+    sel.innerHTML = html;
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  $("globalScopeSelect").addEventListener("change", (e) => {
+    if (!e.target.value) {
+      state.activeScope = { tenantId: "", userId: "", agentId: "", projectId: "" };
+    } else {
+      try { state.activeScope = JSON.parse(e.target.value); } catch {}
+    }
+    state.focusQid = "";
+    loadSnapshot(false).catch((err) => toast(err.message, true));
+  });
+
+  function renderCanvasLegend(labelCounts) {
+    const wrap = $("canvasLegend");
+    let html = "";
+    if (state.focusQid) {
+      html += `<button class="legend-chip active" id="btnClearFocusChip">Focus: ${escapeHtml(state.focusQid)} &times;</button>`;
+    }
+    labelCounts.slice(0, 10).forEach((lc) => {
+      const dummyTheme = themeForNode({
+        label: lc.label,
+        layer: ["Mechanism", "Hypothesis", "CausalRule", "Pattern"].includes(lc.label)
+          ? "cognition"
+          : ["Fact", "Preference", "Procedure", "Assertion", "Core", "Summary", "Entity"].includes(lc.label)
+            ? "belief"
+            : "episode",
+      });
+      const active = state.activeLabelFilter === lc.label ? " active" : "";
+      html += `<button class="legend-chip${active}" data-lbl="${escapeHtml(lc.label)}">
+        <span class="legend-dot" style="background:${dummyTheme.stroke}"></span>
+        <span>${escapeHtml(lc.label)}</span>
+        <span class="mono" style="opacity:0.7">${lc.count}</span>
+      </button>`;
+    });
+    wrap.innerHTML = html;
+    const clearFocus = $("btnClearFocusChip");
+    if (clearFocus) {
+      clearFocus.addEventListener("click", () => {
+        state.focusQid = "";
+        loadSnapshot(false);
+      });
+    }
+    wrap.querySelectorAll("[data-lbl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const lbl = btn.dataset.lbl;
+        state.activeLabelFilter = state.activeLabelFilter === lbl ? "" : lbl;
+        state.focusQid = "";
+        loadSnapshot(false);
+      });
+    });
+  }
+
+  // ── Graph Layout & High-DPI Canvas Renderer ────────────────────
+  const canvas = $("graphCanvas");
+  const ctx = canvas.getContext("2d");
+  const miniCanvas = $("minimapCanvas");
+  const miniCtx = miniCanvas.getContext("2d");
+
+  function resizeCanvas() {
+    const stage = $("canvasStage");
+    if (!stage) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = stage.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const mrect = miniCanvas.getBoundingClientRect();
+    miniCanvas.width = Math.max(1, Math.floor(mrect.width * dpr));
+    miniCanvas.height = Math.max(1, Math.floor(mrect.height * dpr));
+    miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  window.addEventListener("resize", () => {
+    resizeCanvas();
+    requestAnimationFrame(drawGraph);
+  });
+
+  function hydrateGraph(rawNodes, rawEdges, preserveCamera) {
+    const prev = state.nodes;
+    state.nodes = new Map();
+    rawNodes.forEach((n) => {
+      const existing = prev.get(n.qid);
+      state.nodes.set(n.qid, {
+        ...n,
+        x: existing ? existing.x : (Math.random() - 0.5) * 600,
+        y: existing ? existing.y : (Math.random() - 0.5) * 400,
+        vx: 0,
+        vy: 0,
+      });
+    });
+    state.edges = rawEdges.filter((e) => state.nodes.has(e.from) && state.nodes.has(e.to));
+    $("canvasEmpty").classList.toggle("hidden", state.nodes.size > 0);
+
+    computeLayout();
+    if (!preserveCamera) fitGraphToViewport();
+    requestAnimationFrame(drawGraph);
+  }
+
+  function computeLayout() {
+    const list = [...state.nodes.values()];
+    if (!list.length) return;
+
+    if (state.layoutMode === "tiers") {
+      const tiers = { cognition: [], belief: [], episode: [], internal: [] };
+      list.forEach((n) => (tiers[n.layer] || tiers.episode).push(n));
+      const orderedBands = [
+        { items: tiers.cognition, yBase: -240 },
+        { items: tiers.belief, yBase: 0 },
+        { items: [...tiers.episode, ...tiers.internal], yBase: 250 },
+      ].filter((b) => b.items.length > 0);
+
+      const xStep = state.nodeStyle === "cards" ? 244 : 110;
+      const yRowStep = state.nodeStyle === "cards" ? 102 : 84;
+
+      orderedBands.forEach((band, bIdx) => {
+        const cols = Math.max(2, Math.min(8, Math.ceil(Math.sqrt(band.items.length * 1.8))));
+        band.items.forEach((n, idx) => {
+          const row = Math.floor(idx / cols);
+          const col = idx % cols;
+          const rowCount = Math.min(cols, band.items.length - row * cols);
+          n.x = (col - (rowCount - 1) / 2) * xStep;
+          n.y = (bIdx - (orderedBands.length - 1) / 2) * 260 + row * yRowStep;
+        });
+      });
+      state.simAlpha = 0;
+    } else if (state.layoutMode === "radial") {
+      const byHop = new Map();
+      list.forEach((n) => {
+        const h = n.layer === "cognition" && !state.focusQid ? 0 : n.layer === "belief" && !state.focusQid ? 1 : (n.hop ?? 2);
+        if (!byHop.has(h)) byHop.set(h, []);
+        byHop.get(h).push(n);
+      });
+      [...byHop.keys()].sort((a, b) => a - b).forEach((hop, ringIdx) => {
+        const ring = byHop.get(hop);
+        if (ringIdx === 0 && ring.length === 1) {
+          ring[0].x = 0;
+          ring[0].y = 0;
+          return;
+        }
+        const radius = Math.max(150, (ringIdx + 1) * 210);
+        ring.forEach((n, i) => {
+          const angle = (2 * Math.PI * i) / ring.length - Math.PI / 2;
+          n.x = Math.cos(angle) * radius;
+          n.y = Math.sin(angle) * radius;
+        });
+      });
+      state.simAlpha = 0;
+    } else {
+      // Force-directed layout: seed gently and run physics loop
+      list.forEach((n, i) => {
+        const angle = i * 2.39996;
+        const r = 75 * Math.sqrt(i + 1);
+        n.x = Math.cos(angle) * r;
+        n.y = Math.sin(angle) * r;
+        n.vx = 0;
+        n.vy = 0;
+      });
+      state.simAlpha = 1.0;
+      requestAnimationFrame(stepForceSimulation);
+    }
+  }
+
+  function stepForceSimulation() {
+    if (state.layoutMode !== "force" || state.simAlpha < 0.015) return;
+    const list = [...state.nodes.values()];
+    const repulse = state.nodeStyle === "cards" ? 28000 : 9000;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i], b = list[j];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        let d2 = dx * dx + dy * dy + 80;
+        const f = (repulse / d2) * state.simAlpha;
+        const dist = Math.sqrt(d2);
+        const fx = (dx / dist) * f, fy = (dy / dist) * f;
+        a.vx -= fx; a.vy -= fy;
+        b.vx += fx; b.vy += fy;
+      }
+    }
+    const idealLen = state.nodeStyle === "cards" ? 250 : 130;
+    state.edges.forEach((e) => {
+      const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
+      if (!a || !b) return;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const k = (dist - idealLen) * 0.035 * state.simAlpha;
+      const fx = (dx / dist) * k, fy = (dy / dist) * k;
+      a.vx += fx; a.vy += fy;
+      b.vx -= fx; b.vy -= fy;
+    });
+    list.forEach((n) => {
+      if (n.qid === state.draggingQid) return;
+      n.vx = (n.vx - n.x * 0.004 * state.simAlpha) * 0.78;
+      n.vy = (n.vy - n.y * 0.004 * state.simAlpha) * 0.78;
+      n.x += n.vx;
+      n.y += n.vy;
+    });
+    state.simAlpha *= 0.94;
+    drawGraph();
+    if (state.simAlpha >= 0.015) requestAnimationFrame(stepForceSimulation);
+  }
+
+  function fitGraphToViewport() {
+    const list = [...state.nodes.values()];
+    const rect = $("canvasStage").getBoundingClientRect();
+    if (!list.length || rect.width < 40) {
+      state.camX = 0; state.camY = 0; state.camZoom = 1;
+      return;
+    }
+    const padX = state.nodeStyle === "cards" ? CARD_W * 0.7 : 48;
+    const padY = state.nodeStyle === "cards" ? CARD_H * 0.9 : 48;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    list.forEach((n) => {
+      if (n.x - padX < minX) minX = n.x - padX;
+      if (n.x + padX > maxX) maxX = n.x + padX;
+      if (n.y - padY < minY) minY = n.y - padY;
+      if (n.y + padY > maxY) maxY = n.y + padY;
+    });
+    const spanW = Math.max(240, maxX - minX);
+    const spanH = Math.max(200, maxY - minY);
+    state.camX = (minX + maxX) / 2;
+    state.camY = (minY + maxY) / 2;
+    state.camZoom = Math.max(0.24, Math.min(1.25, Math.min((rect.width - 90) / spanW, (rect.height - 90) / spanH)));
+  }
+
+  function worldToScreen(wx, wy, vw, vh) {
+    return {
+      x: (wx - state.camX) * state.camZoom + vw / 2,
+      y: (wy - state.camY) * state.camZoom + vh / 2,
+    };
+  }
+
+  function screenToWorld(sx, sy, vw, vh) {
+    return {
+      x: (sx - vw / 2) / state.camZoom + state.camX,
+      y: (sy - vh / 2) / state.camZoom + state.camY,
+    };
+  }
+
+  function truncateCanvasText(c, str, maxW) {
+    const s = String(str || "");
+    if (c.measureText(s).width <= maxW) return s;
+    let lo = 0, hi = s.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (c.measureText(s.slice(0, mid) + "...").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return s.slice(0, Math.max(1, lo)) + "...";
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function nodeMatchesFilter(n) {
+    if (!state.searchHighlight) return true;
+    const q = state.searchHighlight.toLowerCase();
+    return (
+      n.qid.toLowerCase().includes(q) ||
+      n.label.toLowerCase().includes(q) ||
+      (n.title || "").toLowerCase().includes(q) ||
+      (n.text || "").toLowerCase().includes(q) ||
+      (n.slotKey || "").toLowerCase().includes(q)
+    );
+  }
+
+  function drawGraph() {
+    const rect = $("canvasStage").getBoundingClientRect();
+    const vw = rect.width, vh = rect.height;
+    if (vw <= 0 || vh <= 0) return;
+
+    ctx.clearRect(0, 0, vw, vh);
+    const dark = isDark();
+
+    ctx.save();
+    ctx.translate(vw / 2, vh / 2);
+    ctx.scale(state.camZoom, state.camZoom);
+    ctx.translate(-state.camX, -state.camY);
+
+    // Subtle cognitive tier guide rails in "tiers" mode
+    if (state.layoutMode === "tiers" && state.nodes.size > 0) {
+      ctx.save();
+      ctx.font = "600 10px 'Geist Mono', monospace";
+      ctx.fillStyle = dark ? "rgba(150,169,191,0.36)" : "rgba(72,91,112,0.42)";
+      const bands = [
+        { y: -310, label: "TIER 1 // COGNITIVE ABSTRACTIONS & FRONTIER" },
+        { y: -60,  label: "TIER 2 // BITEMPORAL BELIEFS, ENTITIES & SUMMARIES" },
+        { y: 195,  label: "TIER 3 // RAW SESSIONS, OBSERVATIONS & EPISODES" },
+      ];
+      bands.forEach((b) => {
+        ctx.fillText(b.label, -520, b.y);
+      });
+      ctx.restore();
+    }
+
+    // Edges
+    state.edges.forEach((e) => {
+      const a = state.nodes.get(e.from), b = state.nodes.get(e.to);
+      if (!a || !b) return;
+      const inOverlay = !state.overlay || (state.overlay.qidSet.has(a.qid) && state.overlay.qidSet.has(b.qid));
+      const connectedToSel = state.selectedQid && (a.qid === state.selectedQid || b.qid === state.selectedQid);
+      const isSpecial = e.edgeType === "ILLUMINATES" || e.edgeType === "SUPERSEDES";
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+
+      if (connectedToSel) {
+        ctx.strokeStyle = state.overlay?.kind === "blast" ? "#E04848" : (dark ? "#38C6B9" : "#0F766E");
+        ctx.lineWidth = 2.0 / Math.max(0.5, state.camZoom);
+      } else if (isSpecial && inOverlay) {
+        ctx.strokeStyle = e.edgeType === "ILLUMINATES" ? "#D98A2B" : "#2E75C7";
+        ctx.lineWidth = 1.6 / Math.max(0.5, state.camZoom);
+      } else {
+        ctx.strokeStyle = inOverlay
+          ? (dark ? "rgba(150,169,191,0.30)" : "rgba(72,91,112,0.28)")
+          : (dark ? "rgba(150,169,191,0.06)" : "rgba(72,91,112,0.07)");
+        ctx.lineWidth = 1.15 / Math.max(0.5, state.camZoom);
+      }
+      ctx.stroke();
+
+      if ((connectedToSel || isSpecial) && state.camZoom >= 0.48 && inOverlay) {
+        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+        ctx.font = "600 9.5px 'Geist Mono', monospace";
+        const tw = ctx.measureText(e.edgeType).width + 8;
+        ctx.fillStyle = dark ? "#131B27" : "#FFFFFF";
+        ctx.fillRect(mx - tw / 2, my - 7, tw, 14);
+        ctx.fillStyle = isSpecial ? (e.edgeType === "ILLUMINATES" ? "#D98A2B" : "#2E75C7") : (dark ? "#96A9BF" : "#485B70");
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(e.edgeType, mx, my);
+      }
+    });
+
+    // Nodes
+    state.nodes.forEach((n) => {
+      const th = themeForNode(n);
+      const isSelected = n.qid === state.selectedQid;
+      const isHovered = n.qid === state.hoveredQid;
+      const filterHit = nodeMatchesFilter(n);
+      const overlayHit = !state.overlay || state.overlay.qidSet.has(n.qid);
+      const dimmed = (!filterHit && state.searchHighlight) || (!overlayHit && state.overlay);
+
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.20 : 1.0;
+
+      if (state.nodeStyle === "orbs") {
+        const r = n.layer === "cognition" ? 19 : n.layer === "belief" ? 15 : 12;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = dark ? th.darkFill : th.lightFill;
+        ctx.fill();
+        ctx.lineWidth = isSelected ? 3 : 1.8;
+        ctx.strokeStyle = state.overlay?.kind === "blast" && overlayHit ? "#E04848" : th.stroke;
+        if (n.state === "superseded" || n.state === "falsified" || n.deleted) ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (state.camZoom >= 0.55) {
+          ctx.font = "600 11px 'Geist', sans-serif";
+          ctx.fillStyle = dark ? "#ECF2F8" : "#121A24";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.fillText(truncateCanvasText(ctx, n.title, 130), n.x, n.y + r + 5);
+        }
+      } else {
+        const x = n.x - CARD_W / 2;
+        const y = n.y - CARD_H / 2;
+        roundRectPath(ctx, x, y, CARD_W, CARD_H, 8);
+        ctx.fillStyle = dark ? th.darkFill : th.lightFill;
+        ctx.fill();
+
+        const isHistorical = n.state === "superseded" || n.state === "falsified" || n.deleted;
+        if (isHistorical) ctx.setLineDash([4, 3]);
+        ctx.lineWidth = isSelected ? 2.4 : isHovered ? 1.8 : 1.2;
+        ctx.strokeStyle = state.overlay?.kind === "blast" && overlayHit
+          ? "#E04848"
+          : isSelected
+            ? (dark ? "#38C6B9" : "#0F766E")
+            : th.stroke;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Left accent bar
+        ctx.fillStyle = state.overlay?.kind === "blast" && overlayHit ? "#E04848" : th.stroke;
+        ctx.fillRect(x + 1, y + 7, 3.2, CARD_H - 14);
+
+        // Label badge
+        ctx.font = "600 9.5px 'Geist Mono', monospace";
+        const badgeText = (n.ruleKind === "invariant" ? "INVARIANT" : n.label).toUpperCase();
+        const bw = ctx.measureText(badgeText).width + 10;
+        roundRectPath(ctx, x + 11, y + 8, bw, 15, 4);
+        ctx.fillStyle = dark ? th.darkBadge : th.lightBadge;
+        ctx.fill();
+        ctx.fillStyle = dark ? th.darkText : th.lightText;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badgeText, x + 16, y + 15.5);
+
+        // State indicator on right
+        if (n.state || n.deleted) {
+          const stText = (n.deleted ? "TOMBSTONE" : n.state).toUpperCase();
+          ctx.font = "600 9px 'Geist Mono', monospace";
+          ctx.fillStyle = isHistorical ? "#D98A2B" : (dark ? "#96A9BF" : "#64748B");
+          ctx.textAlign = "right";
+          ctx.fillText(stText, x + CARD_W - 10, y + 15.5);
+        }
+
+        // Title & body preview
+        ctx.textAlign = "left";
+        ctx.font = "600 12px 'Geist', sans-serif";
+        ctx.fillStyle = dark ? "#ECF2F8" : "#121A24";
+        ctx.fillText(truncateCanvasText(ctx, n.title, CARD_W - 22), x + 11, y + 36);
+
+        ctx.font = "400 10.8px 'Geist', sans-serif";
+        ctx.fillStyle = dark ? "#96A9BF" : "#485B70";
+        ctx.fillText(truncateCanvasText(ctx, n.text, CARD_W - 22), x + 11, y + 54);
+      }
+
+      ctx.restore();
+    });
+
+    ctx.restore();
+    drawMinimap(vw, vh);
+  }
+
+  function drawMinimap(vw, vh) {
+    const mrect = miniCanvas.getBoundingClientRect();
+    const mw = mrect.width, mh = mrect.height;
+    miniCtx.clearRect(0, 0, mw, mh);
+    const list = [...state.nodes.values()];
+    if (!list.length) return;
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    list.forEach((n) => {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    });
+    minX -= 160; maxX += 160; minY -= 120; maxY += 120;
+    const scale = Math.min(mw / Math.max(1, maxX - minX), mh / Math.max(1, maxY - minY));
+    const ox = (mw - (maxX - minX) * scale) / 2;
+    const oy = (mh - (maxY - minY) * scale) / 2;
+
+    list.forEach((n) => {
+      const th = themeForNode(n);
+      miniCtx.fillStyle = th.stroke;
+      miniCtx.beginPath();
+      miniCtx.arc(ox + (n.x - minX) * scale, oy + (n.y - minY) * scale, 2.2, 0, Math.PI * 2);
+      miniCtx.fill();
+    });
+
+    const tl = screenToWorld(0, 0, vw, vh);
+    const br = screenToWorld(vw, vh, vw, vh);
+    miniCtx.strokeStyle = isDark() ? "#38C6B9" : "#0F766E";
+    miniCtx.lineWidth = 1.2;
+    miniCtx.strokeRect(
+      ox + (tl.x - minX) * scale,
+      oy + (tl.y - minY) * scale,
+      (br.x - tl.x) * scale,
+      (br.y - tl.y) * scale
+    );
+  }
+
+  function hitTestNode(sx, sy) {
+    const rect = $("canvasStage").getBoundingClientRect();
+    const w = screenToWorld(sx, sy, rect.width, rect.height);
+    const list = [...state.nodes.values()].reverse();
+    for (const n of list) {
+      if (state.nodeStyle === "orbs") {
+        const dx = w.x - n.x, dy = w.y - n.y;
+        if (dx * dx + dy * dy <= 22 * 22) return n;
+      } else {
+        if (Math.abs(w.x - n.x) <= CARD_W / 2 && Math.abs(w.y - n.y) <= CARD_H / 2) return n;
+      }
+    }
+    return null;
+  }
+
+  canvas.addEventListener("mousedown", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    const hit = hitTestNode(sx, sy);
+    if (hit) {
+      state.draggingQid = hit.qid;
+      selectAndInspectNode(hit.qid);
+    } else {
+      state.isPanning = true;
+      state.panStartX = e.clientX;
+      state.panStartY = e.clientY;
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    if (state.draggingQid) {
+      const n = state.nodes.get(state.draggingQid);
+      if (n) {
+        const w = screenToWorld(sx, sy, rect.width, rect.height);
+        n.x = w.x; n.y = w.y;
+        requestAnimationFrame(drawGraph);
+      }
+      return;
+    }
+    if (state.isPanning) {
+      state.camX -= (e.clientX - state.panStartX) / state.camZoom;
+      state.camY -= (e.clientY - state.panStartY) / state.camZoom;
+      state.panStartX = e.clientX;
+      state.panStartY = e.clientY;
+      requestAnimationFrame(drawGraph);
+      return;
+    }
+    if (state.activeWorkspace === "graph" && e.target === canvas) {
+      const hit = hitTestNode(sx, sy);
+      const nextHover = hit ? hit.qid : null;
+      if (nextHover !== state.hoveredQid) {
+        state.hoveredQid = nextHover;
+        canvas.style.cursor = nextHover ? "pointer" : "grab";
+        requestAnimationFrame(drawGraph);
+      }
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    state.draggingQid = null;
+    state.isPanning = false;
+  });
+
+  canvas.addEventListener("dblclick", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const hit = hitTestNode(e.clientX - rect.left, e.clientY - rect.top);
+    if (hit) {
+      state.focusQid = hit.qid;
+      loadSnapshot(false);
+    }
+  });
+
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    state.camZoom = Math.max(0.18, Math.min(2.6, state.camZoom * factor));
+    requestAnimationFrame(drawGraph);
+  }, { passive: false });
+
+  $("btnZoomIn").addEventListener("click", () => { state.camZoom = Math.min(2.6, state.camZoom * 1.2); drawGraph(); });
+  $("btnZoomOut").addEventListener("click", () => { state.camZoom = Math.max(0.18, state.camZoom / 1.2); drawGraph(); });
+  $("btnFitView").addEventListener("click", () => { fitGraphToViewport(); drawGraph(); });
+  $("btnRelayout").addEventListener("click", () => { computeLayout(); fitGraphToViewport(); drawGraph(); });
+  $("btnReloadGraph").addEventListener("click", () => {
+    state.focusQid = "";
+    state.activeLabelFilter = "";
+    clearOverlay();
+    loadSnapshot(false);
+  });
+  $("btnResetGraphFilters").addEventListener("click", () => {
+    state.focusQid = "";
+    state.activeLabelFilter = "";
+    $("globalScopeSelect").value = "";
+    state.activeScope = { tenantId: "", userId: "", agentId: "", projectId: "" };
+    loadSnapshot(false);
+  });
+
+  $("canvasFilterInput").addEventListener("input", (e) => {
+    state.searchHighlight = e.target.value.trim();
+    requestAnimationFrame(drawGraph);
+  });
+
+  $("layoutSegGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("layoutSegGroup").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.layoutMode = btn.dataset.layout;
+      computeLayout();
+      fitGraphToViewport();
+      drawGraph();
+    });
+  });
+
+  $("styleSegGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("styleSegGroup").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.nodeStyle = btn.dataset.nstyle;
+      computeLayout();
+      fitGraphToViewport();
+      drawGraph();
+    });
+  });
+
+  $("btnToggleTombstones").addEventListener("click", () => {
+    state.includeDeleted = !state.includeDeleted;
+    $("btnToggleTombstones").textContent = `Tombstones: ${state.includeDeleted ? "On" : "Off"}`;
+    loadSnapshot(true);
+  });
+
+  function setOverlay(kind, qidList, label) {
+    state.overlay = { kind, qidSet: new Set(qidList), label };
+    const banner = $("overlayBanner");
+    banner.className = "canvas-overlay-banner" + (kind === "blast" ? " danger" : "");
+    $("overlayBannerText").textContent = label;
+    requestAnimationFrame(drawGraph);
+  }
+
+  function clearOverlay() {
+    state.overlay = null;
+    $("overlayBanner").classList.add("hidden");
+    requestAnimationFrame(drawGraph);
+  }
+  $("btnClearOverlay").addEventListener("click", clearOverlay);
+
+  // ── Node Provenance & Blast-Radius Inspector ───────────────────
+  $("btnCloseInspector").addEventListener("click", () => {
+    $("inspectorDrawer").classList.add("hidden");
+    state.selectedQid = null;
+    requestAnimationFrame(drawGraph);
+  });
+
+  async function selectAndInspectNode(qid) {
+    state.selectedQid = qid;
+    requestAnimationFrame(drawGraph);
+    $("inspectorDrawer").classList.remove("hidden");
+    $("inspQidTitle").textContent = qid;
+    $("inspectorContent").innerHTML = '<div style="color:var(--ink-muted)">Loading provenance &amp; dependents...</div>';
+
+    try {
+      const detail = await api(`/api/node?qid=${encodeURIComponent(qid)}`);
+      renderInspectorDetail(qid, detail);
+    } catch (err) {
+      $("inspectorContent").innerHTML = `<div style="color:var(--danger)">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderInspectorDetail(qid, detail) {
+    const node = detail.node || {};
+    const props = node.properties || {};
+    const snapNode = state.nodes.get(qid) || {};
+    const label = snapNode.label || node.type || "Node";
+    $("inspLayerEyebrow").textContent = `${label} Inspector`;
+
+    const st = props.state || (props.deleted ? "deleted" : "active");
+    const stClass = st === "current" || st === "open" ? "current" : st === "superseded" || st === "falsified" ? "superseded" : st === "deleted" ? "deleted" : "accent";
+
+    const prov = Array.isArray(detail.provenance) ? detail.provenance : [];
+    const deps = Array.isArray(detail.dependents) ? detail.dependents : [];
+    const text = props.text || props.content || props.summary || props.canonicalName || snapNode.text || "";
+
+    let html = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <span class="pill ${stClass} mono">${escapeHtml(st)}</span>
+        ${props.ruleKind ? `<span class="pill cognition mono">${escapeHtml(props.ruleKind)}</span>` : ""}
+        ${props.privacyClass ? `<span class="pill ${props.privacyClass === "secret" ? "secret" : ""} mono">privacy:${escapeHtml(props.privacyClass)}</span>` : ""}
+        ${props.projectId ? `<span class="pill mono">${escapeHtml(props.projectId)}</span>` : ""}
+      </div>
+
+      ${text ? `
+      <div class="field">
+        <span class="section-eyebrow">Memory Content</span>
+        <div style="padding:10px 12px;background:var(--bg-ground);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12.5px;line-height:1.55;white-space:pre-wrap">${escapeHtml(text)}</div>
+      </div>` : ""}
+
+      ${(props.validFrom || props.validTo || props.createdAt) ? `
+      <div class="field">
+        <span class="section-eyebrow">Bitemporal Validity Window</span>
+        <div class="mono" style="font-size:11.5px;padding:8px 10px;background:var(--bg-well);border-radius:var(--radius-sm)">
+          <div>validFrom: ${escapeHtml(props.validFrom || props.createdAt || "genesis")}</div>
+          <div>validTo:   ${escapeHtml(props.validTo || "open (active)")}</div>
+        </div>
+      </div>` : ""}
+
+      ${props.abstractPattern ? `
+      <div class="field">
+        <span class="section-eyebrow">De-Lexicalized Structural Pattern</span>
+        <div class="mono" style="font-size:11.5px;padding:8px 10px;background:var(--cobalt-soft);color:var(--cobalt);border-radius:var(--radius-sm)">${escapeHtml(props.abstractPattern)}</div>
+      </div>` : ""}
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn btn-sm" id="btnFocusSubgraph">Focus 2-Hop Neighborhood</button>
+        <button class="btn btn-sm" id="btnPreviewForget">Preview Forget Blast Radius</button>
+        ${!state.readOnly && !props.deleted ? `<button class="btn btn-sm btn-danger" id="btnExecuteForget">Forget</button>` : ""}
+      </div>
+
+      <div id="forgetPreviewBox"></div>
+
+      <div class="field">
+        <span class="section-eyebrow">Upstream Provenance (${prov.length})</span>
+        ${prov.length === 0 ? '<div style="color:var(--ink-muted);font-size:12px">Root raw evidence (no upstream parents).</div>' : prov.map((p) => `
+          <div class="prov-card" data-jump="${escapeHtml(p.qid)}">
+            <div style="display:flex;justify-content:space-between">
+              <span class="mono" style="font-weight:600;font-size:11.5px;color:var(--accent)">${escapeHtml(p.qid)}</span>
+              <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">${escapeHtml(p.relation || p.type || "evidenced_by")}</span>
+            </div>
+            ${p.quote || p.text ? `<div style="font-size:11.5px;color:var(--ink-secondary)">${escapeHtml((p.quote || p.text).slice(0, 180))}</div>` : ""}
+          </div>
+        `).join("")}
+      </div>
+
+      <div class="field">
+        <span class="section-eyebrow">Downstream Derived Dependents (${deps.length})</span>
+        ${deps.length === 0 ? '<div style="color:var(--ink-muted);font-size:12px">No derived memories depend on this node.</div>' : deps.map((d) => `
+          <div class="prov-card" data-jump="${escapeHtml(d.qid)}">
+            <div style="display:flex;justify-content:space-between">
+              <span class="mono" style="font-weight:600;font-size:11.5px">${escapeHtml(d.qid)}</span>
+              <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">${escapeHtml(d.relation || d.type || "dependent")}</span>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    $("inspectorContent").innerHTML = html;
+
+    $("btnFocusSubgraph").addEventListener("click", () => {
+      state.focusQid = qid;
+      loadSnapshot(false);
+    });
+
+    $("btnPreviewForget").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/forget-preview", {
+          method: "POST",
+          body: { mode: "hard_delete", propagate: true, selector: { qids: [qid] } },
+        });
+        const affected = [...new Set([qid, ...(res.affectedQids || []), ...deps.map((d) => d.qid)])];
+        setOverlay("blast", affected, `Forget Dry-Run Blast Radius: ${res.nodesDeleted ?? affected.length} nodes / ${res.factsInvalidated ?? 0} facts invalidated`);
+        $("forgetPreviewBox").innerHTML = `
+          <div style="padding:9px 11px;background:var(--danger-soft);color:var(--danger);border-radius:var(--radius-sm);font-size:11.5px" class="mono">
+            Dry-Run Cascade: nodesDeleted=${res.nodesDeleted ?? 0}, factsInvalidated=${res.factsInvalidated ?? 0}, cardsInvalidated=${res.cardsInvalidated ?? 0}
+          </div>`;
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    const execBtn = $("btnExecuteForget");
+    if (execBtn) {
+      execBtn.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/forget", {
+            method: "POST",
+            body: { mode: "hard_delete", dryRun: false, propagate: true, reason: "studio_forget", selector: { qids: [qid] } },
+          });
+          toast(`Forgot ${qid} (deleted ${res.nodesDeleted ?? 0} nodes, invalidated ${res.factsInvalidated ?? 0} facts)`);
+          clearOverlay();
+          await loadSnapshot(true);
+          selectAndInspectNode(qid);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    }
+
+    $("inspectorContent").querySelectorAll("[data-jump]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const targetQid = el.dataset.jump;
+        if (!state.nodes.has(targetQid)) {
+          state.focusQid = targetQid;
+          loadSnapshot(false).then(() => selectAndInspectNode(targetQid));
+        } else {
+          selectAndInspectNode(targetQid);
+        }
+      });
+    });
+  }
+
+  // ── Workspace 2: Retrieval & Thinking Lab ──────────────────────
+  $("labBudget").addEventListener("input", (e) => {
+    $("lblLabBudget").textContent = `${Number(e.target.value).toLocaleString()} tok`;
+  });
+  $("btnClearValidAt").addEventListener("click", () => { $("labValidAt").value = ""; });
+  $("labStarterSelect").addEventListener("change", (e) => {
+    if (e.target.value) $("labQuery").value = e.target.value;
+    e.target.value = "";
+  });
+
+  function buildRetrievalPayload(overrideThinkingMode = null) {
+    const query = $("labQuery").value.trim();
+    if (!query) throw new Error("Enter a query in the Retrieval Lab first");
+    const budgetTokens = Number($("labBudget").value) || 1500;
+    const tmode = overrideThinkingMode || $("labThinkingMode").value;
+    const options = {
+      includeDebug: true,
+      includeEvidence: $("labIncludeEvidence").checked,
+      factKeys: $("labFactKeys").checked,
+      facts: $("labFactsSection").checked,
+      logRetrieval: false,
+      logAudit: false,
+    };
+    if (tmode && tmode !== "auto") {
+      options.thinkingMode = tmode;
+    }
+    const payload = {
+      query,
+      mode: $("labMode").value,
+      budgetTokens,
+      scope: activeScopeObject($("labProjectId").value.trim(), $("labUserId").value.trim()),
+      options,
+    };
+    const validAt = $("labValidAt").value.trim();
+    if (validAt) payload.time = { validAt };
+    return payload;
+  }
+
+  async function runRetrievalLab(isAnswer = false) {
+    try {
+      const payload = buildRetrievalPayload();
+      const endpoint = isAnswer ? "/api/answer" : "/api/retrieve";
+      const started = performance.now();
+      const res = await api(endpoint, { method: "POST", body: payload });
+      const ms = Math.round(performance.now() - started);
+      state.lastRetrieval = res;
+      renderRetrievalResult(res, payload.budgetTokens, ms, isAnswer);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("btnRunRetrieve").addEventListener("click", () => runRetrievalLab(false));
+  $("btnRunAnswer").addEventListener("click", () => runRetrievalLab(true));
+
+  function renderRetrievalResult(res, budget, latencyMs, isAnswer) {
+    const used = Number(res.tokenEstimate ?? 0);
+    const pct = Math.min(100, Math.round((used / Math.max(1, budget)) * 100));
+    $("labBudgetStats").textContent = `${used.toLocaleString()} / ${budget.toLocaleString()} tokens (${pct}%)`;
+    const fill = $("labMeterFill");
+    fill.style.width = `${pct}%`;
+    fill.classList.toggle("over", used > budget);
+
+    const trace = res.trace || {};
+    let badges = `<span class="pill accent mono">${latencyMs} ms</span>`;
+    if (trace.keptCount !== undefined) badges += `<span class="pill mono">kept:${trace.keptCount}</span>`;
+    if (trace.droppedForBudget) badges += `<span class="pill superseded mono">budget_dropped:${trace.droppedForBudget}</span>`;
+    (res.warnings || []).forEach((w) => {
+      badges += `<span class="pill superseded mono">${escapeHtml(w)}</span>`;
+    });
+    $("labTraceBadges").innerHTML = badges;
+
+    const ansBox = $("labAnswerBox");
+    if (isAnswer && res.answer) {
+      ansBox.classList.remove("hidden");
+      ansBox.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span class="section-eyebrow" style="color:var(--accent)">Synthesized Reader Answer</span>
+          <span class="mono" style="font-size:11px;color:var(--ink-secondary)">strategy: ${escapeHtml(res.answerTrace?.strategy || "llm")}</span>
+        </div>
+        <div style="font-size:13px;line-height:1.55">${escapeHtml(res.answer)}</div>
+      `;
+    } else {
+      ansBox.classList.add("hidden");
+    }
+
+    const items = Array.isArray(res.items) ? res.items : [];
+    $("labItemCount").textContent = `${items.length} items`;
+    const maxScore = Math.max(0.01, ...items.map((it) => Number(it.score || 0)));
+
+    $("labItemsList").innerHTML = items.length === 0
+      ? '<div style="padding:20px;color:var(--ink-muted)">No memory items matched within this scope and time window.</div>'
+      : items.map((it) => {
+          const scorePct = Math.round((Number(it.score || 0) / maxScore) * 100);
+          const isCog = ["mechanism", "hypothesis", "causal_rule", "pattern"].includes(String(it.type || ""));
+          return `
+            <div class="retr-item" data-rqid="${escapeHtml(it.qid)}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span class="pill ${isCog ? "cognition" : it.state === "superseded" ? "superseded" : "current"} mono">${escapeHtml(it.type || "memory")}</span>
+                  <span class="mono" style="font-weight:600;font-size:11.5px">${escapeHtml(it.qid)}</span>
+                </div>
+                <div class="mono" style="font-size:11px;color:var(--ink-secondary)">
+                  <span class="score-bar-wrap"><span class="score-bar-fill" style="width:${scorePct}%"></span></span>
+                  ${Number(it.score || 0).toFixed(3)}
+                </div>
+              </div>
+              <div style="font-size:12.2px;line-height:1.5">${escapeHtml(it.text || "")}</div>
+              ${Array.isArray(it.evidence) && it.evidence.length ? `
+                <div class="mono" style="font-size:10.5px;color:var(--ink-muted)">
+                  evidence: ${it.evidence.map((ev) => escapeHtml(ev.qid)).join(", ")}
+                </div>` : ""}
+            </div>
+          `;
+        }).join("");
+
+    $("labItemsList").querySelectorAll("[data-rqid]").forEach((row) => {
+      row.addEventListener("click", () => {
+        switchWorkspace("graph");
+        selectAndInspectNode(row.dataset.rqid);
+      });
+    });
+
+    const promptText = res.prompt || JSON.stringify(res.context || {}, null, 2);
+    $("labPromptOut").textContent = promptText;
+    $("labPromptChars").textContent = `${promptText.length.toLocaleString()} chars`;
+    $("btnProjectRetrieval").disabled = items.length === 0;
+    $("btnCopyPrompt").disabled = !promptText;
+  }
+
+  $("btnCompareModes").addEventListener("click", async () => {
+    try {
+      const modes = ["convergent", "continuation", "expansive"];
+      const runs = await Promise.all(
+        modes.map((m) => api("/api/retrieve", { method: "POST", body: buildRetrievalPayload(m) }))
+      );
+      const ansBox = $("labAnswerBox");
+      ansBox.classList.remove("hidden");
+      ansBox.innerHTML = `
+        <div class="section-eyebrow" style="color:var(--accent)">Thinking-Mode Comparison Matrix</div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:4px">
+          ${modes.map((m, i) => {
+            const r = runs[i];
+            const types = {};
+            (r.items || []).forEach((it) => { types[it.type] = (types[it.type] || 0) + 1; });
+            return `
+              <div style="padding:9px 11px;background:var(--bg-panel);border:1px solid var(--line);border-radius:var(--radius-sm)">
+                <div class="mono" style="font-weight:700;font-size:12px">${m}</div>
+                <div class="mono" style="font-size:11px;color:var(--ink-secondary);margin:3px 0">${r.tokenEstimate ?? 0} tok · ${(r.items || []).length} items</div>
+                <div class="mono" style="font-size:10.5px;color:var(--ink-muted)">${escapeHtml(JSON.stringify(types))}</div>
+              </div>`;
+          }).join("")}
+        </div>
+      `;
+      renderRetrievalResult(runs[2], Number($("labBudget").value) || 1500, 0, false);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btnProjectRetrieval").addEventListener("click", () => {
+    if (!state.lastRetrieval) return;
+    const qids = [];
+    (state.lastRetrieval.items || []).forEach((it) => {
+      if (it.qid) qids.push(it.qid);
+      (it.evidence || []).forEach((ev) => { if (ev.qid) qids.push(ev.qid); });
+    });
+    setOverlay("retrieval", qids, `Active Retrieval Packet: ${qids.length} nodes illuminated`);
+    switchWorkspace("graph");
+  });
+
+  $("btnCopyPrompt").addEventListener("click", () => {
+    navigator.clipboard.writeText($("labPromptOut").textContent || "");
+    toast("Copied rendered <memory> prompt to clipboard");
+  });
+
+  // ── Workspace 3: Beliefs, Epistemic Frontier & Core ────────────
+  async function loadCoreBlocks() {
+    try {
+      const qs = scopeQueryParams();
+      const res = await api("/api/core" + (qs ? "?" + qs : ""));
+      const blocks = res.blocks || [];
+      $("cntCoreBlocks").textContent = `${blocks.length} blocks`;
+      $("coreBlocksBody").innerHTML = blocks.length === 0
+        ? '<div style="color:var(--ink-muted);font-size:12px">No pinned Core memory blocks compiled for this scope yet.</div>'
+        : blocks.map((b) => `
+            <div class="slot-chain">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span class="pill accent mono">${escapeHtml(b.blockKey)}</span>
+                <span class="mono" style="font-size:11px;color:var(--ink-muted)">${b.charCount ?? (b.text || "").length} chars · ${escapeHtml(b.qid)}</span>
+              </div>
+              <div style="font-size:12.2px;white-space:pre-wrap;line-height:1.5">${escapeHtml(b.text || "")}</div>
+            </div>
+          `).join("");
+    } catch (err) {
+      $("coreBlocksBody").innerHTML = `<div style="color:var(--danger)">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderBeliefsWorkspace() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const cog = snap.cognition || {};
+    const hyps = cog.hypotheses || [];
+    const mechs = cog.mechanisms || [];
+    const rules = cog.rules || [];
+    const pats = cog.patterns || [];
+    const slots = snap.slotChains || [];
+
+    $("cntHypotheses").textContent = `${hyps.length} hypotheses`;
+    $("hypothesesBody").innerHTML = hyps.length === 0
+      ? '<div style="color:var(--ink-muted);font-size:12px">No open or falsified Hypothesis nodes induced yet. Run a Cognitive Sleep pass to populate the epistemic frontier.</div>'
+      : hyps.map((h) => `
+          <div class="prov-card" data-jump-belief="${escapeHtml(h.qid)}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span class="pill ${h.state === "falsified" ? "falsified" : "open"} mono">${escapeHtml((h.state || "open").toUpperCase())}</span>
+              <span class="mono" style="font-size:11px;color:var(--ink-muted)">${escapeHtml(h.qid)}</span>
+            </div>
+            <div style="font-size:12.5px;font-weight:500">${escapeHtml(h.text)}</div>
+            ${h.rejectionReason ? `<div style="font-size:11.5px;color:var(--warn)">Ruled out: ${escapeHtml(h.rejectionReason)}</div>` : ""}
+            ${(h.wakeTriggers || []).length ? `<div class="mono" style="font-size:10.5px;color:var(--ink-muted)">wakeTriggers: ${h.wakeTriggers.map(escapeHtml).join(", ")}</div>` : ""}
+          </div>
+        `).join("");
+
+    const abstractions = [...mechs, ...rules, ...pats];
+    $("cntMechanismsRules").textContent = `${abstractions.length} induced`;
+    $("mechanismsRulesBody").innerHTML = abstractions.length === 0
+      ? '<div style="color:var(--ink-muted);font-size:12px">No Mechanism, CausalRule, or Pattern abstractions stored in this scope.</div>'
+      : abstractions.map((item) => `
+          <div class="prov-card" data-jump-belief="${escapeHtml(item.qid)}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div style="display:flex;gap:6px;align-items:center">
+                <span class="pill cognition mono">${escapeHtml(item.ruleKind || item.label)}</span>
+                ${item.state ? `<span class="pill ${item.state === "superseded" ? "superseded" : "current"} mono">${escapeHtml(item.state)}</span>` : ""}
+              </div>
+              <span class="mono" style="font-size:11px;color:var(--ink-muted)">${escapeHtml(item.qid)}</span>
+            </div>
+            ${item.abstractPattern ? `<div class="mono" style="font-size:11px;color:var(--cobalt)">${escapeHtml(item.abstractPattern)}</div>` : ""}
+            <div style="font-size:12.3px;line-height:1.48">${escapeHtml(item.text)}</div>
+            ${item.supportCount !== null && item.supportCount !== undefined ? `
+              <div class="mono" style="font-size:10.5px;color:var(--ink-muted)">support=${item.supportCount} · contrast=${item.contrastCount ?? 0}</div>` : ""}
+          </div>
+        `).join("");
+
+    $("cntSlots").textContent = `${slots.length} slots`;
+    $("slotChainsBody").innerHTML = slots.length === 0
+      ? '<div style="color:var(--ink-muted);font-size:12px">No bitemporal Fact/Preference slot chains recorded yet.</div>'
+      : slots.map((sc) => `
+          <div class="slot-chain">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span class="mono" style="font-weight:700;font-size:12px">${escapeHtml(sc.slotKey)}</span>
+              <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">${sc.claimCount} versions (${sc.historyCount} superseded)</span>
+            </div>
+            ${(sc.claims || []).map((cl) => `
+              <div class="slot-claim-row" style="cursor:pointer" data-jump-belief="${escapeHtml(cl.qid)}">
+                <div style="display:flex;flex-direction:column;gap:2px">
+                  <div>
+                    <span class="pill ${cl.state === "superseded" ? "superseded" : "current"} mono">${escapeHtml(cl.state)}</span>
+                    <span style="margin-left:6px">${escapeHtml(cl.text)}</span>
+                  </div>
+                  <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">
+                    ${escapeHtml(cl.validFrom || cl.createdAt || "start")} -> ${escapeHtml(cl.validTo || "present")}
+                  </span>
+                </div>
+                <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">${escapeHtml(cl.qid)}</span>
+              </div>
+            `).join("")}
+          </div>
+        `).join("");
+
+    document.querySelectorAll("[data-jump-belief]").forEach((el) => {
+      el.addEventListener("click", () => {
+        switchWorkspace("graph");
+        selectAndInspectNode(el.dataset.jumpBelief);
+      });
+    });
+  }
+
+  $("btnRefreshBeliefs").addEventListener("click", () => loadSnapshot(true));
+  $("btnCompileCore").addEventListener("click", async () => {
+    try {
+      const scope = activeScopeObject("repo:quipu", "");
+      if (!scope.projectId && !scope.userId) scope.projectId = "default";
+      await api("/api/core-consolidate", { method: "POST", body: { scope, blockKey: "project_summary" } });
+      toast("Compiled Core project_summary block");
+      await loadCoreBlocks();
+      await loadSnapshot(true);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // ── Workspace 4: Episodic Timeline ─────────────────────────────
+  function renderTimelineWorkspace() {
+    const sessions = state.snapshot?.sessions || [];
+    const wrap = $("timelineSessionsWrap");
+    if (!sessions.length) {
+      wrap.innerHTML = '<div class="card"><div class="card-body" style="color:var(--ink-muted)">No Session episodes stored in the selected scope.</div></div>';
+      return;
+    }
+    wrap.innerHTML = sessions.map((s) => `
+      <div class="session-card">
+        <div class="session-head">
+          <div style="display:flex;flex-direction:column;gap:2px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="font-weight:700;font-size:13.5px">${escapeHtml(s.title)}</span>
+              <span class="pill mono">${escapeHtml(s.sessionId)}</span>
+              ${s.projectId ? `<span class="pill accent mono">${escapeHtml(s.projectId)}</span>` : ""}
+              ${s.privacyClass !== "normal" ? `<span class="pill secret mono">${escapeHtml(s.privacyClass)}</span>` : ""}
+            </div>
+            ${s.summary ? `<div style="font-size:12px;color:var(--ink-secondary)">${escapeHtml(s.summary)}</div>` : ""}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="mono" style="font-size:11px;color:var(--ink-muted)">${escapeHtml(s.createdAt || "")}</span>
+            ${s.createdAt ? `<button class="btn btn-sm" data-travel="${escapeHtml(s.createdAt)}">Time-Travel Here</button>` : ""}
+          </div>
+        </div>
+        <div>
+          ${(s.messages || []).map((m) => `
+            <div class="turn-row">
+              <div><span class="pill ${m.role === "user" ? "accent" : m.role === "observation" ? "cognition" : ""} mono">${escapeHtml(m.role)}</span></div>
+              <div style="white-space:pre-wrap;line-height:1.5">${escapeHtml(m.text)}</div>
+              <button class="btn btn-sm mono" data-insp-turn="${escapeHtml(m.qid)}" style="height:22px;font-size:10.5px">${escapeHtml(m.qid)}</button>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `).join("");
+
+    wrap.querySelectorAll("[data-travel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("labValidAt").value = btn.dataset.travel;
+        switchWorkspace("retrieve");
+        toast(`Set Retrieval Lab time.validAt to ${btn.dataset.travel}`);
+      });
+    });
+    wrap.querySelectorAll("[data-insp-turn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        switchWorkspace("graph");
+        selectAndInspectNode(btn.dataset.inspTurn);
+      });
+    });
+  }
+
+  $("btnRefreshTimeline").addEventListener("click", () => loadSnapshot(true));
+
+  // ── Workspace 5: Sleep, Verification & Live SSE Stream ─────────
+  function renderJobsAndSpecs() {
+    const jobs = state.snapshot?.jobs || [];
+    $("jobsTableWrap").innerHTML = jobs.length === 0
+      ? '<div class="card-body" style="color:var(--ink-muted)">No background jobs queued yet.</div>'
+      : `<table class="clean-table mono">
+          <thead><tr><th>Worker Kind</th><th>Pending</th><th>Leased</th><th>Completed</th><th>Failed</th></tr></thead>
+          <tbody>
+            ${jobs.map((j) => `
+              <tr>
+                <td style="font-weight:600">${escapeHtml(j.jobType)}</td>
+                <td>${j.pending}</td>
+                <td>${j.leased}</td>
+                <td style="color:var(--ok)">${j.completed}</td>
+                <td style="color:${j.failed ? "var(--danger)" : "var(--ink-muted)"}">${j.failed}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>`;
+
+    const h = state.info?.health || {};
+    const st = h.storage || {};
+    const cells = [
+      ["Backend Mode", state.info?.backendMode || "embedded"],
+      ["Storage Engine", `${st.backend || "memory"} (${st.durable ? "durable" : "volatile"})`],
+      ["Lattice Version", h.latticeVersion || "n/a"],
+      ["Schema Version", h.schemaVersion ?? "1"],
+      ["Vector Index", st.vector ? `${st.vectorDimensions || "?"}-dim (${st.embeddingModel || "active"})` : "disabled"],
+      ["Extractor Worker", h.workers?.extractor || "stopped"],
+      ["Summaries Worker", h.workers?.summaries || "stopped"],
+      ["Patterns Worker", h.workers?.patterns || "stopped"],
+    ];
+    $("runtimeSpecs").innerHTML = cells.map(([k, v]) => `
+      <div class="spec-cell">
+        <span class="metric-label">${escapeHtml(k)}</span>
+        <span style="font-size:12px;font-weight:600">${escapeHtml(String(v))}</span>
+      </div>
+    `).join("");
+  }
+
+  async function runVerification() {
+    $("verifySummaryBadge").textContent = "Verifying...";
+    try {
+      const res = await api("/api/verify");
+      const ok = res.status === "ok";
+      $("verifySummaryBadge").textContent = ok
+        ? `PASSED (${(res.checks || []).length} formal invariants, 0 issues)`
+        : `FAILED (${res.issueCount} issues detected)`;
+      $("verifySummaryBadge").style.color = ok ? "var(--ok)" : "var(--danger)";
+
+      $("verifyChecksGrid").innerHTML = (res.checks || []).map((chk) => `
+        <div class="verify-tile mono">
+          <span style="font-weight:600">${escapeHtml(chk)}</span>
+          <span class="pill ${ok ? "current" : "deleted"}">${ok ? "OK" : "CHECK"}</span>
+        </div>
+      `).join("");
+
+      const issues = res.issues || [];
+      $("verifyIssuesBox").innerHTML = issues.length === 0
+        ? ""
+        : `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+            ${issues.map((iss) => `
+              <div style="padding:9px 12px;background:var(--danger-soft);color:var(--danger);border-radius:var(--radius-sm);font-size:12px" class="mono">
+                [${escapeHtml(iss.code)}] ${escapeHtml(iss.qid || "")} ${iss.relatedQid ? `(related: ${escapeHtml(iss.relatedQid)})` : ""} — ${escapeHtml(iss.message)}
+              </div>`).join("")}
+          </div>`;
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $("btnRunVerify").addEventListener("click", runVerification);
+
+  $("btnRunSleepCycle").addEventListener("click", async () => {
+    const btn = $("btnRunSleepCycle");
+    btn.disabled = true;
+    btn.textContent = "Running Sleep...";
+    try {
+      const res = await api("/api/sleep", { method: "POST", body: {} });
+      const cog = res.cognition || {};
+      toast(`Sleep complete: mechanisms=${cog.mechanismsWritten ?? 0}, hypotheses=${cog.hypothesesWritten ?? 0}, rules=${cog.rulesWritten ?? 0}`);
+      await loadSnapshot(true);
+      await runVerification();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = state.readOnly;
+      btn.textContent = "Run Sleep & Cognition Pass";
+    }
+  });
+
+  function connectSseStream() {
+    if (state.eventSource) state.eventSource.close();
+    const es = new EventSource("/api/events");
+    state.eventSource = es;
+
+    es.onopen = () => {
+      $("sseStatusBadge").className = "status-badge live";
+      $("sseStatusText").textContent = "SSE LIVE";
+    };
+    es.onerror = () => {
+      $("sseStatusBadge").className = "status-badge ro";
+      $("sseStatusText").textContent = "SSE RETRYING";
+    };
+    es.addEventListener("memory", (ev) => {
+      if (state.streamPaused) return;
+      try {
+        const data = JSON.parse(ev.data);
+        state.streamEvents.unshift(data);
+        if (state.streamEvents.length > 150) state.streamEvents.pop();
+        renderStreamTape();
+      } catch {}
+    });
+  }
+
+  function renderStreamTape() {
+    const filter = $("streamFilter").value;
+    const rows = state.streamEvents.filter((e) => !filter || String(e.stream || "").includes(filter));
+    $("streamTape").innerHTML = rows.length === 0
+      ? '<div style="padding:18px;color:var(--ink-muted)">Listening for memory stream commits...</div>'
+      : rows.map((e) => `
+          <div style="padding:9px 14px;border-bottom:1px solid var(--line);font-size:11.5px" class="mono">
+            <div style="display:flex;justify-content:space-between;margin-bottom:3px">
+              <span style="font-weight:600;color:var(--accent)">#${e.sequence} ${escapeHtml(e.stream)}</span>
+            </div>
+            <div style="color:var(--ink-secondary);word-break:break-all">${escapeHtml(String(e.payloadJson || "").slice(0, 260))}</div>
+          </div>
+        `).join("");
+  }
+
+  $("streamFilter").addEventListener("change", renderStreamTape);
+  $("btnPauseStream").addEventListener("click", () => {
+    state.streamPaused = !state.streamPaused;
+    $("btnPauseStream").textContent = state.streamPaused ? "Resume" : "Pause";
+  });
+  $("btnClearStream").addEventListener("click", () => {
+    state.streamEvents = [];
+    renderStreamTape();
+  });
+
+  // ── Remember Episode Modal ─────────────────────────────────────
+  function openRememberModal() {
+    if (state.readOnly) return;
+    if (state.activeScope.projectId) $("remProjectId").value = state.activeScope.projectId;
+    if (state.activeScope.userId) $("remUserId").value = state.activeScope.userId;
+    if (!$("remSessionId").value) $("remSessionId").value = `sess_${Date.now().toString(36)}`;
+    $("rememberModal").classList.remove("hidden");
+    $("remContent").focus();
+  }
+  function closeRememberModal() { $("rememberModal").classList.add("hidden"); }
+
+  $("btnQuickRemember").addEventListener("click", openRememberModal);
+  $("btnTimelineRemember").addEventListener("click", openRememberModal);
+  $("btnEmptyRemember").addEventListener("click", openRememberModal);
+  $("btnCloseRememberModal").addEventListener("click", closeRememberModal);
+  $("btnCancelRemember").addEventListener("click", closeRememberModal);
+
+  $("btnSubmitRemember").addEventListener("click", async () => {
+    const content = $("remContent").value.trim();
+    if (!content) return toast("Enter episode content first", true);
+    try {
+      const res = await api("/api/remember", {
+        method: "POST",
+        body: {
+          scope: {
+            projectId: $("remProjectId").value.trim() || undefined,
+            userId: $("remUserId").value.trim() || undefined,
+          },
+          sessionId: $("remSessionId").value.trim() || undefined,
+          privacyClass: $("remPrivacy").value,
+          extract: $("remExtract").value === "true",
+          messages: [{ role: $("remRole").value, content }],
+        },
+      });
+      $("remContent").value = "";
+      closeRememberModal();
+      toast(`Remembered episode (${(res.messageQids || []).join(", ") || res.sessionQid || "ok"})`);
+      await loadSnapshot(false);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // ── Command Palette (Cmd/Ctrl + K) & Keyboard Shortcuts ────────
+  function openPalette() {
+    $("paletteModal").classList.remove("hidden");
+    $("paletteInput").value = "";
+    renderPaletteList("");
+    $("paletteInput").focus();
+  }
+  function closePalette() { $("paletteModal").classList.add("hidden"); }
+
+  $("btnPalette").addEventListener("click", openPalette);
+  $("paletteModal").addEventListener("click", (e) => { if (e.target === $("paletteModal")) closePalette(); });
+  $("rememberModal").addEventListener("click", (e) => { if (e.target === $("rememberModal")) closeRememberModal(); });
+
+  function renderPaletteList(q) {
+    const needle = q.trim().toLowerCase();
+    const actions = [
+      { title: "Workspace 1: Memory & Provenance Graph", cat: "Workspace", run: () => switchWorkspace("graph") },
+      { title: "Workspace 2: Retrieval & Thinking Lab", cat: "Workspace", run: () => switchWorkspace("retrieve") },
+      { title: "Workspace 3: Beliefs, Epistemic Frontier & Core", cat: "Workspace", run: () => switchWorkspace("beliefs") },
+      { title: "Workspace 4: Episodic Session Timeline", cat: "Workspace", run: () => switchWorkspace("timeline") },
+      { title: "Workspace 5: Sleep, Verification & Stream", cat: "Workspace", run: () => switchWorkspace("verify") },
+      { title: "Run Formal Verification & Leak Audit", cat: "Audit", run: () => { switchWorkspace("verify"); runVerification(); } },
+      { title: "Toggle Crisp Light / Midnight Dark Theme", cat: "Theme", run: () => applyTheme(isDark() ? "light" : "dark") },
+      { title: "Layout: Cognitive Tiers", cat: "Graph", run: () => { switchWorkspace("graph"); state.layoutMode = "tiers"; computeLayout(); fitGraphToViewport(); drawGraph(); } },
+      { title: "Layout: Force-Directed Physics", cat: "Graph", run: () => { switchWorkspace("graph"); state.layoutMode = "force"; computeLayout(); } },
+    ];
+    if (!state.readOnly) {
+      actions.push({ title: "Remember New Episode...", cat: "Write", run: openRememberModal });
+      actions.push({ title: "Run Full Sleep & Cognition Pass", cat: "Write", run: () => { switchWorkspace("verify"); $("btnRunSleepCycle").click(); } });
+    }
+    state.nodes.forEach((n) => {
+      actions.push({
+        title: `${n.qid} · ${n.label} — ${n.title}`,
+        cat: "Memory Node",
+        run: () => { switchWorkspace("graph"); selectAndInspectNode(n.qid); },
+      });
+    });
+
+    const filtered = actions.filter((a) => !needle || a.title.toLowerCase().includes(needle) || a.cat.toLowerCase().includes(needle)).slice(0, 24);
+    $("paletteList").innerHTML = filtered.map((a, idx) => `
+      <div class="palette-item" data-pidx="${idx}">
+        <span style="font-size:12.5px">${escapeHtml(a.title)}</span>
+        <span class="palette-cat mono">${escapeHtml(a.cat)}</span>
+      </div>
+    `).join("");
+
+    $("paletteList").querySelectorAll("[data-pidx]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const item = filtered[Number(el.dataset.pidx)];
+        closePalette();
+        if (item) item.run();
+      });
+    });
+  }
+
+  $("paletteInput").addEventListener("input", (e) => renderPaletteList(e.target.value));
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if ($("paletteModal").classList.contains("hidden")) openPalette();
+      else closePalette();
+      return;
+    }
+    if (e.key === "Escape") {
+      closePalette();
+      closeRememberModal();
+      return;
+    }
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "1") switchWorkspace("graph");
+    if (e.key === "2") switchWorkspace("retrieve");
+    if (e.key === "3") switchWorkspace("beliefs");
+    if (e.key === "4") switchWorkspace("timeline");
+    if (e.key === "5") switchWorkspace("verify");
+  });
+
+  // ── Bootstrap ──────────────────────────────────────────────────
+  (async () => {
+    resizeCanvas();
+    try {
+      await loadInfo();
+      await loadSnapshot(false);
+      await runVerification();
+      connectSseStream();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  })();
+})();
+</script>
+</body>
+</html>

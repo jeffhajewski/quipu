@@ -654,6 +654,7 @@ pub const CognitionRunResult = struct {
 };
 
 const ThinkingMode = enum {
+    auto,
     convergent,
     continuation,
     expansive,
@@ -1088,6 +1089,9 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, method, "memory.core.get")) return self.memoryCoreGet(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.core.update")) return self.memoryCoreUpdate(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.core.consolidate")) return self.memoryCoreConsolidate(allocator, id, params);
+        if (std.mem.eql(u8, method, "system.verify")) return self.systemVerify(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.dashboard.snapshot")) return self.memoryDashboardSnapshot(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.dashboard.events")) return self.memoryDashboardEvents(allocator, id, params);
 
         return errorResponse(allocator, id, "not_found", "unsupported method");
     }
@@ -1662,7 +1666,7 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "options.queryExpansion must be off, rules, or llm");
         };
         const thinking_mode = parseThinkingMode(options) orelse {
-            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be convergent, continuation, or expansive");
+            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, or expansive");
         };
 
         // The question is embedded once, for the search and for choosing a
@@ -1919,7 +1923,7 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "options.queryExpansion must be off, rules, or llm");
         };
         const thinking_mode = parseThinkingMode(options) orelse {
-            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be convergent, continuation, or expansive");
+            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, or expansive");
         };
 
         // The question is embedded once, for the search and for choosing a
@@ -8645,7 +8649,13 @@ pub const Runtime = struct {
             return supp;
         }
 
-        switch (thinking_mode) {
+        const effective_mode = if (thinking_mode == .auto)
+            try self.resolveAutoThinkingMode(allocator, query, scope)
+        else
+            thinking_mode;
+
+        switch (effective_mode) {
+            .auto => unreachable,
             .convergent => {
                 const rule_budget = (budget *| 35) / 100;
                 try self.collectMatchingCausalRules(
@@ -9583,7 +9593,887 @@ pub const Runtime = struct {
             }
         }
     }
+
+    fn resolveAutoThinkingMode(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        scope: Scope,
+    ) !ThinkingMode {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const where = try scopeWhere(arena, scope, &.{});
+        var has_scoped_hypothesis = false;
+        var matches_hypothesis_wake_trigger = false;
+        {
+            var h_it = self.store.iterateNodes(arena, .{ .label = "Hypothesis", .where = where });
+            defer h_it.deinit();
+            while (try h_it.next()) |hqid| {
+                const hnode = (try self.store.getNode(arena, hqid)) orelse continue;
+                const hparsed = std.json.parseFromSliceLeaky(Value, arena, hnode.properties_json, .{}) catch continue;
+                const hprops = objectValue(hparsed) orelse continue;
+                if (boolField(&hprops, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&hprops)) continue;
+                has_scoped_hypothesis = true;
+                const hstate = stringField(&hprops, "state") orelse "open";
+                if (!std.mem.eql(u8, hstate, "falsified") and !std.mem.eql(u8, hstate, "confirmed")) {
+                    if (arrayValue(hprops.get("wakeTriggers"))) |warr| {
+                        for (warr.items) |wv| {
+                            const trig = std.mem.trim(u8, stringValue(wv) orelse continue, " \t\r\n");
+                            if (trig.len >= 4 and std.ascii.indexOfIgnoreCase(query, trig) != null) {
+                                matches_hypothesis_wake_trigger = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (matches_hypothesis_wake_trigger) break;
+            }
+        }
+
+        var has_any_mechanism = false;
+        {
+            var m_it = self.store.iterateNodes(arena, .{ .label = "Mechanism" });
+            defer m_it.deinit();
+            while (try m_it.next()) |mqid| {
+                const mnode = (try self.store.getNode(arena, mqid)) orelse continue;
+                const mparsed = std.json.parseFromSliceLeaky(Value, arena, mnode.properties_json, .{}) catch continue;
+                const mprops = objectValue(mparsed) orelse continue;
+                if (boolField(&mprops, "deleted") orelse false) continue;
+                has_any_mechanism = true;
+                break;
+            }
+        }
+
+        var has_scoped_invariant = false;
+        {
+            var r_it = self.store.iterateNodes(arena, .{ .label = "CausalRule", .where = where });
+            defer r_it.deinit();
+            while (try r_it.next()) |rqid| {
+                const rnode = (try self.store.getNode(arena, rqid)) orelse continue;
+                const rparsed = std.json.parseFromSliceLeaky(Value, arena, rnode.properties_json, .{}) catch continue;
+                const rprops = objectValue(rparsed) orelse continue;
+                if (boolField(&rprops, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&rprops)) continue;
+                if (std.mem.eql(u8, stringField(&rprops, "ruleKind") orelse "causal_law", "invariant")) {
+                    has_scoped_invariant = true;
+                    break;
+                }
+            }
+        }
+
+        if (!has_scoped_hypothesis and !has_any_mechanism and !has_scoped_invariant) {
+            return .convergent;
+        }
+
+        if (isExactNeedleLookupQuery(query)) {
+            return .convergent;
+        }
+
+        if (has_scoped_hypothesis and (matches_hypothesis_wake_trigger or isContinuationResumeQuery(query))) {
+            return .continuation;
+        }
+
+        if ((has_any_mechanism or has_scoped_invariant) and isExpansiveSynthesisOrAnalogyQuery(query)) {
+            return .expansive;
+        }
+
+        return .convergent;
+    }
+
+    fn systemVerify(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: protocol.RpcId,
+        params: *const ObjectMap,
+    ) ![]u8 {
+        const check_leaks = boolField(params, "leaks") orelse true;
+        const schema_issues = try schema.verify(allocator, self.store);
+        defer {
+            for (schema_issues) |iss| {
+                allocator.free(iss.code);
+                allocator.free(iss.message);
+                if (iss.qid) |q| allocator.free(q);
+                if (iss.relatedQid) |rq| allocator.free(rq);
+            }
+            allocator.free(schema_issues);
+        }
+        const storage_issues = try self.store.verify(allocator);
+        defer {
+            for (storage_issues) |iss| {
+                allocator.free(iss.code);
+                allocator.free(iss.message);
+                if (iss.qid) |q| allocator.free(q);
+                if (iss.relatedQid) |rq| allocator.free(rq);
+            }
+            allocator.free(storage_issues);
+        }
+        const forgetting_issues = try forgetting.verify(allocator, self.store, .{ .leaks = check_leaks });
+        defer forgetting.freeIssues(allocator, forgetting_issues);
+
+        var all_issues = std.ArrayList(storage.VerificationIssue).empty;
+        defer all_issues.deinit(allocator);
+        try all_issues.appendSlice(allocator, schema_issues);
+        try all_issues.appendSlice(allocator, storage_issues);
+        try all_issues.appendSlice(allocator, forgetting_issues);
+
+        const checks_with_leaks = [_][]const u8{ "schema", "provenance", "temporal", "forgetting", "streams", "leaks" };
+        const checks_base = [_][]const u8{ "schema", "provenance", "temporal", "forgetting", "streams" };
+        const checks: []const []const u8 = if (check_leaks) &checks_with_leaks else &checks_base;
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .status = if (all_issues.items.len == 0) "ok" else "failed",
+                .checks = checks,
+                .issueCount = all_issues.items.len,
+                .issues = all_issues.items,
+            },
+        });
+    }
+
+    fn memoryDashboardSnapshot(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: protocol.RpcId,
+        params: *const ObjectMap,
+    ) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const scope_filter = parseScope(params);
+        const has_scope_filter = scope_filter.tenant_id != null or
+            scope_filter.user_id != null or
+            scope_filter.agent_id != null or
+            scope_filter.project_id != null;
+        const label_filter = optionalStringField(params, "label");
+        const focus_qid = optionalStringField(params, "focusQid");
+        const include_deleted = boolField(params, "includeDeleted") orelse false;
+        const hops_raw = integerField(params, "hops") orelse 2;
+        const max_hops: usize = @intCast(std.math.clamp(hops_raw, 1, 3));
+        const limit_raw = integerField(params, "limit") orelse 180;
+        const max_nodes: usize = @intCast(std.math.clamp(limit_raw, 10, 400));
+
+        const DashScopeInfo = struct {
+            tenantId: ?[]const u8 = null,
+            userId: ?[]const u8 = null,
+            agentId: ?[]const u8 = null,
+            projectId: ?[]const u8 = null,
+            count: usize = 0,
+        };
+        const DashLabelCount = struct {
+            label: []const u8,
+            count: usize,
+        };
+        const DashEdgeTypeCount = struct {
+            edgeType: []const u8,
+            count: usize,
+        };
+        const DashNode = struct {
+            qid: []const u8,
+            label: []const u8,
+            layer: []const u8,
+            title: []const u8,
+            subtitle: []const u8,
+            text: []const u8,
+            state: ?[]const u8 = null,
+            slotKey: ?[]const u8 = null,
+            validFrom: ?[]const u8 = null,
+            validTo: ?[]const u8 = null,
+            createdAt: ?[]const u8 = null,
+            privacyClass: []const u8 = "normal",
+            role: ?[]const u8 = null,
+            sessionId: ?[]const u8 = null,
+            ruleKind: ?[]const u8 = null,
+            abstractPattern: ?[]const u8 = null,
+            rejectionReason: ?[]const u8 = null,
+            wakeTriggers: []const []const u8 = &.{},
+            supportCount: ?i64 = null,
+            contrastCount: ?i64 = null,
+            deleted: bool = false,
+            tenantId: ?[]const u8 = null,
+            userId: ?[]const u8 = null,
+            agentId: ?[]const u8 = null,
+            projectId: ?[]const u8 = null,
+            hop: usize = 0,
+        };
+        const DashEdge = struct {
+            qid: []const u8,
+            from: []const u8,
+            to: []const u8,
+            edgeType: []const u8,
+        };
+        const DashSlotClaim = struct {
+            qid: []const u8,
+            label: []const u8,
+            state: []const u8,
+            text: []const u8,
+            validFrom: ?[]const u8 = null,
+            validTo: ?[]const u8 = null,
+            createdAt: ?[]const u8 = null,
+        };
+        const DashSlotChain = struct {
+            slotKey: []const u8,
+            currentText: ?[]const u8 = null,
+            claimCount: usize,
+            historyCount: usize,
+            claims: []const DashSlotClaim,
+        };
+        const DashSessionMsg = struct {
+            qid: []const u8,
+            label: []const u8,
+            role: []const u8,
+            text: []const u8,
+            createdAt: ?[]const u8 = null,
+        };
+        const DashSession = struct {
+            qid: []const u8,
+            sessionId: []const u8,
+            title: []const u8,
+            summary: ?[]const u8 = null,
+            createdAt: ?[]const u8 = null,
+            messageCount: usize = 0,
+            privacyClass: []const u8 = "normal",
+            projectId: ?[]const u8 = null,
+            userId: ?[]const u8 = null,
+            messages: []const DashSessionMsg = &.{},
+        };
+        const DashJobTypeStat = struct {
+            jobType: []const u8,
+            pending: usize = 0,
+            leased: usize = 0,
+            completed: usize = 0,
+            failed: usize = 0,
+        };
+        const DashTotals = struct {
+            nodes: usize = 0,
+            edges: usize = 0,
+            tombstones: usize = 0,
+            activeFacts: usize = 0,
+            supersededFacts: usize = 0,
+            openHypotheses: usize = 0,
+            falsifiedHypotheses: usize = 0,
+            mechanisms: usize = 0,
+            causalRules: usize = 0,
+            patterns: usize = 0,
+            summaries: usize = 0,
+            sessions: usize = 0,
+            rawEpisodes: usize = 0,
+            pendingJobs: usize = 0,
+        };
+
+        var totals = DashTotals{};
+        var label_counts_map: std.StringHashMapUnmanaged(usize) = .empty;
+        var scope_map: std.StringHashMapUnmanaged(DashScopeInfo) = .empty;
+        var job_stats_map: std.StringHashMapUnmanaged(DashJobTypeStat) = .empty;
+
+        var all_nodes_by_qid: std.StringHashMapUnmanaged(DashNode) = .empty;
+        var cog_tier = std.ArrayList([]const u8).empty;
+        var belief_tier = std.ArrayList([]const u8).empty;
+        var episode_tier = std.ArrayList([]const u8).empty;
+        var other_tier = std.ArrayList([]const u8).empty;
+
+        var mechanisms_out = std.ArrayList(DashNode).empty;
+        var hypotheses_out = std.ArrayList(DashNode).empty;
+        var rules_out = std.ArrayList(DashNode).empty;
+        var patterns_out = std.ArrayList(DashNode).empty;
+
+        var slot_claims_map: std.StringHashMapUnmanaged(std.ArrayList(DashSlotClaim)) = .empty;
+        var session_summary_by_sqid: std.StringHashMapUnmanaged(struct { title: []const u8, summary: []const u8 }) = .empty;
+        var session_msgs_by_sid: std.StringHashMapUnmanaged(std.ArrayList(DashSessionMsg)) = .empty;
+        var raw_sessions = std.ArrayList(struct {
+            qid: []const u8,
+            sid: []const u8,
+            created_at: ?[]const u8,
+            privacy: []const u8,
+            project_id: ?[]const u8,
+            user_id: ?[]const u8,
+        }).empty;
+
+        var it = self.store.iterateNodes(arena, .{});
+        defer it.deinit();
+        while (try it.next()) |qid_ref| {
+            const qid = try arena.dupe(u8, qid_ref);
+            const node = (try self.store.getNode(arena, qid)) orelse continue;
+            const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch continue;
+            const props = objectValue(parsed) orelse continue;
+
+            const is_del = boolField(&props, "deleted") orelse false;
+            if (is_del) {
+                totals.tombstones += 1;
+                if (!include_deleted) continue;
+            }
+
+            // Record discovered scopes across all live user/project nodes.
+            const t_id = optionalStringField(&props, "tenantId");
+            const u_id = optionalStringField(&props, "userId");
+            const a_id = optionalStringField(&props, "agentId");
+            const p_id = optionalStringField(&props, "projectId");
+            if (!is_del and (t_id != null or u_id != null or a_id != null or p_id != null)) {
+                const skey = try std.fmt.allocPrint(
+                    arena,
+                    "{s}\x1f{s}\x1f{s}\x1f{s}",
+                    .{ t_id orelse "", u_id orelse "", a_id orelse "", p_id orelse "" },
+                );
+                const gop = try scope_map.getOrPut(arena, skey);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{
+                        .tenantId = t_id,
+                        .userId = u_id,
+                        .agentId = a_id,
+                        .projectId = p_id,
+                        .count = 1,
+                    };
+                } else {
+                    gop.value_ptr.count += 1;
+                }
+            }
+
+            // Track global job stats regardless of scope filter.
+            if (std.mem.eql(u8, node.label, "Job")) {
+                const jtype = optionalStringField(&props, "jobType") orelse "generic";
+                const jstatus = optionalStringField(&props, "status") orelse "pending";
+                const jgop = try job_stats_map.getOrPut(arena, jtype);
+                if (!jgop.found_existing) {
+                    jgop.value_ptr.* = .{ .jobType = jtype };
+                }
+                if (std.mem.eql(u8, jstatus, "pending")) {
+                    jgop.value_ptr.pending += 1;
+                    totals.pendingJobs += 1;
+                } else if (std.mem.eql(u8, jstatus, "leased")) {
+                    jgop.value_ptr.leased += 1;
+                } else if (std.mem.eql(u8, jstatus, "completed")) {
+                    jgop.value_ptr.completed += 1;
+                } else if (std.mem.eql(u8, jstatus, "failed")) {
+                    jgop.value_ptr.failed += 1;
+                }
+            }
+
+            if (has_scope_filter and !scope_filter.matchesObject(&props)) continue;
+
+            totals.nodes += 1;
+            const lgop = try label_counts_map.getOrPut(arena, node.label);
+            if (!lgop.found_existing) lgop.value_ptr.* = 1 else lgop.value_ptr.* += 1;
+
+            const state_str = optionalStringField(&props, "state");
+            const slot_key = optionalStringField(&props, "slotKey") orelse optionalStringField(&props, "key");
+            const valid_from = optionalStringField(&props, "validFrom");
+            const valid_to = optionalStringField(&props, "validTo");
+            const created_at = eventTimestampFromObject(node.label, &props) orelse optionalStringField(&props, "createdAt");
+            const privacy = optionalStringField(&props, "privacyClass") orelse "normal";
+            const role = optionalStringField(&props, "role");
+            const session_id = optionalStringField(&props, "sessionId");
+            const rule_kind = optionalStringField(&props, "ruleKind");
+            const abstract_pat = optionalStringField(&props, "abstractPattern");
+            const rej_reason = optionalStringField(&props, "rejectionReason");
+            const sup_cnt = integerField(&props, "supportCount");
+            const con_cnt = integerField(&props, "contrastCount");
+
+            var triggers = std.ArrayList([]const u8).empty;
+            if (arrayValue(props.get("wakeTriggers"))) |warr| {
+                for (warr.items) |wv| {
+                    if (stringValue(wv)) |ws| try triggers.append(arena, ws);
+                }
+            }
+
+            const body_text = optionalStringField(&props, "text") orelse
+                optionalStringField(&props, "content") orelse
+                optionalStringField(&props, "summary") orelse
+                optionalStringField(&props, "canonicalName") orelse
+                optionalStringField(&props, "toolName") orelse
+                optionalStringField(&props, "title") orelse
+                optionalStringField(&props, "sessionId") orelse
+                node.qid;
+            const clamped_text = if (body_text.len > 900) body_text[0..utf8SafePrefixLen(body_text, 900)] else body_text;
+            const title_raw = optionalStringField(&props, "title") orelse
+                optionalStringField(&props, "canonicalName") orelse
+                optionalStringField(&props, "blockKey") orelse
+                slot_key orelse
+                abstract_pat orelse
+                optionalStringField(&props, "toolName") orelse
+                session_id orelse
+                clamped_text;
+            const clamped_title = if (title_raw.len > 96) title_raw[0..utf8SafePrefixLen(title_raw, 96)] else title_raw;
+            const subtitle = if (is_del)
+                "tombstone (deleted)"
+            else if (std.mem.eql(u8, state_str orelse "", "superseded"))
+                "superseded belief"
+            else if (std.mem.eql(u8, state_str orelse "", "falsified"))
+                "falsified hypothesis"
+            else if (rule_kind) |rk|
+                rk
+            else if (role) |r|
+                r
+            else if (state_str) |st|
+                st
+            else
+                node.label;
+
+            const layer = if (std.mem.eql(u8, node.label, "Mechanism") or
+                std.mem.eql(u8, node.label, "Hypothesis") or
+                std.mem.eql(u8, node.label, "CausalRule") or
+                std.mem.eql(u8, node.label, "Pattern"))
+                "cognition"
+            else if (std.mem.eql(u8, node.label, "Core") or
+                std.mem.eql(u8, node.label, "Fact") or
+                std.mem.eql(u8, node.label, "Preference") or
+                std.mem.eql(u8, node.label, "Procedure") or
+                std.mem.eql(u8, node.label, "Assertion") or
+                std.mem.eql(u8, node.label, "Summary") or
+                std.mem.eql(u8, node.label, "MemoryCard") or
+                std.mem.eql(u8, node.label, "Entity"))
+                "belief"
+            else if (std.mem.eql(u8, node.label, "Session") or
+                std.mem.eql(u8, node.label, "Turn") or
+                std.mem.eql(u8, node.label, "Episode") or
+                std.mem.eql(u8, node.label, "Message") or
+                std.mem.eql(u8, node.label, "Observation") or
+                std.mem.eql(u8, node.label, "ToolCall"))
+                "episode"
+            else
+                "internal";
+
+            const dnode = DashNode{
+                .qid = qid,
+                .label = node.label,
+                .layer = layer,
+                .title = clamped_title,
+                .subtitle = subtitle,
+                .text = clamped_text,
+                .state = state_str,
+                .slotKey = slot_key,
+                .validFrom = valid_from,
+                .validTo = valid_to,
+                .createdAt = created_at,
+                .privacyClass = privacy,
+                .role = role,
+                .sessionId = session_id,
+                .ruleKind = rule_kind,
+                .abstractPattern = abstract_pat,
+                .rejectionReason = rej_reason,
+                .wakeTriggers = try triggers.toOwnedSlice(arena),
+                .supportCount = sup_cnt,
+                .contrastCount = con_cnt,
+                .deleted = is_del,
+                .tenantId = t_id,
+                .userId = u_id,
+                .agentId = a_id,
+                .projectId = p_id,
+            };
+            try all_nodes_by_qid.put(arena, qid, dnode);
+
+            if (std.mem.eql(u8, node.label, "Mechanism")) {
+                totals.mechanisms += 1;
+                if (!is_del) try mechanisms_out.append(arena, dnode);
+            } else if (std.mem.eql(u8, node.label, "Hypothesis")) {
+                if (std.mem.eql(u8, state_str orelse "open", "falsified")) {
+                    totals.falsifiedHypotheses += 1;
+                } else {
+                    totals.openHypotheses += 1;
+                }
+                if (!is_del) try hypotheses_out.append(arena, dnode);
+            } else if (std.mem.eql(u8, node.label, "CausalRule")) {
+                totals.causalRules += 1;
+                if (!is_del) try rules_out.append(arena, dnode);
+            } else if (std.mem.eql(u8, node.label, "Pattern")) {
+                totals.patterns += 1;
+                if (!is_del) try patterns_out.append(arena, dnode);
+            } else if (std.mem.eql(u8, node.label, "Summary")) {
+                totals.summaries += 1;
+                if (!is_del) {
+                    if (optionalStringField(&props, "sessionQid")) |sqid| {
+                        try session_summary_by_sqid.put(arena, sqid, .{
+                            .title = optionalStringField(&props, "title") orelse clamped_title,
+                            .summary = optionalStringField(&props, "summary") orelse clamped_text,
+                        });
+                    }
+                }
+            } else if (std.mem.eql(u8, node.label, "Session")) {
+                totals.sessions += 1;
+                if (!is_del) {
+                    try raw_sessions.append(arena, .{
+                        .qid = qid,
+                        .sid = session_id orelse qid,
+                        .created_at = created_at,
+                        .privacy = privacy,
+                        .project_id = p_id,
+                        .user_id = u_id,
+                    });
+                }
+            } else if (std.mem.eql(u8, node.label, "Message") or
+                std.mem.eql(u8, node.label, "Observation") or
+                std.mem.eql(u8, node.label, "ToolCall"))
+            {
+                // Skip copy-only non-searchable shadow nodes if chunked? Keep original full Message for timeline!
+                totals.rawEpisodes += 1;
+                if (!is_del) {
+                    if (session_id) |sid| {
+                        const mgop = try session_msgs_by_sid.getOrPut(arena, sid);
+                        if (!mgop.found_existing) mgop.value_ptr.* = .empty;
+                        if (mgop.value_ptr.items.len < 24) {
+                            try mgop.value_ptr.append(arena, .{
+                                .qid = qid,
+                                .label = node.label,
+                                .role = role orelse (if (std.mem.eql(u8, node.label, "Observation")) "observation" else if (std.mem.eql(u8, node.label, "ToolCall")) "tool" else "user"),
+                                .text = clamped_text,
+                                .createdAt = created_at,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if (!is_del and (isSlotMemoryLabel(node.label) or std.mem.eql(u8, node.label, "Assertion"))) {
+                if (std.mem.eql(u8, state_str orelse "current", "superseded")) {
+                    totals.supersededFacts += 1;
+                } else {
+                    totals.activeFacts += 1;
+                }
+                if (slot_key) |sk| {
+                    const sgop = try slot_claims_map.getOrPut(arena, sk);
+                    if (!sgop.found_existing) sgop.value_ptr.* = .empty;
+                    try sgop.value_ptr.append(arena, .{
+                        .qid = qid,
+                        .label = node.label,
+                        .state = state_str orelse "current",
+                        .text = clamped_text,
+                        .validFrom = valid_from,
+                        .validTo = valid_to,
+                        .createdAt = created_at,
+                    });
+                }
+            }
+
+            if (label_filter) |lf| {
+                if (lf.len > 0 and !std.mem.eql(u8, node.label, lf)) continue;
+            } else {
+                // In default overview, skip low-level chunks & internal job/event nodes so canvas stays high-signal.
+                if (std.mem.eql(u8, node.label, "Chunk") or
+                    std.mem.eql(u8, node.label, "Job") or
+                    std.mem.eql(u8, node.label, "Turn") or
+                    std.mem.eql(u8, node.label, "AuditEvent") or
+                    std.mem.eql(u8, node.label, "RetrievalEvent") or
+                    std.mem.eql(u8, node.label, "Feedback"))
+                {
+                    continue;
+                }
+            }
+
+            if (std.mem.eql(u8, layer, "cognition")) {
+                try cog_tier.append(arena, qid);
+            } else if (std.mem.eql(u8, layer, "belief")) {
+                try belief_tier.append(arena, qid);
+            } else if (std.mem.eql(u8, layer, "episode")) {
+                try episode_tier.append(arena, qid);
+            } else {
+                try other_tier.append(arena, qid);
+            }
+        }
+
+        // Load all edges once for edge counts + induced subgraph + BFS neighborhood.
+        const raw_edges = try self.store.findEdges(arena, .{ .limit = storage.unlimited });
+        totals.edges = raw_edges.len;
+        var edge_counts_map: std.StringHashMapUnmanaged(usize) = .empty;
+        for (raw_edges) |e| {
+            const egop = try edge_counts_map.getOrPut(arena, e.edge_type);
+            if (!egop.found_existing) egop.value_ptr.* = 1 else egop.value_ptr.* += 1;
+        }
+
+        var selected_qids: std.StringHashMapUnmanaged(usize) = .empty;
+        var ordered_qids = std.ArrayList([]const u8).empty;
+
+        if (focus_qid) |fqid| {
+            if (fqid.len > 0 and all_nodes_by_qid.contains(fqid)) {
+                try selected_qids.put(arena, fqid, 0);
+                try ordered_qids.append(arena, fqid);
+                var q_idx: usize = 0;
+                while (q_idx < ordered_qids.items.len and ordered_qids.items.len < max_nodes) : (q_idx += 1) {
+                    const cur = ordered_qids.items[q_idx];
+                    const cur_hop = selected_qids.get(cur) orelse 0;
+                    if (cur_hop >= max_hops) continue;
+                    for (raw_edges) |e| {
+                        if (ordered_qids.items.len >= max_nodes) break;
+                        const neighbor: ?[]const u8 = if (std.mem.eql(u8, e.from_qid, cur))
+                            e.to_qid
+                        else if (std.mem.eql(u8, e.to_qid, cur))
+                            e.from_qid
+                        else
+                            null;
+                        if (neighbor) |nb| {
+                            if (!selected_qids.contains(nb) and all_nodes_by_qid.contains(nb)) {
+                                try selected_qids.put(arena, nb, cur_hop + 1);
+                                try ordered_qids.append(arena, nb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ordered_qids.items.len == 0) {
+            const tiers = [_][]const []const u8{
+                cog_tier.items,
+                belief_tier.items,
+                episode_tier.items,
+                other_tier.items,
+            };
+            for (tiers) |tier| {
+                for (tier) |qid| {
+                    if (ordered_qids.items.len >= max_nodes) break;
+                    if (!selected_qids.contains(qid)) {
+                        try selected_qids.put(arena, qid, 0);
+                        try ordered_qids.append(arena, qid);
+                    }
+                }
+            }
+            // Pull in 1-hop evidence/session neighbors of cognitive & belief nodes if budget remains.
+            const seed_len = ordered_qids.items.len;
+            for (0..seed_len) |s_idx| {
+                if (ordered_qids.items.len >= max_nodes) break;
+                const cur = ordered_qids.items[s_idx];
+                for (raw_edges) |e| {
+                    if (ordered_qids.items.len >= max_nodes) break;
+                    const nb: ?[]const u8 = if (std.mem.eql(u8, e.from_qid, cur))
+                        e.to_qid
+                    else if (std.mem.eql(u8, e.to_qid, cur))
+                        e.from_qid
+                    else
+                        null;
+                    if (nb) |n_qid| {
+                        if (!selected_qids.contains(n_qid) and all_nodes_by_qid.contains(n_qid)) {
+                            const cand = all_nodes_by_qid.get(n_qid).?;
+                            if (!std.mem.eql(u8, cand.label, "Chunk") and !std.mem.eql(u8, cand.label, "Job")) {
+                                try selected_qids.put(arena, n_qid, 1);
+                                try ordered_qids.append(arena, n_qid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var subgraph_nodes = std.ArrayList(DashNode).empty;
+        for (ordered_qids.items) |qid| {
+            if (all_nodes_by_qid.get(qid)) |dn| {
+                var copy = dn;
+                copy.hop = selected_qids.get(qid) orelse 0;
+                try subgraph_nodes.append(arena, copy);
+            }
+        }
+
+        var subgraph_edges = std.ArrayList(DashEdge).empty;
+        for (raw_edges) |e| {
+            if (selected_qids.contains(e.from_qid) and selected_qids.contains(e.to_qid)) {
+                try subgraph_edges.append(arena, .{
+                    .qid = e.qid,
+                    .from = e.from_qid,
+                    .to = e.to_qid,
+                    .edgeType = e.edge_type,
+                });
+            }
+        }
+
+        var label_counts = std.ArrayList(DashLabelCount).empty;
+        {
+            var l_it = label_counts_map.iterator();
+            while (l_it.next()) |entry| {
+                try label_counts.append(arena, .{ .label = entry.key_ptr.*, .count = entry.value_ptr.* });
+            }
+            std.sort.insertion(DashLabelCount, label_counts.items, {}, struct {
+                fn before(_: void, l: DashLabelCount, r: DashLabelCount) bool {
+                    return if (l.count != r.count) l.count > r.count else std.mem.order(u8, l.label, r.label) == .lt;
+                }
+            }.before);
+        }
+
+        var edge_counts = std.ArrayList(DashEdgeTypeCount).empty;
+        {
+            var e_it = edge_counts_map.iterator();
+            while (e_it.next()) |entry| {
+                try edge_counts.append(arena, .{ .edgeType = entry.key_ptr.*, .count = entry.value_ptr.* });
+            }
+            std.sort.insertion(DashEdgeTypeCount, edge_counts.items, {}, struct {
+                fn before(_: void, l: DashEdgeTypeCount, r: DashEdgeTypeCount) bool {
+                    return if (l.count != r.count) l.count > r.count else std.mem.order(u8, l.edgeType, r.edgeType) == .lt;
+                }
+            }.before);
+        }
+
+        var scopes_out = std.ArrayList(DashScopeInfo).empty;
+        {
+            var sc_it = scope_map.iterator();
+            while (sc_it.next()) |entry| {
+                try scopes_out.append(arena, entry.value_ptr.*);
+            }
+            std.sort.insertion(DashScopeInfo, scopes_out.items, {}, struct {
+                fn before(_: void, l: DashScopeInfo, r: DashScopeInfo) bool {
+                    return l.count > r.count;
+                }
+            }.before);
+        }
+
+        var slot_chains = std.ArrayList(DashSlotChain).empty;
+        {
+            var sl_it = slot_claims_map.iterator();
+            while (sl_it.next()) |entry| {
+                if (slot_chains.items.len >= 80) break;
+                const claims = entry.value_ptr.items;
+                var cur_text: ?[]const u8 = null;
+                var hist_cnt: usize = 0;
+                for (claims) |cl| {
+                    if (std.mem.eql(u8, cl.state, "current") and cur_text == null) {
+                        cur_text = cl.text;
+                    } else if (std.mem.eql(u8, cl.state, "superseded")) {
+                        hist_cnt += 1;
+                    }
+                }
+                try slot_chains.append(arena, .{
+                    .slotKey = entry.key_ptr.*,
+                    .currentText = cur_text,
+                    .claimCount = claims.len,
+                    .historyCount = hist_cnt,
+                    .claims = claims,
+                });
+            }
+            std.sort.insertion(DashSlotChain, slot_chains.items, {}, struct {
+                fn before(_: void, l: DashSlotChain, r: DashSlotChain) bool {
+                    if (l.historyCount != r.historyCount) return l.historyCount > r.historyCount;
+                    return std.mem.order(u8, l.slotKey, r.slotKey) == .lt;
+                }
+            }.before);
+        }
+
+        var sessions_out = std.ArrayList(DashSession).empty;
+        {
+            const start_idx = if (raw_sessions.items.len > 45) raw_sessions.items.len - 45 else 0;
+            var s_idx = raw_sessions.items.len;
+            while (s_idx > start_idx) {
+                s_idx -= 1;
+                const rs = raw_sessions.items[s_idx];
+                const sum_info = session_summary_by_sqid.get(rs.qid);
+                const msgs: []const DashSessionMsg = if (session_msgs_by_sid.get(rs.sid)) |ml| ml.items else &.{};
+                try sessions_out.append(arena, .{
+                    .qid = rs.qid,
+                    .sessionId = rs.sid,
+                    .title = if (sum_info) |si| si.title else rs.sid,
+                    .summary = if (sum_info) |si| si.summary else null,
+                    .createdAt = rs.created_at,
+                    .messageCount = msgs.len,
+                    .privacyClass = rs.privacy,
+                    .projectId = rs.project_id,
+                    .userId = rs.user_id,
+                    .messages = msgs,
+                });
+            }
+        }
+
+        var job_types_out = std.ArrayList(DashJobTypeStat).empty;
+        {
+            var jt_it = job_stats_map.iterator();
+            while (jt_it.next()) |entry| {
+                try job_types_out.append(arena, entry.value_ptr.*);
+            }
+        }
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .totals = totals,
+                .labelCounts = label_counts.items,
+                .edgeTypeCounts = edge_counts.items,
+                .scopes = scopes_out.items,
+                .nodes = subgraph_nodes.items,
+                .edges = subgraph_edges.items,
+                .slotChains = slot_chains.items,
+                .cognition = .{
+                    .mechanisms = mechanisms_out.items,
+                    .hypotheses = hypotheses_out.items,
+                    .rules = rules_out.items,
+                    .patterns = patterns_out.items,
+                },
+                .sessions = sessions_out.items,
+                .jobs = job_types_out.items,
+            },
+        });
+    }
+
+    fn memoryDashboardEvents(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: protocol.RpcId,
+        params: *const ObjectMap,
+    ) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const after_raw = integerField(params, "after") orelse 0;
+        const after_seq: u64 = if (after_raw > 0) @intCast(after_raw) else 0;
+        const limit_raw = integerField(params, "limit") orelse 40;
+        const per_stream_limit: usize = @intCast(std.math.clamp(limit_raw, 1, 100));
+
+        const DashStreamEvent = struct {
+            stream: []const u8,
+            sequence: u64,
+            payloadJson: []const u8,
+        };
+
+        const watched_streams = [_][]const u8{
+            streams.raw_event,
+            streams.fact_upserted,
+            streams.extract_completed,
+            streams.consolidate_completed,
+            streams.summary_completed,
+            streams.pattern_completed,
+            streams.forget_completed,
+            streams.retrieval_logged,
+            streams.feedback_received,
+            streams.audit,
+        };
+
+        var events = std.ArrayList(DashStreamEvent).empty;
+        var max_seq: u64 = after_seq;
+        for (watched_streams) |sname| {
+            const entries = self.store.readStream(arena, sname, 0, per_stream_limit) catch continue;
+            for (entries) |entry| {
+                if (entry.sequence <= after_seq) continue;
+                if (entry.sequence > max_seq) max_seq = entry.sequence;
+                try events.append(arena, .{
+                    .stream = entry.stream,
+                    .sequence = entry.sequence,
+                    .payloadJson = entry.payload_json,
+                });
+            }
+        }
+
+        std.sort.insertion(DashStreamEvent, events.items, {}, struct {
+            fn before(_: void, l: DashStreamEvent, r: DashStreamEvent) bool {
+                return l.sequence < r.sequence;
+            }
+        }.before);
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .lastSequence = max_seq,
+                .events = events.items,
+            },
+        });
+    }
 };
+
+fn utf8SafePrefixLen(text: []const u8, max_bytes: usize) usize {
+    if (text.len <= max_bytes) return text.len;
+    var cut = max_bytes;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    return if (cut == 0) max_bytes else cut;
+}
 
 /// One message of an extract job's source episode. Strings are owned.
 const ExtractSource = struct {
@@ -11059,11 +11949,12 @@ const OwnedRerankTrace = struct {
 
 /// `options.thinkingMode` (default `convergent`). Null when invalid.
 fn parseThinkingMode(options: ?ObjectMap) ?ThinkingMode {
-    const opts = options orelse return .convergent;
-    const value = opts.get("thinkingMode") orelse return .convergent;
+    const opts = options orelse return .auto;
+    const value = opts.get("thinkingMode") orelse return .auto;
     return switch (value) {
-        .null => .convergent,
+        .null => .auto,
         .string => |text| {
+            if (std.mem.eql(u8, text, "auto")) return .auto;
             if (std.mem.eql(u8, text, "convergent")) return .convergent;
             if (std.mem.eql(u8, text, "continuation")) return .continuation;
             if (std.mem.eql(u8, text, "expansive")) return .expansive;
@@ -11071,6 +11962,96 @@ fn parseThinkingMode(options: ?ObjectMap) ?ThinkingMode {
         },
         else => null,
     };
+}
+
+fn isExactNeedleLookupQuery(query: []const u8) bool {
+    const broad_cues = [_][]const u8{
+        "why ",         "why\n",       "how do",      "how does",
+        "pattern",      "consistent",  "propos",      "pitch",
+        "architect",    "design",      "collide",     "collision",
+        "constraint",   "tradeoff",    "trade-off",   "should we",
+        "critique",     "evaluate",    "violat",      "ruled out",
+        "rule out",     "hypothesis",  "hypotheses",  "leave off",
+        "left off",     "pick back",   "picking",     "resume",
+        "shed light",   "open theory", "analog",      "mechanism",
+    };
+    for (broad_cues) |cue| {
+        if (std.ascii.indexOfIgnoreCase(query, cue) != null) return false;
+    }
+    const needle_cues = [_][]const u8{
+        "what did i get",
+        "what did my ",
+        "what exact",
+        "which exact",
+        "exact ",
+        "serial number",
+        "escalation code",
+        "pager ",
+        "checksum",
+        "port number",
+        "phone number",
+        "email address",
+        "when did ",
+        "what date ",
+        "who assigned",
+    };
+    for (needle_cues) |cue| {
+        if (std.ascii.indexOfIgnoreCase(query, cue) != null) return true;
+    }
+    return false;
+}
+
+fn isContinuationResumeQuery(query: []const u8) bool {
+    const cues = [_][]const u8{
+        "leave off",
+        "left off",
+        "pick back",
+        "picking",
+        "back up",
+        "resume",
+        "resuming",
+        "ruled out",
+        "rule out",
+        "hypothesis",
+        "hypotheses",
+        "open theory",
+        "remaining open",
+        "shed light",
+        "unresolved",
+        "intermittent",
+        "status of our",
+        "verify next",
+        "test next",
+        "check next",
+        "waiting on",
+        "paused",
+    };
+    for (cues) |cue| {
+        if (std.ascii.indexOfIgnoreCase(query, cue) != null) return true;
+    }
+    return false;
+}
+
+fn isExpansiveSynthesisOrAnalogyQuery(query: []const u8) bool {
+    if (Runtime.isProposalOrConstraintQuery(query)) return true;
+    const cues = [_][]const u8{
+        "analog",
+        "prior work",
+        "another service",
+        "other project",
+        "mechanism",
+        "versus together",
+        "individually versus",
+        "starv",
+        "inversion",
+        "deadlock",
+        "unified",
+        "across our",
+    };
+    for (cues) |cue| {
+        if (std.ascii.indexOfIgnoreCase(query, cue) != null) return true;
+    }
+    return false;
 }
 
 const CognitiveRetrievalSupplement = struct {
@@ -21440,6 +22421,90 @@ test "cognition retrieval deduplicates leading sections and strictly enforces bu
             try std.testing.expect(std.mem.indexOf(u8, prompt, "<patterns>") == null);
         }
     }
+}
+
+test "auto thinkingMode routes needle lookups, paused-hypothesis resumes, and structural critiques while dashboard RPCs expose graph and verify state" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var pstore = PatternTestStore.init(harness.adapter());
+    var runtime = Runtime.initWithOptions(pstore.adapter(), harness.health(), .{});
+    defer runtime.deinit();
+
+    // Seed an episode + paused hypothesis + structural mechanism so auto-routing has cognitive nodes in scope.
+    const rem_req =
+        \\{"jsonrpc":"2.0","id":"rem1","method":"memory.remember","params":{"sessionId":"rt-lab-1","scope":{"userId":"u_auto","projectId":"repo:auto"},"messages":[{"role":"user","createdAt":"2026-03-01T10:00:00Z","content":"Purchased ergonomic desk chair for $429.00 on March 1. Also paused audio glitch investigation: suspect priority inversion on rt_ring_mutex until we test PTHREAD_PRIO_INHERIT under synth load."}],"observations":[{"type":"hypothesis_note","createdAt":"2026-03-01T10:01:00Z","content":"Hypothesis: uninherited rt_ring_mutex causes audio glitch when telemetry logger holds lock; blocked until PTHREAD_PRIO_INHERIT benchmark runs. Mechanism: unbounded producer coupling without backpressure or priority inheritance starves bounded real-time consumers."}],"extract":true}}
+    ;
+    const rem_resp = try runtime.dispatch(allocator, rem_req);
+    allocator.free(rem_resp);
+
+    // Explicitly insert a Hypothesis and Mechanism node in scope to verify intent routing deterministically.
+    try pstore.adapter().putNode(.{
+        .qid = "q_hyp_auto_test",
+        .label = "Hypothesis",
+        .properties_json =
+        \\{"state":"paused","text":"Priority inversion on rt_ring_mutex causes audio dropouts until PTHREAD_PRIO_INHERIT is benchmarked.","confidence":0.82,"wakeTriggers":["PTHREAD_PRIO_INHERIT","rt_ring_mutex"],"userId":"u_auto","projectId":"repo:auto","privacyClass":"normal","deleted":false}
+        ,
+    });
+    try pstore.adapter().putNode(.{
+        .qid = "q_mech_auto_test",
+        .label = "Mechanism",
+        .properties_json =
+        \\{"state":"active","title":"Uninherited lock coupling under real-time deadline","abstractPattern":"Bounded real-time consumer sharing a non-priority-inheriting lock with background writers suffers deadline starvation","text":"Separate lock domains or enforce priority inheritance whenever a bounded-latency consumer shares synchronization with background flushers.","confidence":0.91,"supportCount":3,"userId":"u_auto","projectId":"repo:auto","privacyClass":"normal","deleted":false}
+        ,
+    });
+
+    const scope = Scope{ .user_id = "u_auto", .project_id = "repo:auto" };
+    try std.testing.expectEqual(
+        ThinkingMode.convergent,
+        try runtime.resolveAutoThinkingMode(allocator, "What did I pay for the ergonomic desk chair on March 1?", scope),
+    );
+    try std.testing.expectEqual(
+        ThinkingMode.continuation,
+        try runtime.resolveAutoThinkingMode(allocator, "We just enabled PTHREAD_PRIO_INHERIT on rt_ring_mutex; what should we verify next?", scope),
+    );
+    try std.testing.expectEqual(
+        ThinkingMode.expansive,
+        try runtime.resolveAutoThinkingMode(allocator, "Review this architecture rollout proposal and critique what structural failure mode or invariant breaks across domains.", scope),
+    );
+
+    // Verify omitted thinkingMode defaults to auto in memory.retrieve (needle lookup omits Reasoning Frontier header).
+    const needle_resp = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"q_needle\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"What did I pay for the ergonomic desk chair on March 1?\",\"scope\":{\"userId\":\"u_auto\",\"projectId\":\"repo:auto\"},\"budgetTokens\":600}}",
+    );
+    defer allocator.free(needle_resp);
+    var needle_parsed = try std.json.parseFromSlice(Value, allocator, needle_resp, .{});
+    defer needle_parsed.deinit();
+    const needle_prompt = needle_parsed.value.object.get("result").?.object.get("prompt").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, needle_prompt, "## Reasoning Frontier") == null);
+
+    // Verify dashboard snapshot, events, and system.verify RPCs.
+    const snap_resp = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"snap1\",\"method\":\"memory.dashboard.snapshot\",\"params\":{\"maxNodes\":50}}",
+    );
+    defer allocator.free(snap_resp);
+    var snap_parsed = try std.json.parseFromSlice(Value, allocator, snap_resp, .{});
+    defer snap_parsed.deinit();
+    const snap_res = snap_parsed.value.object.get("result").?.object;
+    try std.testing.expect(snap_res.get("totals").?.object.get("nodes").?.integer >= 3);
+    try std.testing.expectEqual(@as(usize, 1), snap_res.get("cognition").?.object.get("hypotheses").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), snap_res.get("cognition").?.object.get("mechanisms").?.array.items.len);
+
+    const ev_resp = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ev1\",\"method\":\"memory.dashboard.events\",\"params\":{\"after\":0,\"limit\":10}}",
+    );
+    defer allocator.free(ev_resp);
+    try std.testing.expect(std.mem.indexOf(u8, ev_resp, "\"events\"") != null);
+
+    const ver_resp = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ver1\",\"method\":\"system.verify\",\"params\":{\"leaks\":true}}",
+    );
+    defer allocator.free(ver_resp);
+    try std.testing.expect(std.mem.indexOf(u8, ver_resp, "\"status\":\"ok\"") != null);
 }
 
 test {

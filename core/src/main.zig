@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const cognition = @import("cognition.zig");
 const daemon = @import("daemon.zig");
+const dashboard = @import("dashboard.zig");
 const in_memory_storage = @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
@@ -284,15 +285,28 @@ pub fn main(init: std.process.Init) !void {
 
     // Launch external Python tools before opening LatticeDB so the parent Zig
     // process never holds an exclusive file lock while the child runs.
-    if (std.mem.eql(u8, cmd_args[0], "proxy") or std.mem.eql(u8, cmd_args[0], "dashboard")) {
-        const script_rel = if (std.mem.eql(u8, cmd_args[0], "proxy"))
-            "scripts/quipu_proxy.py"
-        else
-            "scripts/quipu_dashboard.py";
-        runPythonTool(init.io, allocator, init.environ_map, exe_arg, script_rel, cmd_args[1..], config.db_path, socket_path) catch {
+    if (std.mem.eql(u8, cmd_args[0], "proxy")) {
+        runPythonTool(init.io, allocator, init.environ_map, exe_arg, "scripts/quipu_proxy.py", cmd_args[1..], config.db_path, socket_path) catch {
             std.process.exit(1);
         };
         return;
+    }
+
+    const dashboard_opts: ?dashboard.DashboardOptions = if (isDashboardCommand(cmd_args))
+        parseDashboardArgs(cmd_args[1..], config.db_path) catch {
+            try printStartupError(init.io, "invalid dashboard arguments; usage: quipu dashboard [--host 127.0.0.1] [--port 7338] [--open] [--read-only]");
+            std.process.exit(1);
+        }
+    else
+        null;
+
+    if (dashboard_opts) |dash_opts| {
+        if (socket_path) |sp| {
+            if (daemon.isDaemonAlive(allocator, init.io, sp)) {
+                try runDashboardOverDaemonSocket(init.io, allocator, sp, dash_opts);
+                return;
+            }
+        }
     }
 
     const http_address: ?std.Io.net.IpAddress = if (config.http_listen orelse init.environ_map.get("QUIPU_HTTP_LISTEN") orelse file_config.http_listen) |raw_http|
@@ -334,14 +348,30 @@ pub fn main(init: std.process.Init) !void {
     const worker_interval_ms = workerIntervalFromConfig(config, file_config, init.environ_map);
 
     if (build_options.enable_lattice and config.db_path != null) {
-        const lattice_options = latticeOptionsFromConfig(arena, init.io, init.environ_map, config, file_config, true) catch |err| {
+        var lattice_options = latticeOptionsFromConfig(arena, init.io, init.environ_map, config, file_config, true) catch |err| {
             try reportLatticeConfigError(init.io, err);
             std.process.exit(1);
         };
+        if (dashboard_opts != null and config.vector_dimensions == null) {
+            if (lattice_storage.LatticeAdapter.storedVectorDimensions(init.io, config.db_path.?)) |stored_dims| {
+                lattice_options.vector_dimensions = stored_dims;
+                lattice_options.page_size = normalizePageSize(@max(lattice_options.page_size, pageSizeForVectorDimensions(stored_dims)));
+                lattice_options.adopt_existing_dimensions = true;
+            }
+        }
         var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
-        runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
+        runtime_options.background_workers = if (dashboard_opts != null and dashboard_opts.?.read_only)
+            false
+        else
+            backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
         runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
         var adapter_state = lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, lattice_options) catch |err| {
+            if (err == error.DatabaseLocked and socket_path != null and dashboard_opts != null) {
+                if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
+                    try runDashboardOverDaemonSocket(init.io, allocator, socket_path.?, dashboard_opts.?);
+                    return;
+                }
+            }
             if (err == error.DatabaseLocked and socket_path != null and commandCanProxyViaDaemon(cmd_args)) {
                 if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
                     const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, socket_path.?) catch |proxy_err| {
@@ -405,7 +435,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard --port 7338 | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -1898,6 +1928,17 @@ fn runCommand(
         return;
     }
 
+    if (std.mem.eql(u8, command, "dashboard") or std.mem.eql(u8, command, "studio")) {
+        const dash_opts = parseDashboardArgs(sub_args, runtime.health.db_path) catch {
+            return printCliError(stdout, allocator, "invalid dashboard arguments; usage: quipu dashboard [--host 127.0.0.1] [--port 7338] [--open] [--read-only]");
+        };
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+        const stderr = &stderr_file_writer.interface;
+        defer stderr.flush() catch {};
+        return dashboard.serve(io, allocator, .{ .runtime = runtime }, stdout, stderr, dash_opts);
+    }
+
     if (std.mem.eql(u8, command, "serve-stdio")) {
         return daemon.serve(io, allocator, runtime, stdout, .{
             .socket_path = socket_path,
@@ -2194,6 +2235,7 @@ fn commandUsesDefaultDb(cmd_args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "compile-core") or
         std.mem.eql(u8, command, "proxy") or
         std.mem.eql(u8, command, "dashboard") or
+        std.mem.eql(u8, command, "studio") or
         std.mem.eql(u8, command, "verify") or
         std.mem.eql(u8, command, "jobs");
 }
@@ -3146,4 +3188,77 @@ test "parseCognitionRunArgs parses optional scope, owner, and limit flags cleanl
 
     try std.testing.expectError(error.InvalidArgs, parseCognitionRunArgs(&.{ "--limit", "0" }));
     try std.testing.expectError(error.InvalidArgs, parseCognitionRunArgs(&.{"--bogus"}));
+}
+
+fn isDashboardCommand(cmd_args: []const [:0]const u8) bool {
+    return cmd_args.len > 0 and
+        (std.mem.eql(u8, cmd_args[0], "dashboard") or std.mem.eql(u8, cmd_args[0], "studio"));
+}
+
+fn parseDashboardArgs(sub_args: []const [:0]const u8, db_path: ?[]const u8) !dashboard.DashboardOptions {
+    var opts = dashboard.DashboardOptions{
+        .db_path = db_path,
+    };
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const arg: []const u8 = sub_args[i];
+        if (std.mem.eql(u8, arg, "--host")) {
+            if (i + 1 >= sub_args.len) return error.InvalidArgs;
+            i += 1;
+            opts.host = sub_args[i];
+        } else if (std.mem.eql(u8, arg, "--port") or std.mem.eql(u8, arg, "-p")) {
+            if (i + 1 >= sub_args.len) return error.InvalidArgs;
+            i += 1;
+            opts.port = std.fmt.parseInt(u16, sub_args[i], 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--open")) {
+            opts.open_browser = true;
+        } else if (std.mem.eql(u8, arg, "--read-only") or std.mem.eql(u8, arg, "--readonly")) {
+            opts.read_only = true;
+        } else {
+            return error.InvalidArgs;
+        }
+    }
+    return opts;
+}
+
+fn runDashboardOverDaemonSocket(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    socket_path: []const u8,
+    dash_opts: dashboard.DashboardOptions,
+) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const stderr = &stderr_file_writer.interface;
+    defer stderr.flush() catch {};
+
+    try dashboard.serve(io, allocator, .{ .daemon_socket = socket_path }, stdout, stderr, dash_opts);
+}
+
+test "parseDashboardArgs supports dashboard and studio CLI flags" {
+    try std.testing.expect(isDashboardCommand(&.{"dashboard"}));
+    try std.testing.expect(isDashboardCommand(&.{"studio"}));
+    try std.testing.expect(!isDashboardCommand(&.{"serve"}));
+
+    const defaults = try parseDashboardArgs(&.{}, "/tmp/demo.lattice");
+    try std.testing.expectEqualStrings("127.0.0.1", defaults.host);
+    try std.testing.expectEqual(@as(u16, 7338), defaults.port);
+    try std.testing.expect(!defaults.open_browser);
+    try std.testing.expect(!defaults.read_only);
+    try std.testing.expectEqualStrings("/tmp/demo.lattice", defaults.db_path.?);
+
+    const custom = try parseDashboardArgs(&.{ "--host", "localhost", "--port", "0", "--open", "--read-only" }, null);
+    try std.testing.expectEqualStrings("localhost", custom.host);
+    try std.testing.expectEqual(@as(u16, 0), custom.port);
+    try std.testing.expect(custom.open_browser);
+    try std.testing.expect(custom.read_only);
+    try std.testing.expectEqual(@as(?[]const u8, null), custom.db_path);
+
+    try std.testing.expectError(error.InvalidArgs, parseDashboardArgs(&.{ "--port", "99999" }, null));
+    try std.testing.expectError(error.InvalidArgs, parseDashboardArgs(&.{"--unknown"}, null));
 }
