@@ -446,6 +446,21 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/observability")) {
             return try handleGetObservability(allocator, state);
         }
+        if (std.mem.eql(u8, path, "/api/sessions")) {
+            return try handleGetSessions(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/session-transcript")) {
+            return try handleGetSessionTranscript(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/entity-dossier")) {
+            return try handleGetEntityDossier(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/belief-timeline")) {
+            return try handleGetBeliefTimeline(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/neighbors")) {
+            return try handleGetNeighbors(allocator, state, query);
+        }
         if (std.mem.eql(u8, path, "/api/node")) {
             return try handleGetNode(allocator, state, query);
         }
@@ -454,6 +469,9 @@ pub fn handleHttpRequest(
         }
         if (std.mem.eql(u8, path, "/api/verify")) {
             return try forwardRpc(allocator, state, "system.verify", "{\"leaks\":true}");
+        }
+        if (std.mem.eql(u8, path, "/api/llm-config")) {
+            return try forwardRpc(allocator, state, "memory.dashboard.llm_config", "{}");
         }
         return jsonError(allocator, 404, "Not Found", "Unknown GET endpoint");
     }
@@ -473,6 +491,9 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/forget-preview")) {
             return try handleForgetPreview(allocator, state, clean_body);
         }
+        if (std.mem.eql(u8, path, "/api/why-missed")) {
+            return try forwardRpc(allocator, state, "memory.dashboard.why_missed", clean_body);
+        }
 
         // Mutating endpoints enforce read-only guard!
         if (state.read_only) {
@@ -481,6 +502,12 @@ pub fn handleHttpRequest(
 
         if (std.mem.eql(u8, path, "/api/remember")) {
             return try forwardRpc(allocator, state, "memory.remember", clean_body);
+        }
+        if (std.mem.eql(u8, path, "/api/curate")) {
+            return try forwardRpc(allocator, state, "memory.dashboard.curate", clean_body);
+        }
+        if (std.mem.eql(u8, path, "/api/entity-curate")) {
+            return try forwardRpc(allocator, state, "memory.dashboard.entity_curate", clean_body);
         }
         if (std.mem.eql(u8, path, "/api/feedback")) {
             return try forwardRpc(allocator, state, "memory.feedback", clean_body);
@@ -500,6 +527,9 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/core-update")) {
             return try forwardRpc(allocator, state, "memory.core.update", clean_body);
         }
+        if (std.mem.eql(u8, path, "/api/llm-config")) {
+            return try forwardRpc(allocator, state, "memory.dashboard.llm_config", clean_body);
+        }
         return jsonError(allocator, 404, "Not Found", "Unknown POST endpoint");
     }
 
@@ -508,12 +538,14 @@ pub fn handleHttpRequest(
 
 fn handleGetInfo(allocator: Allocator, state: *DashboardState) !HttpResponse {
     const health_val = try callRpcResultValue(allocator, state, "system.health", "{}");
+    const llm_val = callRpcResultValue(allocator, state, "memory.dashboard.llm_config", "{}") catch Value.null;
     const body = try stringifyAlloc(allocator, .{
         .readOnly = state.read_only,
         .backendMode = state.backendModeName(),
         .dbPath = state.db_path,
         .dbFileSizeBytes = statDbFileSizeBytes(state.io, state.db_path),
         .health = health_val,
+        .llm = llm_val,
     });
     return .{ .body = body };
 }
@@ -576,6 +608,72 @@ fn handleGetObservability(allocator: Allocator, state: *DashboardState) !HttpRes
         try obs_val.object.put(allocator, "health", health_val);
     }
     return .{ .body = try stringifyAlloc(allocator, obs_val) };
+}
+
+fn handleGetSessions(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const tenant_id = try parseQueryString(allocator, query, "tenantId");
+    const user_id = try parseQueryString(allocator, query, "userId");
+    const agent_id = try parseQueryString(allocator, query, "agentId");
+    const project_id = try parseQueryString(allocator, query, "projectId");
+
+    const params_json = try stringifyAlloc(allocator, .{
+        .scope = .{
+            .tenantId = nonEmptyOpt(tenant_id),
+            .userId = nonEmptyOpt(user_id),
+            .agentId = nonEmptyOpt(agent_id),
+            .projectId = nonEmptyOpt(project_id),
+        },
+    });
+    return forwardRpc(allocator, state, "memory.dashboard.sessions", params_json);
+}
+
+fn handleGetSessionTranscript(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const session_id = (try parseQueryString(allocator, query, "sessionId")) orelse {
+        return jsonError(allocator, 400, "Bad Request", "Missing required query parameter 'sessionId'");
+    };
+    const params_json = try stringifyAlloc(allocator, .{ .sessionId = session_id });
+    return forwardRpc(allocator, state, "memory.dashboard.session_transcript", params_json);
+}
+
+fn handleGetEntityDossier(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const qid = (try parseQueryString(allocator, query, "qid")) orelse {
+        return jsonError(allocator, 400, "Bad Request", "Missing required query parameter 'qid'");
+    };
+    const params_json = try stringifyAlloc(allocator, .{ .qid = qid });
+    return forwardRpc(allocator, state, "memory.dashboard.entity_dossier", params_json);
+}
+
+fn handleGetBeliefTimeline(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const qid = try parseQueryString(allocator, query, "qid");
+    const slot_key = try parseQueryString(allocator, query, "slotKey");
+    const tenant_id = try parseQueryString(allocator, query, "tenantId");
+    const user_id = try parseQueryString(allocator, query, "userId");
+    const agent_id = try parseQueryString(allocator, query, "agentId");
+    const project_id = try parseQueryString(allocator, query, "projectId");
+
+    const params_json = try stringifyAlloc(allocator, .{
+        .qid = nonEmptyOpt(qid),
+        .slotKey = nonEmptyOpt(slot_key),
+        .scope = .{
+            .tenantId = nonEmptyOpt(tenant_id),
+            .userId = nonEmptyOpt(user_id),
+            .agentId = nonEmptyOpt(agent_id),
+            .projectId = nonEmptyOpt(project_id),
+        },
+    });
+    return forwardRpc(allocator, state, "memory.dashboard.belief_timeline", params_json);
+}
+
+fn handleGetNeighbors(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const qid = (try parseQueryString(allocator, query, "qid")) orelse {
+        return jsonError(allocator, 400, "Bad Request", "Missing required query parameter 'qid'");
+    };
+    const include_deleted = parseQueryBool(allocator, query, "includeDeleted");
+    const params_json = try stringifyAlloc(allocator, .{
+        .qid = qid,
+        .includeDeleted = include_deleted,
+    });
+    return forwardRpc(allocator, state, "memory.dashboard.neighbors", params_json);
 }
 
 fn handleAnswer(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
@@ -975,15 +1073,63 @@ test "Quipu Studio router serves UI, snapshot, retrieval lab, dry-run forget, ve
     try std.testing.expectEqual(@as(u16, 200), retr_resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, retr_resp.body, "Zig 0.16") != null);
 
-    // 6. Verify returns status ok
+    const mem_items = mem_val.object.get("items").?.array;
+    const fact_or_msg_qid = mem_items.items[0].object.get("qid").?.string;
+
+    // 6. Sessions, annotated transcript, why-missed diagnostic, inline curation, belief timeline, and neighbors
+    const sess_resp = try handleHttpRequest(arena, &state, "GET", "/api/sessions?projectId=repo%3Aquipu", "");
+    try std.testing.expectEqual(@as(u16, 200), sess_resp.status_code);
+    const tr_resp = try handleHttpRequest(arena, &state, "GET", "/api/session-transcript?sessionId=sess_01", "");
+    try std.testing.expectEqual(@as(u16, 200), tr_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, tr_resp.body, "Zig 0.16") != null);
+
+    const why_body = try std.fmt.allocPrint(
+        arena,
+        "{{\"query\":\"Which Zig version do we use?\",\"targetQid\":\"{s}\",\"scope\":{{\"projectId\":\"repo:other\"}}}}",
+        .{fact_or_msg_qid},
+    );
+    const why_resp = try handleHttpRequest(arena, &state, "POST", "/api/why-missed", why_body);
+    try std.testing.expectEqual(@as(u16, 200), why_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, why_resp.body, "\"scope_mismatch\"") != null);
+
+    const pin_resp = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/curate",
+        "{\"action\":\"pin_core\",\"text\":\"Always run just test before committing.\",\"scope\":{\"projectId\":\"repo:quipu\"}}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), pin_resp.status_code);
+
+    const neigh_url = try std.fmt.allocPrint(arena, "/api/neighbors?qid={s}", .{first_qid});
+    const neigh_resp = try handleHttpRequest(arena, &state, "GET", neigh_url, "");
+    try std.testing.expectEqual(@as(u16, 200), neigh_resp.status_code);
+
+    const llm_get_resp = try handleHttpRequest(arena, &state, "GET", "/api/llm-config", "");
+    try std.testing.expectEqual(@as(u16, 200), llm_get_resp.status_code);
+    const llm_set_resp = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/llm-config",
+        "{\"provider\":\"openrouter\",\"model\":\"anthropic/claude-sonnet-4.5\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), llm_set_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, llm_set_resp.body, "\"anthropic/claude-sonnet-4.5\"") != null);
+
+    // 7. Verify returns status ok after inline curation
     const ver_resp = try handleHttpRequest(arena, &state, "GET", "/api/verify", "");
     try std.testing.expectEqual(@as(u16, 200), ver_resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, ver_resp.body, "\"status\":\"ok\"") != null);
 
-    // 7. Read-only mode blocks mutations while still allowing forget-preview!
+    // 8. Read-only mode blocks mutations while still allowing forget-preview & why-missed!
     state.read_only = true;
     const blocked_rem = try handleHttpRequest(arena, &state, "POST", "/api/remember", "{}");
     try std.testing.expectEqual(@as(u16, 403), blocked_rem.status_code);
+    const blocked_cur = try handleHttpRequest(arena, &state, "POST", "/api/curate", "{\"action\":\"correct\",\"text\":\"x\"}");
+    try std.testing.expectEqual(@as(u16, 403), blocked_cur.status_code);
+    const blocked_llm = try handleHttpRequest(arena, &state, "POST", "/api/llm-config", "{\"provider\":\"openai\",\"model\":\"gpt-4o\"}");
+    try std.testing.expectEqual(@as(u16, 403), blocked_llm.status_code);
 
     const preview_body = try std.fmt.allocPrint(arena, "{{\"selector\":{{\"qids\":[\"{s}\"]}}}}", .{first_qid});
     const preview_resp = try handleHttpRequest(arena, &state, "POST", "/api/forget-preview", preview_body);

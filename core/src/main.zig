@@ -880,6 +880,7 @@ fn runtimeOptionsFromConfig(
     var ollama_probe_cache: ?bool = null;
     return .{
         .io = io,
+        .environ_map = environ_map,
         .answer_provider = providerEndpointFromConfig(
             allocator,
             io,

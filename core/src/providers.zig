@@ -1135,6 +1135,121 @@ fn drainPostOutcomes(select: *std.Io.Select(PostOutcome), allocator: std.mem.All
     };
 }
 
+pub const KnownProviderSpec = struct {
+    name: []const u8,
+    format: ProviderFormat = .openai_compatible,
+    default_url: ?[]const u8 = null,
+    default_model: []const u8,
+    api_key_env: ?[]const u8 = null,
+    capabilities: ProviderCapabilities = .{},
+};
+
+pub const known_providers = [_]KnownProviderSpec{
+    .{
+        .name = "openrouter",
+        .default_url = "https://openrouter.ai/api/v1/chat/completions",
+        .default_model = "anthropic/claude-haiku-4.5",
+        .api_key_env = "OPENROUTER_API_KEY",
+        .capabilities = .{ .supports_vision = true, .supports_json_mode = true, .supports_streaming = true, .supports_tools = true },
+    },
+    .{
+        .name = "anthropic",
+        .format = .anthropic_messages,
+        .default_url = "https://api.anthropic.com/v1/messages",
+        .default_model = "claude-sonnet-4-20250514",
+        .api_key_env = "ANTHROPIC_API_KEY",
+        .capabilities = .{ .supports_vision = true, .supports_json_mode = true, .supports_streaming = true, .supports_tools = true, .max_context_length = 200000 },
+    },
+    .{
+        .name = "openai",
+        .default_url = "https://api.openai.com/v1/chat/completions",
+        .default_model = "gpt-4o",
+        .api_key_env = "OPENAI_API_KEY",
+        .capabilities = .{ .supports_vision = true, .supports_json_mode = true, .supports_streaming = true, .supports_tools = true, .max_context_length = 128000 },
+    },
+    .{
+        .name = "google",
+        .format = .google_gemini,
+        .default_url = "https://generativelanguage.googleapis.com/v1beta",
+        .default_model = "gemini-2.5-flash",
+        .api_key_env = "GOOGLE_API_KEY",
+        .capabilities = .{ .supports_vision = true, .supports_json_mode = true, .supports_streaming = true, .supports_tools = true, .max_context_length = 1000000 },
+    },
+    .{
+        .name = "ollama",
+        .default_url = "http://localhost:11434/v1/chat/completions",
+        .default_model = "llama3.3",
+        .api_key_env = null,
+        .capabilities = .{ .supports_streaming = true },
+    },
+    .{
+        .name = "groq",
+        .default_url = "https://api.groq.com/openai/v1/chat/completions",
+        .default_model = "llama-3.3-70b-versatile",
+        .api_key_env = "GROQ_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true, .supports_tools = true },
+    },
+    .{
+        .name = "deepseek",
+        .default_url = "https://api.deepseek.com/chat/completions",
+        .default_model = "deepseek-chat",
+        .api_key_env = "DEEPSEEK_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true },
+    },
+    .{
+        .name = "together",
+        .default_url = "https://api.together.xyz/v1/chat/completions",
+        .default_model = "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        .api_key_env = "TOGETHER_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true },
+    },
+    .{
+        .name = "mistral",
+        .default_url = "https://api.mistral.ai/v1/chat/completions",
+        .default_model = "mistral-large-latest",
+        .api_key_env = "MISTRAL_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true, .supports_tools = true },
+    },
+    .{
+        .name = "cohere",
+        .format = .cohere_chat,
+        .default_url = "https://api.cohere.com/v2/chat",
+        .default_model = "command-a-03-2025",
+        .api_key_env = "COHERE_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true, .supports_tools = true },
+    },
+    .{
+        .name = "custom",
+        .default_url = null,
+        .default_model = "gpt-4o",
+        .api_key_env = "QUIPU_MODEL_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true },
+    },
+};
+
+pub fn lookupProviderSpec(provider_name: []const u8) KnownProviderSpec {
+    if (isProviderName(provider_name, "gemini")) return known_providers[3];
+    if (isProviderName(provider_name, "kimi") or isProviderName(provider_name, "moonshot")) {
+        return .{
+            .name = "kimi",
+            .default_url = "https://api.moonshot.ai/v1/chat/completions",
+            .default_model = "kimi-latest",
+            .api_key_env = "MOONSHOT_API_KEY",
+            .capabilities = .{ .supports_json_mode = true, .supports_streaming = true },
+        };
+    }
+    for (known_providers) |spec| {
+        if (isProviderName(provider_name, spec.name)) return spec;
+    }
+    return .{
+        .name = provider_name,
+        .default_url = null,
+        .default_model = "gpt-4o",
+        .api_key_env = "QUIPU_MODEL_API_KEY",
+        .capabilities = .{ .supports_json_mode = true, .supports_streaming = true },
+    };
+}
+
 pub fn apiKeyEnvName(provider_name: []const u8) ?[]const u8 {
     if (isProviderName(provider_name, "openai") or isProviderName(provider_name, "openai-compatible") or isProviderName(provider_name, "custom")) return "OPENAI_API_KEY";
     if (isProviderName(provider_name, "anthropic")) return "ANTHROPIC_API_KEY";
