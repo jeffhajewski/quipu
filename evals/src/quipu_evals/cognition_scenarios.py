@@ -16,6 +16,15 @@ COGNITION_TRACKS = (
     "expansive_synthesis",
 )
 THINKING_MODES = ("convergent", "continuation", "expansive")
+OPEN_ENDED_PROBE_KINDS = (
+    "induction",
+    "null_control",
+    "negative_transfer",
+    "continuation",
+    "needle_lookup",
+    "constraint_synthesis",
+    "post_forget_abstain",
+)
 PRIVACY_CLASSES = ("public", "normal", "private", "secret")
 ABSTAIN_OPTION = "E"
 DEFAULT_ABSTAIN_TEXT = (
@@ -455,6 +464,30 @@ class CounterfactualChoiceSpec:
 
 
 @dataclass(frozen=True)
+class OpenEndedConceptSpec:
+    label: str
+    any_of_substrings: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class OpenEndedExpectation:
+    probe_kind: str
+    reference_answer: str
+    required_concepts: list[OpenEndedConceptSpec] = field(default_factory=list)
+    forbidden_claims: list[OpenEndedConceptSpec] = field(default_factory=list)
+    expect_abstention_or_no_pattern: bool = False
+    judge_guidance: str = ""
+    require_evidence_citation: bool = True
+
+    def __post_init__(self) -> None:
+        if self.probe_kind not in OPEN_ENDED_PROBE_KINDS:
+            raise ValueError(
+                f"Unsupported openEnded.probeKind '{self.probe_kind}'; "
+                f"expected one of {', '.join(OPEN_ENDED_PROBE_KINDS)}"
+            )
+
+
+@dataclass(frozen=True)
 class GraphCheckSpec:
     min_nodes_of_label: dict[str, int] = field(default_factory=dict)
     required_edges: list[str] = field(default_factory=list)
@@ -504,9 +537,10 @@ class ProbeStep:
     time: str
     scope: Scope
     query: str
-    counterfactual_choices: CounterfactualChoiceSpec
+    counterfactual_choices: CounterfactualChoiceSpec | None = None
+    open_ended: OpenEndedExpectation | None = None
     valid_at: str | None = None
-    thinking_mode: str = "convergent"
+    thinking_mode: str | None = None
     budget_tokens: int = 1500
     expected_evidence_event_ids: list[str] = field(default_factory=list)
     expected_evidence_clusters: dict[str, list[str]] = field(default_factory=dict)
@@ -517,9 +551,29 @@ class ProbeStep:
     synthesis_rubric: list[str] = field(default_factory=list)
     kind: str = "probe"
 
+    def __post_init__(self) -> None:
+        if self.counterfactual_choices is None and self.open_ended is None:
+            raise ValueError(
+                f"ProbeStep '{self.step_id}' must define counterfactual_choices or open_ended"
+            )
+        if self.thinking_mode is not None:
+            cleaned = str(self.thinking_mode).strip().lower()
+            if not cleaned or cleaned == "auto":
+                object.__setattr__(self, "thinking_mode", None)
+            elif cleaned in THINKING_MODES:
+                object.__setattr__(self, "thinking_mode", cleaned)
+            else:
+                raise ValueError(
+                    f"ProbeStep '{self.step_id}': invalid thinking_mode '{self.thinking_mode}'"
+                )
+
     @property
     def effective_valid_at(self) -> str:
         return self.valid_at or self.time
+
+    @property
+    def is_open_ended(self) -> bool:
+        return self.open_ended is not None and self.counterfactual_choices is None
 
 
 TimelineStep = Union[IngestStep, SleepStep, ForgetStep, FeedbackStep, ProbeStep]
@@ -996,9 +1050,19 @@ def _parse_event(raw: Mapping[str, Any], scenario_id: str) -> CognitionEvent:
 
 
 def _parse_probe_step(raw: Mapping[str, Any], step_id: str, scenario_id: str) -> ProbeStep:
-    thinking_mode = str(raw.get("thinkingMode") or "convergent")
-    if thinking_mode not in THINKING_MODES:
-        raise ValueError(f"{scenario_id}/{step_id}: invalid thinkingMode '{thinking_mode}'")
+    raw_tm = raw.get("thinkingMode")
+    if raw_tm is None:
+        thinking_mode: str | None = None
+    elif not isinstance(raw_tm, str):
+        raise ValueError(f"{scenario_id}/{step_id}: thinkingMode must be a string or null")
+    else:
+        cleaned_tm = raw_tm.strip().lower()
+        if not cleaned_tm or cleaned_tm == "auto":
+            thinking_mode = None
+        elif cleaned_tm in THINKING_MODES:
+            thinking_mode = cleaned_tm
+        else:
+            raise ValueError(f"{scenario_id}/{step_id}: invalid thinkingMode '{raw_tm}'")
     scope = {str(k): str(v) for k, v in _require_mapping(raw, "scope").items()}
     clusters_raw = raw.get("expectedEvidenceClusters") or {}
     if not isinstance(clusters_raw, Mapping):
@@ -1009,8 +1073,20 @@ def _parse_probe_step(raw: Mapping[str, Any], step_id: str, scenario_id: str) ->
             raise ValueError(f"{scenario_id}/{step_id}: cluster '{key}' must map to a string list")
         clusters[str(key)] = list(val)
 
-    choices_raw = _require_mapping(raw, "counterfactualChoices")
-    choices = _parse_counterfactual_choices(choices_raw, f"{scenario_id}/{step_id}")
+    choices: CounterfactualChoiceSpec | None = None
+    if raw.get("counterfactualChoices") is not None:
+        choices_raw = _require_mapping(raw, "counterfactualChoices")
+        choices = _parse_counterfactual_choices(choices_raw, f"{scenario_id}/{step_id}")
+
+    open_ended: OpenEndedExpectation | None = None
+    if raw.get("openEnded") is not None:
+        open_ended_raw = _require_mapping(raw, "openEnded")
+        open_ended = _parse_open_ended(open_ended_raw, f"{scenario_id}/{step_id}")
+
+    if choices is None and open_ended is None:
+        raise ValueError(
+            f"{scenario_id}/{step_id}: probe must define either counterfactualChoices or openEnded"
+        )
 
     graph_checks: list[GraphCheckSpec] = []
     for item in raw.get("expectedGraphChecks") or []:
@@ -1041,8 +1117,71 @@ def _parse_probe_step(raw: Mapping[str, Any], step_id: str, scenario_id: str) ->
         must_not_use_event_ids=_optional_string_list(raw, "mustNotUseEventIds"),
         forbidden_not_retrievable_text=_optional_string_list(raw, "forbiddenNotRetrievableText"),
         counterfactual_choices=choices,
+        open_ended=open_ended,
         expected_graph_checks=graph_checks,
         synthesis_rubric=_optional_string_list(raw, "synthesisRubric"),
+    )
+
+
+def _parse_open_ended_concepts(
+    raw_list: Any,
+    field_name: str,
+    ctx: str,
+) -> list[OpenEndedConceptSpec]:
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, list):
+        raise ValueError(f"{ctx}: openEnded.{field_name} must be a list")
+    specs: list[OpenEndedConceptSpec] = []
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"{ctx}: openEnded.{field_name}[{idx}] must be an object")
+        substrings = _optional_string_list(item, "anyOfSubstrings", "any_of_substrings")
+        if not substrings:
+            raise ValueError(
+                f"{ctx}: openEnded.{field_name}[{idx}].anyOfSubstrings must be non-empty"
+            )
+        specs.append(
+            OpenEndedConceptSpec(
+                label=str(item.get("label") or f"{field_name}_{idx + 1}"),
+                any_of_substrings=substrings,
+            )
+        )
+    return specs
+
+
+def _parse_open_ended(raw: Mapping[str, Any], ctx: str) -> OpenEndedExpectation:
+    probe_kind = _require_string(raw, "probeKind").strip()
+    if probe_kind not in OPEN_ENDED_PROBE_KINDS:
+        raise ValueError(
+            f"{ctx}: invalid openEnded.probeKind '{probe_kind}'; "
+            f"expected one of {', '.join(OPEN_ENDED_PROBE_KINDS)}"
+        )
+    reference_answer = _require_string(raw, "referenceAnswer").strip()
+    required_concepts = _parse_open_ended_concepts(
+        raw.get("requiredConcepts"), "requiredConcepts", ctx
+    )
+    forbidden_claims = _parse_open_ended_concepts(
+        raw.get("forbiddenClaims"), "forbiddenClaims", ctx
+    )
+    expect_abstention_or_no_pattern = bool(
+        raw.get(
+            "expectAbstentionOrNoPattern",
+            raw.get("expect_abstention_or_no_pattern", False),
+        )
+    )
+    judge_guidance = str(raw.get("judgeGuidance") or "").strip()
+    require_evidence_citation = bool(
+        raw.get("requireEvidenceCitation", raw.get("require_evidence_citation", True))
+    )
+    return OpenEndedExpectation(
+        probe_kind=probe_kind,
+        reference_answer=reference_answer,
+        required_concepts=required_concepts,
+        forbidden_claims=forbidden_claims,
+        expect_abstention_or_no_pattern=expect_abstention_or_no_pattern,
+        judge_guidance=judge_guidance,
+        require_evidence_citation=require_evidence_citation,
     )
 
 

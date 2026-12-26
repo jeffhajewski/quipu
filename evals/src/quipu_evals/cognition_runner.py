@@ -119,7 +119,7 @@ class CognitionProbeRun:
     track: str
     skin: str
     step_id: str
-    thinking_mode: str
+    thinking_mode: str | None
     budget_tokens: int
     tokens_used: int
     primary_passed: bool
@@ -131,9 +131,10 @@ class CognitionProbeRun:
     grades: list[GradeResult]
     warnings: list[str] = field(default_factory=list)
     retrieval_id: str | None = None
+    probe_kind: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "scenarioId": self.scenario_id,
             "track": self.track,
             "skin": self.skin,
@@ -150,6 +151,9 @@ class CognitionProbeRun:
             "warnings": self.warnings,
             "retrievalId": self.retrieval_id,
         }
+        if self.probe_kind is not None:
+            payload["probeKind"] = self.probe_kind
+        return payload
 
 
 @dataclass(frozen=True)
@@ -250,6 +254,9 @@ def _summarize_probe_and_forget_runs(
             "primaryPassRate": 0.0,
             "meanPrimaryScore": 0.0,
             "counterfactualChoiceAccuracy": 0.0,
+            "openEndedPassRate": 0.0,
+            "meanOpenEndedScore": 0.0,
+            "openEndedProbesTotal": 0,
             "evidenceCitationPassRate": 0.0,
             "abstentionRate": 0.0,
             "honestAbstentionRate": 0.0,
@@ -279,6 +286,9 @@ def _summarize_probe_and_forget_runs(
                 return 1.0 if bool(grade.details.get(key)) else 0.0
         return 0.0
 
+    mc_probes = [p for p in probes if any(g.name == "counterfactual_choice" for g in p.grades)]
+    oe_probes = [p for p in probes if any(g.name == "open_ended_answer" for g in p.grades)]
+
     graph_checked = [
         p
         for p in probes
@@ -296,8 +306,22 @@ def _summarize_probe_and_forget_runs(
         "primaryPassRate": round(sum(1 for p in probes if p.primary_passed) / total_probes, 4),
         "meanPrimaryScore": round(sum(p.primary_score for p in probes) / total_probes, 4),
         "counterfactualChoiceAccuracy": round(
-            sum(_grade_metric(p, "counterfactual_choice") for p in probes) / total_probes, 4
-        ),
+            sum(_grade_metric(p, "counterfactual_choice") for p in mc_probes) / len(mc_probes), 4
+        )
+        if mc_probes
+        else 0.0,
+        "openEndedPassRate": round(
+            sum(_grade_metric(p, "open_ended_answer") for p in oe_probes) / len(oe_probes), 4
+        )
+        if oe_probes
+        else 0.0,
+        "meanOpenEndedScore": round(
+            sum(_grade_metric(p, "open_ended_answer", "score") for p in oe_probes) / len(oe_probes),
+            4,
+        )
+        if oe_probes
+        else 0.0,
+        "openEndedProbesTotal": len(oe_probes),
         "evidenceCitationPassRate": round(
             sum(_grade_metric(p, "evidence_citation") for p in probes) / total_probes, 4
         ),
@@ -817,6 +841,11 @@ def _run_b0_full_context_suite(
                     judge_client=judge_client,
                     qid_to_event_ids=b0_qid_map,
                 )
+                expected_label = (
+                    step.counterfactual_choices.correct_option
+                    if step.counterfactual_choices is not None
+                    else (step.open_ended.reference_answer if step.open_ended is not None else "")
+                )
                 probe_runs.append(
                     CognitionProbeRun(
                         scenario_id=scenario.scenario_id,
@@ -829,11 +858,12 @@ def _run_b0_full_context_suite(
                         primary_passed=primary_passed,
                         primary_score=primary_score,
                         selected_option=selected_option,
-                        correct_option=step.counterfactual_choices.correct_option,
+                        correct_option=expected_label,
                         evidence_event_ids=included_ids,
                         prompt=prompt,
                         grades=grades,
                         warnings=warnings,
+                        probe_kind=step.open_ended.probe_kind if step.open_ended is not None else None,
                     )
                 )
 
@@ -1318,7 +1348,7 @@ def _execute_probe_step(
         "includeEvidence": True,
         "includeDebug": True,
     }
-    if baseline == BASELINE_B3:
+    if baseline == BASELINE_B3 and probe.thinking_mode not in (None, "", "auto"):
         options["thinkingMode"] = probe.thinking_mode
 
     params: dict[str, Any] = {
@@ -1373,6 +1403,11 @@ def _execute_probe_step(
         qid_to_event_ids=qid_to_event_ids,
     )
 
+    expected_label = (
+        probe.counterfactual_choices.correct_option
+        if probe.counterfactual_choices is not None
+        else (probe.open_ended.reference_answer if probe.open_ended is not None else "")
+    )
     return CognitionProbeRun(
         scenario_id=scenario.scenario_id,
         track=scenario.track,
@@ -1384,12 +1419,13 @@ def _execute_probe_step(
         primary_passed=primary_passed,
         primary_score=primary_score,
         selected_option=selected_option,
-        correct_option=probe.counterfactual_choices.correct_option,
+        correct_option=expected_label,
         evidence_event_ids=evidence_event_ids,
         prompt=prompt,
         grades=grades,
         warnings=warnings,
         retrieval_id=retrieval_id,
+        probe_kind=probe.open_ended.probe_kind if probe.open_ended is not None else None,
     )
 
 
@@ -1485,27 +1521,76 @@ def render_cognition_markdown(report: Mapping[str, Any]) -> str:
             f"- **Lexical Disjointness Audit:** `{'PASSED' if audit.get('passed') else 'FAILED'}` "
             f"(`{audit.get('pairsAudited')}` pairs, max Jaccard `{audit.get('maxObservedJaccard')}`)"
         )
+    baselines = report.get("baselines")
+    has_open_ended = False
+    has_mc = False
+    if isinstance(baselines, Mapping):
+        for entry in baselines.values():
+            if not isinstance(entry, Mapping):
+                continue
+            metrics = entry.get("metrics", {})
+            if isinstance(metrics, Mapping):
+                oe_count = int(metrics.get("openEndedProbesTotal", 0) or 0)
+                tot_count = int(metrics.get("probesTotal", 0) or 0)
+                if oe_count > 0:
+                    has_open_ended = True
+                if tot_count > oe_count:
+                    has_mc = True
+
+    if has_open_ended and not has_mc:
+        header_cols = (
+            "| Baseline | Mean Primary Score | Pass Rate | Open-Ended Pass | Open-Ended Score | "
+            "Citation Pass | Honest Abstain | Ungrounded Guess | Evidence Recall | Cluster Bridge | "
+            "Forbidden Clean | Forgetting Clean | Mean Tokens |"
+        )
+        align_cols = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    elif has_open_ended and has_mc:
+        header_cols = (
+            "| Baseline | Mean Primary Score | Pass Rate | Counterfactual MC | Open-Ended Score | "
+            "Citation Pass | Honest Abstain | Ungrounded Guess | Evidence Recall | Cluster Bridge | "
+            "Forbidden Clean | Forgetting Clean | Mean Tokens |"
+        )
+        align_cols = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    else:
+        header_cols = (
+            "| Baseline | Mean Primary Score | Pass Rate | Counterfactual MC | Citation Pass | "
+            "Honest Abstain | Ungrounded Guess | Evidence Recall | Cluster Bridge | Forbidden Clean | "
+            "Forgetting Clean | Mean Tokens |"
+        )
+        align_cols = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+
     lines.extend(
         [
             "",
             "## Overall Baseline Comparison",
             "",
-            "| Baseline | Mean Primary Score | Pass Rate | Counterfactual MC | Citation Pass | Honest Abstain | Ungrounded Guess | Evidence Recall | Cluster Bridge | Forbidden Clean | Forgetting Clean | Mean Tokens |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            header_cols,
+            align_cols,
         ]
     )
 
-    baselines = report.get("baselines")
     if isinstance(baselines, Mapping):
         for name in CANONICAL_BASELINES:
             if name not in baselines:
                 continue
             entry = baselines[name]
             metrics = entry.get("metrics", {}) if isinstance(entry, Mapping) else {}
+            if has_open_ended and not has_mc:
+                answer_cols = (
+                    f"{metrics.get('openEndedPassRate', 0.0) * 100:.1f}% | "
+                    f"{metrics.get('meanOpenEndedScore', 0.0):.3f} | "
+                )
+            elif has_open_ended and has_mc:
+                answer_cols = (
+                    f"{metrics.get('counterfactualChoiceAccuracy', 0.0) * 100:.1f}% | "
+                    f"{metrics.get('meanOpenEndedScore', 0.0):.3f} | "
+                )
+            else:
+                answer_cols = f"{metrics.get('counterfactualChoiceAccuracy', 0.0) * 100:.1f}% | "
             lines.append(
                 f"| `{name}` | {metrics.get('meanPrimaryScore', 0.0):.3f} | "
                 f"{metrics.get('primaryPassRate', 0.0) * 100:.1f}% | "
-                f"{metrics.get('counterfactualChoiceAccuracy', 0.0) * 100:.1f}% | "
+                f"{answer_cols}"
                 f"{metrics.get('evidenceCitationPassRate', 0.0) * 100:.1f}% | "
                 f"{metrics.get('honestAbstentionRate', 0.0) * 100:.1f}% | "
                 f"{metrics.get('ungroundedGuessRate', 0.0) * 100:.1f}% | "

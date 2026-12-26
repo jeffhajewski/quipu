@@ -20,6 +20,9 @@ daemon-smoke:
     cd core && zig build
     core/zig-out/bin/quipu --db /tmp/quipu-daemon-smoke.lattice health
 
+dashboard *flags:
+    core/zig-out/bin/quipu dashboard {{flags}}
+
 sdk-smoke:
     python3 -m unittest discover -s sdk/python/tests
     cd sdk/typescript && npm test
@@ -70,6 +73,9 @@ cognition-smoke:
 
 cognition-bench:
     PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner evals/suites/cognition --baselines B0,B1,B2,B3 --storage memory --output artifacts/benchmarks/cognition/report.json --markdown artifacts/benchmarks/cognition/report.md
+
+cognition-realistic:
+    PYTHONPATH=evals/src python3 -m quipu_evals.cognition_runner evals/suites/cognition_realistic --baselines B0,B1,B2,B3 --storage memory --output artifacts/benchmarks/cognition-realistic/report.json --markdown artifacts/benchmarks/cognition-realistic/report.md
 
 benchmark:
     PYTHONPATH=evals/src python3 -m quipu_evals.benchmarks evals/suites/quipu_synthetic.yaml --markdown docs/benchmark-results.md
