@@ -5,6 +5,81 @@ pub const current_version: u32 = 1;
 pub const metadata_qid = "q_schema_current";
 pub const initial_migration_qid = "q_migration_0001_initial";
 
+pub const playbook_label = "Playbook";
+pub const contradiction_label = "Contradiction";
+pub const contradicts_edge = "CONTRADICTS";
+pub const synthesizes_edge = "SYNTHESIZES";
+
+pub const node_labels = [_][]const u8{
+    "Schema",
+    "Migration",
+    "Session",
+    "Turn",
+    "Message",
+    "Chunk",
+    "ToolCall",
+    "Observation",
+    "Episode",
+    "MemoryCard",
+    "Fact",
+    "Preference",
+    "Procedure",
+    "Assertion",
+    "Update",
+    "Entity",
+    "Summary",
+    "Pattern",
+    "Core",
+    "Goal",
+    "Mechanism",
+    "Hypothesis",
+    "CausalRule",
+    "Playbook",
+    "Contradiction",
+    "Retrieval",
+    "RetrievalEvent",
+    "Feedback",
+    "AuditEvent",
+    "Job",
+    "Idempotency",
+};
+
+pub const edge_types = [_][]const u8{
+    "HAS_TURN",
+    "HAS_MESSAGE",
+    "HAS_CHUNK",
+    "HAS_TOOL_CALL",
+    "HAS_OBSERVATION",
+    "EVIDENCED_BY",
+    "DERIVED_FROM",
+    "COMPILED_FROM",
+    "SUMMARIZES",
+    "MENTIONS",
+    "ILLUMINATES",
+    "ANOMALY_OF",
+    "EXEMPLIFIES",
+    "SUPERSEDES",
+    "CONTRADICTS",
+    "SYNTHESIZES",
+    "USED_IN",
+    "FEEDBACK_ON",
+    "RATES_ITEM",
+};
+
+pub fn isKnownNodeLabel(label: []const u8) bool {
+    for (node_labels) |known| {
+        if (std.mem.eql(u8, known, label)) return true;
+    }
+    return false;
+}
+
+pub fn isKnownEdgeType(edge_type: []const u8) bool {
+    for (edge_types) |known| {
+        if (std.mem.eql(u8, known, edge_type)) return true;
+    }
+    return false;
+}
+
 pub fn ensure(allocator: std.mem.Allocator, store: storage.Adapter) !void {
     const tx = try store.beginTransaction();
     errdefer store.rollbackTransaction(tx) catch {};
@@ -265,4 +340,14 @@ test "schema ensure rejects newer schema versions and verify flags deleted or ma
         std.testing.allocator.free(issues);
     }
     try std.testing.expect(issues.len >= 2);
+}
+
+test "schema registers Playbook and Contradiction labels and CONTRADICTS and SYNTHESIZES edges" {
+    try std.testing.expect(isKnownNodeLabel("Playbook"));
+    try std.testing.expect(isKnownNodeLabel("Contradiction"));
+    try std.testing.expect(isKnownEdgeType("CONTRADICTS"));
+    try std.testing.expect(isKnownEdgeType("SYNTHESIZES"));
+    try std.testing.expect(isKnownEdgeType("EVIDENCED_BY"));
+    try std.testing.expect(isKnownEdgeType("ILLUMINATES"));
+    try std.testing.expect(isKnownEdgeType("ANOMALY_OF"));
 }

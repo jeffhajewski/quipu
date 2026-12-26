@@ -7,6 +7,16 @@ const storage = @import("storage.zig");
 /// Edge types that run from a derived node to what it was derived from.
 /// Forgetting the target invalidates the source, whatever its label.
 pub const provenance_edge_types = [_][]const u8{ "EVIDENCED_BY", "DERIVED_FROM" };
+/// Edge type from a contradiction node to a claim it flags in tension.
+pub const contradicts_edge_type = "CONTRADICTS";
+/// Cognitive/derived labels that persist multi-evidence `evidenceQids` JSON arrays.
+pub const multi_evidence_labels = [_][]const u8{
+    "Playbook",
+    "Contradiction",
+    "Mechanism",
+    "Hypothesis",
+    "CausalRule",
+};
 /// Edge type from a compiled core block to each memory it summarizes.
 pub const compiled_edge_type = "COMPILED_FROM";
 /// Tombstone property holding the forgotten text's fingerprints.
@@ -58,9 +68,10 @@ pub const QidList = struct {
 };
 
 /// Nodes derived directly from `qid`: the sources of its incoming
-/// EVIDENCED_BY and DERIVED_FROM edges, whatever their label, plus nodes whose
-/// `evidenceQid` names it, so a derived node whose edge write was lost is still
-/// found. Every match is returned, live or tombstoned.
+/// EVIDENCED_BY and DERIVED_FROM edges, whatever their label, incoming
+/// CONTRADICTS edges from Contradiction nodes, plus nodes whose `evidenceQid`
+/// or `evidenceQids` array names it, so a derived node whose edge write was
+/// lost is still found. Every match is returned, live or tombstoned.
 pub fn dependentQids(allocator: std.mem.Allocator, store: storage.Adapter, qid: []const u8) !QidList {
     var out = QidList.init(allocator);
     errdefer out.deinit();
@@ -69,11 +80,54 @@ pub fn dependentQids(allocator: std.mem.Allocator, store: storage.Adapter, qid: 
         defer store.freeEdges(allocator, edges);
         for (edges) |edge| _ = try out.appendUnique(edge.from_qid);
     }
+    {
+        const contra_edges = try store.findEdges(allocator, .{ .to_qid = qid, .edge_type = contradicts_edge_type, .limit = storage.unlimited });
+        defer store.freeEdges(allocator, contra_edges);
+        for (contra_edges) |edge| _ = try out.appendUnique(edge.from_qid);
+    }
     const by_evidence = [_]storage.PropertyMatch{.{ .name = "evidenceQid", .value = qid }};
     var by_property = store.iterateNodes(allocator, .{ .where = &by_evidence });
     defer by_property.deinit();
     while (try by_property.next()) |dependent| _ = try out.appendUnique(dependent);
+
+    for (multi_evidence_labels) |lbl| {
+        var it = store.iterateNodes(allocator, .{ .label = lbl });
+        defer it.deinit();
+        while (try it.next()) |cand_qid| {
+            if (out.contains(cand_qid)) continue;
+            const node = (try store.getNode(allocator, cand_qid)) orelse continue;
+            defer store.freeNode(allocator, node);
+            if (try explicitlyListsEvidenceOrClaim(allocator, node.properties_json, qid)) {
+                _ = try out.appendUnique(cand_qid);
+            }
+        }
+    }
     return out;
+}
+
+fn explicitlyListsEvidenceOrClaim(allocator: std.mem.Allocator, properties_json: []const u8, qid: []const u8) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return false,
+    };
+    if (object.get("evidenceQids")) |ev_val| {
+        if (ev_val == .array) {
+            for (ev_val.array.items) |item| {
+                if (item == .string and std.mem.eql(u8, item.string, qid)) return true;
+            }
+        }
+    }
+    for ([_][]const u8{ "claimAQid", "claimBQid" }) |claim_key| {
+        if (jsonString(object.get(claim_key))) |cq| {
+            if (std.mem.eql(u8, cq, qid)) return true;
+        }
+    }
+    return false;
 }
 
 /// Edge type from a message to an entity it names. An entity is shared by
@@ -602,6 +656,15 @@ fn appendSourceQidsFromObject(
             if (qid.len > 0) _ = try out.appendUnique(qid);
         }
     }
+    if (object.get("evidenceQids")) |ev_val| {
+        if (ev_val == .array) {
+            for (ev_val.array.items) |item| {
+                if (item == .string and item.string.len > 0) {
+                    _ = try out.appendUnique(item.string);
+                }
+            }
+        }
+    }
 }
 
 fn citesEvidenceObject(object: std.json.ObjectMap, qid: []const u8) bool {
@@ -770,4 +833,30 @@ test "fingerprints cover sampled windows and find copied runs" {
     const derived = try fingerprintNode(allocator, "Fact", "{\"text\":\"The repo uses pnpm as its package manager.\"}");
     defer freeFingerprints(allocator, derived);
     try std.testing.expectEqual(@as(usize, 0), derived.len);
+}
+
+test "dependentQids cascades to Playbook and Contradiction via EVIDENCED_BY, CONTRADICTS, and evidenceQids array" {
+    const allocator = std.testing.allocator;
+    const in_memory = @import("in_memory_storage.zig");
+    var state = in_memory.InMemoryAdapter.init(allocator);
+    defer state.deinit();
+    const store = state.adapter();
+
+    try store.putNode(.{ .qid = "q_tc_1", .label = "ToolCall", .properties_json = "{\"toolName\":\"db_admin\",\"inputJson\":\"{\\\"cmd\\\":\\\"quiesce\\\"}\",\"deleted\":false}" });
+    try store.putNode(.{ .qid = "q_play_1", .label = "Playbook", .properties_json = "{\"kind\":\"playbook\",\"text\":\"Quiesce readers\",\"evidenceQids\":[\"q_tc_1\"],\"deleted\":false}" });
+    try store.putNode(.{ .qid = "q_fact_1", .label = "Fact", .properties_json = "{\"kind\":\"fact\",\"slotKey\":\"project.dma\",\"value\":\"on\",\"state\":\"current\",\"evidenceQid\":\"q_tc_1\",\"deleted\":false}" });
+    try store.putNode(.{ .qid = "q_cntr_1", .label = "Contradiction", .properties_json = "{\"kind\":\"contradiction\",\"text\":\"DMA conflict\",\"claimAQid\":\"q_fact_1\",\"evidenceQids\":[\"q_tc_1\"],\"deleted\":false}" });
+    try store.putEdge(.{ .qid = "q_e_1", .from_qid = "q_cntr_1", .to_qid = "q_fact_1", .edge_type = "CONTRADICTS", .properties_json = "{}" });
+
+    // Even without an explicit EVIDENCED_BY edge on q_play_1, `evidenceQids` JSON array cascades cleanly.
+    var deps_raw = try dependentQids(allocator, store, "q_tc_1");
+    defer deps_raw.deinit();
+    try std.testing.expect(deps_raw.contains("q_play_1"));
+    try std.testing.expect(deps_raw.contains("q_fact_1"));
+    try std.testing.expect(deps_raw.contains("q_cntr_1"));
+
+    // Forgetting a contradicted claim also cascades via CONTRADICTS.
+    var deps_claim = try dependentQids(allocator, store, "q_fact_1");
+    defer deps_claim.deinit();
+    try std.testing.expect(deps_claim.contains("q_cntr_1"));
 }

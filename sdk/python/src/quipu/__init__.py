@@ -51,6 +51,14 @@ SUPPORTED_METHODS = {
     "memory.core.get",
     "memory.core.update",
     "memory.core.consolidate",
+    "memory.sleep.run",
+    "memory.preflight",
+    "memory.zoom",
+    "memory.branch.create",
+    "memory.branch.list",
+    "memory.branch.diff",
+    "memory.branch.merge",
+    "memory.branch.abort",
 }
 
 SCOPE_KEYS = {"tenantId", "userId", "agentId", "projectId"}
@@ -434,8 +442,10 @@ def _validate_remember(params: Mapping[str, Any]) -> None:
         "importanceHint",
         "privacyClass",
         "idempotencyKey",
+        "branchId",
     }
     _reject_extra(params, allowed, "memory.remember params")
+    _optional_string(params, "branchId", "memory.remember params")
     if "messages" not in params or not isinstance(params["messages"], list) or not params["messages"]:
         raise QuipuProtocolError("memory.remember messages must be a non-empty list")
     _optional_string(params, "sessionId", "memory.remember params")
@@ -467,8 +477,9 @@ def _validate_remember(params: Mapping[str, Any]) -> None:
 
 
 def _validate_retrieve(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"}
+    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"}
     _reject_extra(params, allowed, "memory.retrieve params")
+    _optional_string(params, "branchId", "memory.retrieve params")
     _require_non_empty_string(params.get("query"), "query")
     _optional_string(params, "task", "memory.retrieve params")
     if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
@@ -531,8 +542,9 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
 
 
 def _validate_answer(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"}
+    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"}
     _reject_extra(params, allowed, "memory.answer params")
+    _optional_string(params, "branchId", "memory.answer params")
     _require_non_empty_string(params.get("query"), "query")
     _optional_string(params, "task", "memory.answer params")
     if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
@@ -597,8 +609,9 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
 
 
 def _validate_search(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "mode", "labels", "scope", "limit", "includeDeleted"}
+    allowed = {"query", "mode", "labels", "scope", "limit", "includeDeleted", "branchId"}
     _reject_extra(params, allowed, "memory.search params")
+    _optional_string(params, "branchId", "memory.search params")
     _require_non_empty_string(params.get("query"), "query")
     if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
         raise QuipuProtocolError("mode is invalid")
@@ -699,8 +712,9 @@ def _validate_core_update(params: Mapping[str, Any]) -> None:
 
 
 def _validate_core_consolidate(params: Mapping[str, Any]) -> None:
-    allowed = {"scope", "blockKey", "limit"}
+    allowed = {"scope", "blockKey", "limit", "branchId"}
     _reject_extra(params, allowed, "memory.core.consolidate params")
+    _optional_string(params, "branchId", "memory.core.consolidate params")
     if "scope" in params:
         _validate_scope(params["scope"])
     if "blockKey" in params:
@@ -709,6 +723,85 @@ def _validate_core_consolidate(params: Mapping[str, Any]) -> None:
         limit = params["limit"]
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise QuipuProtocolError("limit must be a positive integer")
+
+
+def _validate_sleep_run(params: Mapping[str, Any]) -> None:
+    allowed = {"scope", "mode", "waves", "owner", "branchId"}
+    _reject_extra(params, allowed, "memory.sleep.run params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    if "mode" in params and params["mode"] not in {"auto", "llm_only", "llm-only", "deterministic"}:
+        raise QuipuProtocolError("mode must be auto, llm_only, or deterministic")
+    if "waves" in params:
+        waves = params["waves"]
+        if isinstance(waves, bool) or not isinstance(waves, int) or waves < 1 or waves > 5:
+            raise QuipuProtocolError("waves must be an integer between 1 and 5")
+    _optional_string(params, "owner", "memory.sleep.run params")
+    _optional_string(params, "branchId", "memory.sleep.run params")
+
+
+def _validate_preflight(params: Mapping[str, Any]) -> None:
+    allowed = {"scope", "intent", "toolName", "command", "filePaths", "stateTags", "limit", "branchId"}
+    _reject_extra(params, allowed, "memory.preflight params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    for key in ("intent", "toolName", "command", "branchId"):
+        _optional_string(params, key, "memory.preflight params")
+    for list_key in ("filePaths", "stateTags"):
+        if list_key in params:
+            val = params[list_key]
+            if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+                raise QuipuProtocolError(f"{list_key} must be a list of strings")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 32:
+            raise QuipuProtocolError("limit must be between 1 and 32")
+
+
+def _validate_zoom(params: Mapping[str, Any]) -> None:
+    allowed = {"qid", "depth", "limit", "branchId"}
+    _reject_extra(params, allowed, "memory.zoom params")
+    _validate_qid(params.get("qid"), "qid")
+    if "depth" in params:
+        depth = params["depth"]
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1 or depth > 3:
+            raise QuipuProtocolError("depth must be between 1 and 3")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+            raise QuipuProtocolError("limit must be between 1 and 100")
+    _optional_string(params, "branchId", "memory.zoom params")
+
+
+def _validate_branch_create(params: Mapping[str, Any]) -> None:
+    allowed = {"name", "note", "parentBranchId"}
+    _reject_extra(params, allowed, "memory.branch.create params")
+    for key in ("name", "note", "parentBranchId"):
+        _optional_string(params, key, "memory.branch.create params")
+
+
+def _validate_branch_list(params: Mapping[str, Any]) -> None:
+    _reject_extra(params, set(), "memory.branch.list params")
+
+
+def _validate_branch_ref(params: Mapping[str, Any]) -> None:
+    _reject_extra(params, {"branchId"}, "memory.branch params")
+    _require_non_empty_string(params.get("branchId"), "branchId")
+
+
+def _validate_branch_abort(params: Mapping[str, Any]) -> None:
+    allowed = {"branchId", "distillFailure", "scope", "hypothesis", "rejectionReason", "wakeTriggers", "evidenceText"}
+    _reject_extra(params, allowed, "memory.branch.abort params")
+    _require_non_empty_string(params.get("branchId"), "branchId")
+    _optional_bool(params, "distillFailure", "memory.branch.abort params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    for key in ("hypothesis", "rejectionReason", "evidenceText"):
+        _optional_string(params, key, "memory.branch.abort params")
+    if "wakeTriggers" in params:
+        wt = params["wakeTriggers"]
+        if not isinstance(wt, list) or any(not isinstance(item, str) for item in wt):
+            raise QuipuProtocolError("wakeTriggers must be a list of strings")
 
 
 VALIDATORS = {
@@ -723,6 +816,14 @@ VALIDATORS = {
     "memory.core.get": _validate_core_get,
     "memory.core.update": _validate_core_update,
     "memory.core.consolidate": _validate_core_consolidate,
+    "memory.sleep.run": _validate_sleep_run,
+    "memory.preflight": _validate_preflight,
+    "memory.zoom": _validate_zoom,
+    "memory.branch.create": _validate_branch_create,
+    "memory.branch.list": _validate_branch_list,
+    "memory.branch.diff": _validate_branch_ref,
+    "memory.branch.merge": _validate_branch_ref,
+    "memory.branch.abort": _validate_branch_abort,
 }
 
 
@@ -928,6 +1029,31 @@ class Quipu:
         if limit is not None:
             params["limit"] = limit
         return self.call("memory.core.consolidate", params)
+
+    def sleep_run(self, **kwargs: Any) -> Mapping[str, Any]:
+        return self.call("memory.sleep.run", kwargs)
+
+    def preflight(self, **kwargs: Any) -> Mapping[str, Any]:
+        return self.call("memory.preflight", kwargs)
+
+    def zoom(self, **kwargs: Any) -> Mapping[str, Any]:
+        return self.call("memory.zoom", kwargs)
+
+    def branch_create(self, **kwargs: Any) -> Mapping[str, Any]:
+        return self.call("memory.branch.create", kwargs)
+
+    def branch_list(self) -> Mapping[str, Any]:
+        return self.call("memory.branch.list", {})
+
+    def branch_diff(self, branch_id: str) -> Mapping[str, Any]:
+        return self.call("memory.branch.diff", {"branchId": branch_id})
+
+    def branch_merge(self, branch_id: str) -> Mapping[str, Any]:
+        return self.call("memory.branch.merge", {"branchId": branch_id})
+
+    def branch_abort(self, branch_id: str, **kwargs: Any) -> Mapping[str, Any]:
+        params: Dict[str, Any] = {"branchId": branch_id, **kwargs}
+        return self.call("memory.branch.abort", params)
 
 
 def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[str] = None) -> list[str]:

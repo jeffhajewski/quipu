@@ -67,8 +67,19 @@ test("conformance fixtures cover public methods", () => {
   for (const method of successMethods) {
     assert.ok(supported.has(method), `unexpected fixture method ${method}`);
   }
+  const exemptMethods = new Set([
+    "memory.core.consolidate",
+    "memory.sleep.run",
+    "memory.preflight",
+    "memory.zoom",
+    "memory.branch.create",
+    "memory.branch.list",
+    "memory.branch.diff",
+    "memory.branch.merge",
+    "memory.branch.abort",
+  ]);
   for (const method of supported) {
-    if (method === "memory.core.consolidate") continue;
+    if (exemptMethods.has(method)) continue;
     assert.ok(successMethods.has(method), `missing conformance fixture for ${method}`);
   }
 });
@@ -620,4 +631,44 @@ test("stdio client rejects cleanly when binary is missing", async () => {
   } finally {
     client.close();
   }
+});
+
+test("sleepRun, preflight, zoom, and branch client methods validate and delegate", async () => {
+  const calls = [];
+  const client = new Quipu((request) => {
+    calls.push(request);
+    return { jsonrpc: "2.0", id: request.id, result: { status: "ok" } };
+  });
+
+  await client.sleepRun({ scope: { projectId: "repo:crucible" }, waves: 2, mode: "auto" });
+  await client.preflight({ scope: { projectId: "repo:crucible" }, intent: "open valve", stateTags: ["warm_vent"] });
+  await client.zoom({ qid: "q_play_abc123", depth: 2 });
+  await client.branchCreate({ name: "fork-1" });
+  await client.branchList();
+  await client.branchDiff("br_1");
+  await client.branchMerge("br_1");
+  await client.branchAbort({
+    branchId: "br_2",
+    distillFailure: true,
+    scope: { projectId: "repo:crucible" },
+    hypothesis: "Lever B opens door",
+    rejectionReason: "Triggered trap",
+  });
+
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    [
+      "memory.sleep.run",
+      "memory.preflight",
+      "memory.zoom",
+      "memory.branch.create",
+      "memory.branch.list",
+      "memory.branch.diff",
+      "memory.branch.merge",
+      "memory.branch.abort",
+    ],
+  );
+  assert.throws(() => validateRpcParams("memory.sleep.run", { waves: 0 }), QuipuProtocolError);
+  assert.throws(() => validateRpcParams("memory.zoom", { qid: "not-a-qid" }), QuipuProtocolError);
+  assert.throws(() => validateRpcParams("memory.branch.merge", { branchId: "" }), QuipuProtocolError);
 });

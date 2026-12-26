@@ -72,6 +72,14 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.ok(names.includes("quipu_core_get"));
   assert.ok(names.includes("quipu_core_update"));
   assert.ok(names.includes("quipu_core_consolidate"));
+  assert.ok(names.includes("quipu_sleep"));
+  assert.ok(names.includes("quipu_preflight"));
+  assert.ok(names.includes("quipu_zoom"));
+  assert.ok(names.includes("quipu_branch_create"));
+  assert.ok(names.includes("quipu_branch_list"));
+  assert.ok(names.includes("quipu_branch_diff"));
+  assert.ok(names.includes("quipu_branch_merge"));
+  assert.ok(names.includes("quipu_branch_abort"));
 
   const byName = new Map(response.result.tools.map((tool) => [tool.name, tool]));
   assert.equal((byName.get("quipu_core_get").inputSchema.required ?? []).includes("scope"), false);
@@ -136,6 +144,66 @@ test("tools/call forwards options.thinkingMode on quipu_retrieve and quipu_answe
   assert.equal(calls[1].method, "memory.answer");
   assert.equal(calls[1].params.options.thinkingMode, "expansive");
   assert.equal(answerResp.result.structuredContent.thinkingMode, "expansive");
+});
+
+test("tools/call delegates sleep, preflight, zoom, and branch tools with defaultScope merging", async () => {
+  const calls = [];
+  const server = createMcpServer(
+    async (request) => {
+      calls.push(request);
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { ok: true, method: request.method, params: request.params },
+      };
+    },
+    { defaultScope: { projectId: "repo:crucible" } },
+  );
+
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "s1",
+    method: "tools/call",
+    params: { name: "quipu_sleep", arguments: { waves: 2, mode: "auto" } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "p1",
+    method: "tools/call",
+    params: { name: "quipu_preflight", arguments: { intent: "step onto hollow diamond", stateTags: ["warm_vent"] } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "z1",
+    method: "tools/call",
+    params: { name: "quipu_zoom", arguments: { qid: "q_play_123", depth: 2 } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "b1",
+    method: "tools/call",
+    params: { name: "quipu_branch_create", arguments: { name: "probe-lever-b" } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "b2",
+    method: "tools/call",
+    params: {
+      name: "quipu_branch_abort",
+      arguments: { branchId: "br_1", distillFailure: true, hypothesis: "Lever B opens vault" },
+    },
+  });
+
+  assert.equal(calls.length, 5);
+  assert.equal(calls[0].method, "memory.sleep.run");
+  assert.deepEqual(calls[0].params.scope, { projectId: "repo:crucible" });
+  assert.equal(calls[1].method, "memory.preflight");
+  assert.deepEqual(calls[1].params.scope, { projectId: "repo:crucible" });
+  assert.equal(calls[2].method, "memory.zoom");
+  assert.equal(calls[2].params.qid, "q_play_123");
+  assert.equal(calls[3].method, "memory.branch.create");
+  assert.equal(calls[4].method, "memory.branch.abort");
+  assert.deepEqual(calls[4].params.scope, { projectId: "repo:crucible" });
 });
 
 test("tools/call delegates quipu_answer to memory.answer", async () => {

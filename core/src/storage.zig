@@ -151,10 +151,10 @@ pub fn matchesUnindexedJson(allocator: std.mem.Allocator, properties_json: []con
 }
 
 const invariable_s_words = [_][]const u8{
-    "news",    "does",    "goes",    "was",     "has",   "his",    "its",   "yes",
-    "always",  "perhaps", "towards", "besides", "series", "species", "means", "lens",
-    "mars",    "plus",    "bias",    "chaos",   "ethos", "alias",  "canvas", "atlas",
-    "gas",     "bus",
+    "news",   "does",    "goes",    "was",     "has",    "his",     "its",    "yes",
+    "always", "perhaps", "towards", "besides", "series", "species", "means",  "lens",
+    "mars",   "plus",    "bias",    "chaos",   "ethos",  "alias",   "canvas", "atlas",
+    "gas",    "bus",
 };
 
 fn isAsciiVowel(byte: u8) bool {
@@ -376,6 +376,39 @@ pub const VerificationIssue = struct {
     relatedQid: ?[]const u8 = null,
 };
 
+pub const BranchDiffItem = struct {
+    qid: []u8,
+    label: []u8,
+    text: []u8,
+};
+
+pub const BranchDiff = struct {
+    nodes_added: usize = 0,
+    nodes_modified: usize = 0,
+    edges_added: usize = 0,
+    engine_diff_json: ?[]u8 = null,
+    added_items: []BranchDiffItem = &.{},
+
+    pub fn deinit(self: BranchDiff, allocator: std.mem.Allocator) void {
+        if (self.engine_diff_json) |j| allocator.free(j);
+        for (self.added_items) |item| {
+            allocator.free(item.qid);
+            allocator.free(item.label);
+            allocator.free(item.text);
+        }
+        if (self.added_items.len > 0) allocator.free(self.added_items);
+    }
+};
+
+pub const BranchMergeStats = struct {
+    nodes_added: usize = 0,
+    nodes_modified: usize = 0,
+    nodes_deleted: usize = 0,
+    edges_added: usize = 0,
+    edges_modified: usize = 0,
+    edges_deleted: usize = 0,
+};
+
 pub const Adapter = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -395,6 +428,11 @@ pub const Adapter = struct {
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
         graph_ppr: ?*const fn (*anyopaque, std.mem.Allocator, PprQuery) anyerror![]PprHit = null,
         engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
+        backing_allocator: ?*const fn (*anyopaque) std.mem.Allocator = null,
+        fork_adapter: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!Adapter = null,
+        destroy_fork_adapter: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+        diff_adapter: ?*const fn (*anyopaque, *anyopaque, std.mem.Allocator) anyerror!BranchDiff = null,
+        merge_fork_adapter: ?*const fn (*anyopaque, *anyopaque, std.mem.Allocator) anyerror!BranchMergeStats = null,
         append_stream: *const fn (*anyopaque, []const u8, []const u8) anyerror!StreamEntry,
         read_stream: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize) anyerror![]StreamEntry,
         wait_stream: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u64, usize, u32) anyerror![]StreamEntry = null,
@@ -502,6 +540,36 @@ pub const Adapter = struct {
     pub fn engineMetricsJson(self: Adapter, allocator: std.mem.Allocator) !?[]u8 {
         const metrics_fn = self.vtable.engine_metrics_json orelse return null;
         return metrics_fn(self.context, allocator);
+    }
+
+    pub fn backingAllocator(self: Adapter) std.mem.Allocator {
+        if (self.vtable.backing_allocator) |alloc_fn| {
+            return alloc_fn(self.context);
+        }
+        return std.heap.page_allocator;
+    }
+
+    pub fn forkAdapter(self: Adapter, allocator: std.mem.Allocator) !Adapter {
+        const fork_fn = self.vtable.fork_adapter orelse return error.Unsupported;
+        return fork_fn(self.context, allocator);
+    }
+
+    pub fn destroyForkAdapter(self: Adapter, allocator: std.mem.Allocator) void {
+        if (self.vtable.destroy_fork_adapter) |destroy_fn| {
+            destroy_fn(self.context, allocator);
+        }
+    }
+
+    pub fn diffAdapter(self: Adapter, base: Adapter, allocator: std.mem.Allocator) !BranchDiff {
+        const diff_fn = self.vtable.diff_adapter orelse return error.Unsupported;
+        if (self.vtable != base.vtable) return error.InvalidRequest;
+        return diff_fn(self.context, base.context, allocator);
+    }
+
+    pub fn mergeForkAdapter(self: Adapter, fork: Adapter, allocator: std.mem.Allocator) !BranchMergeStats {
+        const merge_fn = self.vtable.merge_fork_adapter orelse return error.Unsupported;
+        if (self.vtable != fork.vtable) return error.InvalidRequest;
+        return merge_fn(self.context, fork.context, allocator);
     }
 
     pub fn appendStream(self: Adapter, stream: []const u8, payload_json: []const u8) !StreamEntry {

@@ -1185,6 +1185,14 @@
         <span>Live Tail</span>
       </button>
 
+      <a href="http://127.0.0.1:7339" target="_blank" rel="noopener" class="btn btn-sm" title="Open Quipu Crucible Interactive Visual Eval Arena" style="text-decoration:none">
+        <span>Crucible Arena</span>
+      </a>
+
+      <button id="btnHeaderSleep" class="btn btn-sm write-only" title="Run iterative multi-wave Sleep &amp; Rumination consolidation cycle">
+        <span>Sleep Cycle</span>
+      </button>
+
       <button id="btnQuickRemember" class="btn btn-sm btn-primary write-only" title="Store a new memory">
         <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
         <span>Add Memory</span>
@@ -1612,6 +1620,91 @@
             <div class="panel-card write-only">
               <div class="panel-head">
                 <div>
+                  <div class="panel-title">Sleep-Time Rumination &amp; Consolidation (`memory.sleep.run`)</div>
+                  <div class="panel-sub">Iterative multi-wave replay: detect/resolve contradictions, compile Playbooks, link cross-session insights, and calibrate utility</div>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="form-row-2">
+                  <div>
+                    <label class="field-label" for="sleepModeSelect">Cognition Mode</label>
+                    <select id="sleepModeSelect" class="select">
+                      <option value="auto" selected>auto (LLM + symbolic solver)</option>
+                      <option value="deterministic">deterministic (offline graph solver)</option>
+                      <option value="llm_only">llm_only</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="sleepWavesSelect">Rumination Waves</label>
+                    <select id="sleepWavesSelect" class="select">
+                      <option value="1">1 Wave (Fast Consolidate)</option>
+                      <option value="2" selected>2 Waves (Standard Rumination)</option>
+                      <option value="3">3 Waves (Deep Cross-Session Synthesis)</option>
+                    </select>
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end">
+                  <button id="btnRunSleepCycle" class="btn btn-primary" type="button">Run Sleep &amp; Rumination Cycle</button>
+                </div>
+                <div id="sleepOutputBox" class="study-content-box mono" style="font-size:11px;max-height:210px;overflow:auto;display:none"></div>
+              </div>
+            </div>
+
+            <div class="panel-card write-only">
+              <div class="panel-head">
+                <div>
+                  <div class="panel-title">Zero-Copy Speculative Memory Branches (`memory.branch.*`)</div>
+                  <div class="panel-sub">Instant LatticeDB 0.21.0 Copy-on-Write forks for isolated subagent or hypothesis testing</div>
+                </div>
+                <button id="btnRefreshBranches" class="btn btn-xs" type="button">Refresh</button>
+              </div>
+              <div class="panel-body">
+                <div class="form-row-2">
+                  <div>
+                    <label class="field-label" for="branchNameInput">New Branch Name</label>
+                    <input id="branchNameInput" class="input mono" type="text" placeholder="e.g. probe-lever-b" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="branchNoteInput">Hypothesis / Purpose</label>
+                    <input id="branchNoteInput" class="input" type="text" placeholder="Optional speculative note..." />
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end">
+                  <button id="btnCreateBranch" class="btn btn-sm btn-primary" type="button">Fork CoW Memory Branch</button>
+                </div>
+                <div id="branchesListBox" class="field-help">No active speculative branches.</div>
+                <pre id="branchDiffOutput" class="study-content-box mono" style="font-size:11px;max-height:170px;overflow:auto;display:none"></pre>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <div>
+                  <div class="panel-title">Subconscious Pre-Action Guardrail Probe (`memory.preflight`)</div>
+                  <div class="panel-sub">Sub-5ms hot-path check for operational landmines, falsified dead-ends, Playbooks, wakeups, and contradictions</div>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="form-row-2">
+                  <div>
+                    <label class="field-label" for="preflightIntentInput">Intended Action / Move</label>
+                    <input id="preflightIntentInput" class="input" type="text" placeholder="e.g. Step onto hollow diamond near warm vent" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="preflightTagsInput">State / File Tags (comma-separated)</label>
+                    <input id="preflightTagsInput" class="input mono" type="text" placeholder="e.g. hollow_diamond, warm_vent" />
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end">
+                  <button id="btnRunPreflightProbe" class="btn btn-sm" type="button">Test Preflight Guardrail</button>
+                </div>
+                <div id="preflightOutputBox" class="study-content-box mono" style="font-size:11px;max-height:200px;overflow:auto;display:none"></div>
+              </div>
+            </div>
+
+            <div class="panel-card write-only">
+              <div class="panel-head">
+                <div>
                   <div class="panel-title">Memory Enrichment &amp; Consolidation Pipeline</div>
                   <div class="panel-sub">Run extraction, entity resolution, consolidation, summaries, or pattern synthesis</div>
                 </div>
@@ -2028,6 +2121,8 @@
       Mechanism: "Structural Insight",
       Hypothesis: "Open Question",
       CausalRule: "Operational Rule",
+      Playbook: "Compiled Playbook",
+      Contradiction: "Belief Tension",
       Message: "Conversation Turn",
       Observation: "Observation",
       ToolCall: "Tool Call",
@@ -2757,6 +2852,7 @@
         const isGraph = targetBodyId === "graphInspectorBody";
         actionsEl.innerHTML = `
           ${isGraph ? `<button class="btn btn-xs" id="${targetBodyId}_expand" title="Incrementally expand 1-hop neighbors">+ Neighbors</button>` : `<button class="btn btn-xs" id="${targetBodyId}_graph">In Graph</button>`}
+          <button class="btn btn-xs" id="${targetBodyId}_zoom" title="Multi-resolution 2-hop drill-down into underlying evidence">Zoom 2-Hop</button>
           <button class="btn btn-xs" id="${targetBodyId}_ask">Ask Q&amp;A</button>
           <button class="btn btn-xs write-only" id="${targetBodyId}_pin" title="Pin to Core Memory">Pin Core</button>
           <button class="btn btn-xs write-only" id="${targetBodyId}_correct" title="Supersede or correct this memory">Correct</button>
@@ -2779,6 +2875,41 @@
           $("qaQueryInput").value = `What do we know about ${subject}?`;
           $("qaQueryInput").focus();
         });
+
+        const zoomBtn = $(`${targetBodyId}_zoom`);
+        if (zoomBtn) {
+          zoomBtn.addEventListener("click", async () => {
+            try {
+              const z = await api(`/api/zoom?qid=${encodeURIComponent(qid)}&depth=2`);
+              const children = z.children || [];
+              let box = document.getElementById(`${targetBodyId}_zoom_box`);
+              if (!box) {
+                box = document.createElement("div");
+                box.id = `${targetBodyId}_zoom_box`;
+                box.className = "study-block";
+                bodyEl.prepend(box);
+              }
+              box.innerHTML = `
+                <div class="study-block-title">Multi-Resolution Zoom (${children.length} evidence / sub-nodes across 2 hops)</div>
+                ${children.length ? children.map((ch) => `
+                  <div class="lineage-item" data-jump-qid="${escapeHtml(ch.qid)}">
+                    <div style="min-width:0">
+                      <div style="display:flex;align-items:center;gap:6px;margin-bottom:2px">
+                        <span class="pill pill-summaries">${escapeHtml(humanLabel(ch.label || "Node"))}</span>
+                        <span class="mono" style="font-size:10px;color:var(--ink-muted)">hop ${ch.hop || 1} · ${escapeHtml(ch.relation || "")}</span>
+                      </div>
+                      <div style="font-size:12px;word-break:break-word">${escapeHtml((ch.text || ch.qid || "").slice(0, 200))}</div>
+                    </div>
+                    <span class="mono" style="font-size:10.5px;color:var(--accent);flex-shrink:0">${escapeHtml(ch.qid)}</span>
+                  </div>
+                `).join("") : '<div class="field-help">No deeper provenance nodes linked below this node.</div>'}
+              `;
+              bindJumpQidHandlers(box, targetBodyId, targetActionsId);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          });
+        }
 
         const pinBtn = $(`${targetBodyId}_pin`);
         if (pinBtn) {
@@ -3025,11 +3156,45 @@
         `).join("");
       };
 
+      let cognitiveDetailHtml = "";
+      if (node.label === "Playbook") {
+        const steps = Array.isArray(props.steps) ? props.steps : [];
+        const avoid = Array.isArray(props.avoidanceNotes) ? props.avoidanceNotes : [];
+        const alpha = typeof props.alphaSuccess === "number" ? props.alphaSuccess : 2;
+        const beta = typeof props.betaFailure === "number" ? props.betaFailure : 1;
+        const relPct = Math.round((alpha / Math.max(1, alpha + beta)) * 100);
+        cognitiveDetailHtml = `
+          <div class="study-block">
+            <div class="study-block-title">Compiled Procedural Playbook · Reliability ${relPct}% (${alpha.toFixed(0)}/${(alpha + beta).toFixed(0)})</div>
+            ${props.triggerPattern ? `<div style="font-size:12px;margin-bottom:6px"><strong>Trigger:</strong> ${escapeHtml(props.triggerPattern)}</div>` : ""}
+            ${steps.length ? `<ol style="margin:0 0 8px 18px;padding:0;font-size:12px;line-height:1.55">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>` : ""}
+            ${avoid.length ? `<div style="font-size:11.5px;color:var(--danger);margin-top:4px"><strong>Avoidance Notes:</strong> ${avoid.map(escapeHtml).join(" · ")}</div>` : ""}
+            ${props.verificationCheck ? `<div class="mono" style="font-size:11px;color:var(--ink-secondary);margin-top:4px">Verify: ${escapeHtml(props.verificationCheck)}</div>` : ""}
+          </div>
+        `;
+      } else if (node.label === "Contradiction") {
+        const isRes = (props.resolutionState || props.state) === "resolved";
+        cognitiveDetailHtml = `
+          <div class="study-block">
+            <div class="study-block-title">Epistemic Belief Tension · <span class="pill ${isRes ? "pill-facts" : "pill-danger"}">${isRes ? "resolved" : "unresolved"}</span></div>
+            ${props.tensionSummary ? `<div style="font-size:12px;margin-bottom:6px">${escapeHtml(props.tensionSummary)}</div>` : ""}
+            ${props.disambiguationQuestion ? `<div style="font-size:12px;color:var(--ink-secondary)"><strong>Disambiguation Question:</strong> ${escapeHtml(props.disambiguationQuestion)}</div>` : ""}
+            <div class="mono" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;font-size:11px">
+              ${props.claimAQid ? `<span class="qid-chip" data-jump-qid="${escapeHtml(props.claimAQid)}">Claim A: ${escapeHtml(props.claimAQid)}</span>` : ""}
+              ${props.claimBQid ? `<span class="qid-chip" data-jump-qid="${escapeHtml(props.claimBQid)}">Claim B: ${escapeHtml(props.claimBQid)}</span>` : ""}
+              ${props.resolutionQid ? `<span class="qid-chip" data-jump-qid="${escapeHtml(props.resolutionQid)}">Resolved By: ${escapeHtml(props.resolutionQid)}</span>` : ""}
+            </div>
+          </div>
+        `;
+      }
+
       bodyEl.innerHTML = `
         <div class="study-block">
           <div class="study-block-title">Memory Content</div>
           <div class="study-content-box">${escapeHtml(fullText)}</div>
         </div>
+
+        ${cognitiveDetailHtml}
 
         ${beliefTimelineHtml}
 
@@ -3910,6 +4075,22 @@
         tag: shortMap[n.label] || "FACT",
       };
     }
+    if (n.label === "Playbook") {
+      return {
+        fill: "#F0FDF9", darkFill: "#0E2923",
+        badgeBg: "#CCFBF1", darkBadgeBg: "#134E4A",
+        badgeInk: "#0F766E", darkBadgeInk: "#5EEAD4",
+        stroke: "#0D9488", tag: "PLAYBOOK",
+      };
+    }
+    if (n.label === "Contradiction") {
+      return {
+        fill: "#FFF5F5", darkFill: "#2C1519",
+        badgeBg: "#FEE2E2", darkBadgeBg: "#4C1D24",
+        badgeInk: "#B91C1C", darkBadgeInk: "#FCA5A5",
+        stroke: "#DC2626", tag: "TENSION",
+      };
+    }
     if (["Pattern", "Mechanism", "Hypothesis", "CausalRule"].includes(n.label)) {
       const shortMap = { Pattern: "PATTERN", Mechanism: "INSIGHT", Hypothesis: "HYPOTHESIS", CausalRule: "RULE" };
       return {
@@ -3946,7 +4127,7 @@
   function orbRadius(n) {
     const degBoost = Math.min(8, Math.sqrt(n.degree || 0) * 1.8);
     if (n.label === "Core" || n.label === "Entity") return 18 + degBoost;
-    if (["CausalRule", "Mechanism", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
+    if (["CausalRule", "Mechanism", "Playbook", "Contradiction", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
     return 12.5 + degBoost * 0.6;
   }
 
@@ -4463,7 +4644,7 @@
         },
       ];
       state.graphNodes.forEach((n) => {
-        if (["Core", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
+        if (["Core", "Playbook", "Contradiction", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
         else if (["Fact", "Preference", "Procedure", "Assertion", "Entity"].includes(n.label)) tiers[1].nodes.push(n);
         else tiers[2].nodes.push(n);
       });
@@ -5674,7 +5855,155 @@
     if (state.activeScope.userId && !$("ingUser").value) $("ingUser").value = state.activeScope.userId;
     if (state.activeScope.projectId && !$("coreScopeProject").value) $("coreScopeProject").value = state.activeScope.projectId;
     if (state.activeScope.userId && !$("coreScopeUser").value) $("coreScopeUser").value = state.activeScope.userId;
+    loadActiveBranches().catch(() => {});
   }
+
+  async function triggerSleepRumination(waves, mode) {
+    const out = $("sleepOutputBox");
+    out.style.display = "block";
+    out.textContent = `Running ${waves}-wave Sleep & Rumination cycle (${mode})...`;
+    try {
+      const scope = activeScopeObject();
+      const body = { waves: Number(waves) || 2, mode: mode || "auto" };
+      if (Object.keys(scope).length) body.scope = scope;
+      const res = await api("/api/sleep", { method: "POST", body });
+      const r = res.rumination || {};
+      const hi = res.highlights || [];
+      out.innerHTML = `
+        <div style="font-weight:700;margin-bottom:4px">Completed ${res.wavesRun || waves} waves (${escapeHtml(res.mode || mode)})</div>
+        <div>Playbooks: +${r.playbooksCompiled || 0} · Contradictions: +${r.contradictionsOpened || 0} (${r.contradictionsResolved || 0} resolved) · Cross-session links: +${r.crossEpisodeLinksWritten || 0} · Calibrated: ${r.outcomesCalibrated || 0}</div>
+        ${hi.length ? `<div style="margin-top:6px">${hi.slice(0, 6).map((h) => `<div>[${escapeHtml(h.label)}] <strong>${escapeHtml(h.qid)}</strong>: ${escapeHtml((h.text || "").slice(0, 120))}</div>`).join("")}</div>` : ""}
+      `;
+      toast(`Sleep cycle complete: +${r.playbooksCompiled || 0} playbooks, +${r.contradictionsOpened || 0} tensions`);
+      await refreshGlobalHeader();
+      if (state.activeWorkspace === "memories") loadMemoriesWorkspace();
+      else if (state.activeWorkspace === "graph") loadGraphSnapshot(true);
+    } catch (err) {
+      out.textContent = `Sleep error: ${err.message}`;
+      toast(err.message, true);
+    }
+  }
+
+  $("btnRunSleepCycle").addEventListener("click", () => {
+    triggerSleepRumination($("sleepWavesSelect").value, $("sleepModeSelect").value);
+  });
+  $("btnHeaderSleep").addEventListener("click", () => {
+    switchWorkspace("interact");
+    triggerSleepRumination($("sleepWavesSelect").value, $("sleepModeSelect").value);
+  });
+
+  async function loadActiveBranches() {
+    const box = $("branchesListBox");
+    if (!box) return;
+    try {
+      const res = await api("/api/branches");
+      const branches = res.branches || [];
+      if (!branches.length) {
+        box.innerHTML = '<div class="field-help">No active speculative CoW branches.</div>';
+        return;
+      }
+      box.innerHTML = branches.map((b) => `
+        <div class="lineage-item" style="cursor:default">
+          <div>
+            <span class="pill pill-core mono">${escapeHtml(b.branchId)}</span>
+            <strong style="font-size:12px;margin-left:6px">${escapeHtml(b.name || b.branchId)}</strong>
+            ${b.note ? `<div style="font-size:11px;color:var(--ink-secondary);margin-top:2px">${escapeHtml(b.note)}</div>` : ""}
+          </div>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="btn btn-xs" data-br-diff="${escapeHtml(b.branchId)}">Diff</button>
+            <button type="button" class="btn btn-xs btn-primary" data-br-merge="${escapeHtml(b.branchId)}">Merge</button>
+            <button type="button" class="btn btn-xs btn-danger" data-br-abort="${escapeHtml(b.branchId)}" data-br-note="${escapeHtml(b.note || b.name || "")}">Abort &amp; Distill</button>
+          </div>
+        </div>
+      `).join("");
+
+      box.querySelectorAll("[data-br-diff]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const out = $("branchDiffOutput");
+          out.style.display = "block";
+          out.textContent = "Computing branch delta...";
+          try {
+            const diff = await api("/api/branches", { method: "POST", body: { action: "diff", branchId: btn.dataset.brDiff } });
+            out.textContent = JSON.stringify(diff, null, 2);
+          } catch (err) {
+            out.textContent = `Error: ${err.message}`;
+          }
+        });
+      });
+      box.querySelectorAll("[data-br-merge]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const m = await api("/api/branches", { method: "POST", body: { action: "merge", branchId: btn.dataset.brMerge } });
+            toast(`Merged ${btn.dataset.brMerge} (+${m.nodesAdded || 0} nodes, +${m.edgesAdded || 0} edges)`);
+            $("branchDiffOutput").style.display = "none";
+            await loadActiveBranches();
+            await refreshGlobalHeader();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+      box.querySelectorAll("[data-br-abort]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const hyp = btn.dataset.brNote || `Speculative branch ${btn.dataset.brAbort}`;
+            const a = await api("/api/branches", {
+              method: "POST",
+              body: {
+                action: "abort",
+                branchId: btn.dataset.brAbort,
+                distillFailure: true,
+                scope: activeScopeObject(),
+                hypothesis: hyp,
+                rejectionReason: "Aborted speculative branch from Quipu Studio",
+              },
+            });
+            toast(a.distilledHypothesisQid ? `Aborted branch & distilled falsified ${a.distilledHypothesisQid}` : `Aborted ${btn.dataset.brAbort}`);
+            $("branchDiffOutput").style.display = "none";
+            await loadActiveBranches();
+            await refreshGlobalHeader();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    } catch {
+      box.innerHTML = '<div class="field-help">No active speculative CoW branches.</div>';
+    }
+  }
+
+  $("btnRefreshBranches").addEventListener("click", loadActiveBranches);
+  $("btnCreateBranch").addEventListener("click", async () => {
+    const name = $("branchNameInput").value.trim() || `branch-${Date.now().toString(36)}`;
+    const note = $("branchNoteInput").value.trim();
+    try {
+      const res = await api("/api/branches", { method: "POST", body: { action: "create", name, note } });
+      toast(`Created zero-copy CoW branch ${res.branchId} (${name})`);
+      $("branchNameInput").value = "";
+      $("branchNoteInput").value = "";
+      await loadActiveBranches();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btnRunPreflightProbe").addEventListener("click", async () => {
+    const intent = $("preflightIntentInput").value.trim();
+    const tags = $("preflightTagsInput").value.split(",").map((s) => s.trim()).filter(Boolean);
+    if (!intent && !tags.length) { toast("Enter an intended action or state tag", true); return; }
+    const out = $("preflightOutputBox");
+    out.style.display = "block";
+    out.textContent = "Checking preflight guardrails...";
+    try {
+      const body = { intent, stateTags: tags };
+      const sc = activeScopeObject();
+      if (Object.keys(sc).length) body.scope = sc;
+      const res = await api("/api/preflight", { method: "POST", body });
+      out.textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      out.textContent = `Preflight error: ${err.message}`;
+    }
+  });
 
   $("btnSubmitIngest").addEventListener("click", async () => {
     const createdAt = $("ingCreatedAt").value.trim();

@@ -193,6 +193,82 @@ pub const ScopeAnalysis = struct {
     rules: []InducedCausalRule = &.{},
 };
 
+pub const InducedPlaybook = struct {
+    playbook_key: []const u8,
+    title: []const u8,
+    text: []const u8,
+    search_text: []const u8,
+    trigger_pattern: []const u8,
+    preconditions: []const []const u8 = &.{},
+    steps: []const []const u8 = &.{},
+    avoidance_notes: []const []const u8 = &.{},
+    verification_check: []const u8 = "",
+    evidence_qids: []const []const u8 = &.{},
+    created_at: ?[]const u8 = null,
+    privacy_class: PrivacyClass = .normal,
+};
+
+pub const ScopedClaimInput = struct {
+    qid: []const u8,
+    label: []const u8,
+    state: []const u8 = "current",
+    slot_key: ?[]const u8 = null,
+    subject: ?[]const u8 = null,
+    attribute: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+    text: []const u8,
+    antecedent_factors: []const []const u8 = &.{},
+    outcome: ?[]const u8 = null,
+    boundary_exception_conditions: []const []const u8 = &.{},
+    boundary_exception_evidence_qids: []const []const u8 = &.{},
+    superseded_by_qid: ?[]const u8 = null,
+    supersedes_qids: []const []const u8 = &.{},
+    evidence_qids: []const []const u8 = &.{},
+    timestamp: ?[]const u8 = null,
+    privacy_class: PrivacyClass = .normal,
+};
+
+pub const ExistingContradictionInput = struct {
+    qid: []const u8,
+    tension_key: ?[]const u8 = null,
+    resolution_state: []const u8 = "unresolved",
+    resolution_qid: ?[]const u8 = null,
+    claim_a_qid: ?[]const u8 = null,
+    claim_b_qid: ?[]const u8 = null,
+    evidence_qids: []const []const u8 = &.{},
+    tension_summary: []const u8 = "",
+    disambiguation_question: []const u8 = "",
+    created_at: ?[]const u8 = null,
+    privacy_class: PrivacyClass = .normal,
+};
+
+pub const InducedContradiction = struct {
+    tension_key: []const u8,
+    resolved: bool = false,
+    resolution_qid: ?[]const u8 = null,
+    claim_a_qid: ?[]const u8 = null,
+    claim_b_qid: ?[]const u8 = null,
+    tension_summary: []const u8,
+    disambiguation_question: []const u8,
+    text: []const u8,
+    search_text: []const u8,
+    evidence_qids: []const []const u8,
+    created_at: ?[]const u8 = null,
+    privacy_class: PrivacyClass = .normal,
+};
+
+pub fn playbookUtilityFromBeta(alpha_success: f64, beta_failure: f64) f64 {
+    const a = @max(alpha_success, 0.01);
+    const b = @max(beta_failure, 0.01);
+    const denom = a + b;
+    if (denom <= 0.0) return 0.0;
+    const diff = (a - b) / denom;
+    if (diff >= 0.0) {
+        return std.math.clamp(diff * 0.45, 0.0, 0.5);
+    }
+    return std.math.clamp(diff, -1.0, 0.0);
+}
+
 /// Top-level entry point: analyzes all live chronological `turns` in one scope.
 pub fn analyzeScope(arena: std.mem.Allocator, turns: []const TurnEpisode) !ScopeAnalysis {
     const mechanisms = try extractMechanisms(arena, turns);
@@ -418,9 +494,9 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     var mask: u16 = 0;
 
     if (hasWordPrefix(tokens, &.{
-        "advanc",     "increment", "cursor",   "watermark", "offset",
-        "pointer",    "stepper",   "checkpoint", "dequeue", "consum",
-        "handoff",    "progress",  "bookmark", "seq",       "horizon",
+        "advanc",  "increment", "cursor",     "watermark", "offset",
+        "pointer", "stepper",   "checkpoint", "dequeue",   "consum",
+        "handoff", "progress",  "bookmark",   "seq",       "horizon",
     }) or containsPhraseIgnoreCase(text, "indexed forward") or
         containsPhraseIgnoreCase(text, "moves forward") or
         containsPhraseIgnoreCase(text, "stepped ahead") or
@@ -440,26 +516,25 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "ack",        "confirm",   "validat",  "verif",     "idempoten",
-        "settl",      "flush",     "persist",  "quorum",    "receipt",
-        "downstream", "complet",   "sink",     "latch",
+        "ack",        "confirm", "validat", "verif",  "idempoten",
+        "settl",      "flush",   "persist", "quorum", "receipt",
+        "downstream", "complet", "sink",    "latch",
     })) {
         mask |= CausalOp.verify_ack.bit();
     }
 
     if (hasWordPrefix(tokens, &.{
-        "retry",      "retries",   "retransmit", "redeliver", "replay",
-        "timeout",    "backpressur", "stall",    "recover",   "reconnect",
-        "transient",  "slowdown",  "backoff",
-    }) or containsPhraseIgnoreCase(text, "timed out"))
-    {
+        "retry",     "retries",     "retransmit", "redeliver", "replay",
+        "timeout",   "backpressur", "stall",      "recover",   "reconnect",
+        "transient", "slowdown",    "backoff",
+    }) or containsPhraseIgnoreCase(text, "timed out")) {
         mask |= CausalOp.retry_timeout.bit();
     }
 
     if (hasWordPrefix(tokens, &.{
-        "doubl",      "duplicat",  "overcharg", "overdos",  "overdispens",
-        "glitch",     "corrupt",   "drift",     "mismatch", "diverg",
-        "reexecut",   "twice",     "amplif",    "skip",     "reemitt",
+        "doubl",    "duplicat", "overcharg", "overdos",  "overdispens",
+        "glitch",   "corrupt",  "drift",     "mismatch", "diverg",
+        "reexecut", "twice",    "amplif",    "skip",     "reemitt",
     }) or hasExactWord(tokens, &.{ "drop", "dropped", "drops" }) or
         containsPhraseIgnoreCase(text, "re-run") or
         containsPhraseIgnoreCase(text, "re-emitt") or
@@ -472,7 +547,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "lease",      "tentativ",  "reserv",    "staging",  "fenc",
+        "lease",     "tentativ", "reserv", "staging", "fenc",
         "idempoten",
     }) or containsPhraseIgnoreCase(text, "two-phase") or
         containsPhraseIgnoreCase(text, "two phase") or
@@ -495,8 +570,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "releas",     "unlock",    "relinquish", "unpin",   "unseal",
-        "evict",      "dispos",
+        "releas", "unlock", "relinquish", "unpin", "unseal",
+        "evict",  "dispos",
     }) or (hasExactWord(tokens, &.{ "drop", "drops", "dropped", "dropping", "free", "freed" }) and
         hasWordPrefix(tokens, &.{ "lock", "guard", "latch", "mutex", "lease", "pin", "seal", "clamp", "valve", "interlock", "barrier" })))
     {
@@ -504,8 +579,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "race",       "racing",    "races",     "concurren", "interleav",
-        "parallel",   "simultaneous", "snapshot", "compactor", "reader",
+        "race",     "racing",       "races",    "concurren", "interleav",
+        "parallel", "simultaneous", "snapshot", "compactor", "reader",
     }) or containsPhraseIgnoreCase(text, "torn read") or
         containsPhraseIgnoreCase(text, "fast-path"))
     {
@@ -513,8 +588,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "delay",      "lag",       "lagged",    "lagging",   "window",
-        "sampl",      "telemetry", "feedback",  "periodic",  "interval",
+        "delay", "lag",       "lagged",   "lagging",  "window",
+        "sampl", "telemetry", "feedback", "periodic", "interval",
     }) or hasExactWord(tokens, &.{"late"}) or
         containsPhraseIgnoreCase(text, "round-trip") or
         (hasExactWord(tokens, &.{"stale"}) and hasWordPrefix(tokens, &.{ "metric", "sensor", "signal", "reading", "sample", "feedback" })))
@@ -523,8 +598,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if ((hasWordPrefix(tokens, &.{
-        "oscillat",   "thrash",    "flapping",  "flap",      "overshoot",
-        "undershoot", "hunting",   "bounc",     "instabil",  "unstabl",
+        "oscillat",   "thrash",  "flapping", "flap",     "overshoot",
+        "undershoot", "hunting", "bounc",    "instabil", "unstabl",
         "ringing",
     }) or (hasExactWord(tokens, &.{ "swing", "swings", "swung" }) and !containsPhraseIgnoreCase(text, "swinging-bucket")) or
         containsPhraseIgnoreCase(text, "ping-pong")))
@@ -533,8 +608,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "deadband",   "hysteresis", "holdoff",  "cooldown",  "dampen",
-        "damping",    "refractory", "smoothing", "dwell",
+        "deadband", "hysteresis", "holdoff",   "cooldown", "dampen",
+        "damping",  "refractory", "smoothing", "dwell",
     }) or containsPhraseIgnoreCase(text, "dead-band") or
         containsPhraseIgnoreCase(text, "hold-off") or
         containsPhraseIgnoreCase(text, "cool-down") or
@@ -544,8 +619,8 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "exhaust",    "starv",     "deadlock",  "gridlock",  "saturat",
-        "overflow",   "unbounded", "head-of-line",
+        "exhaust",  "starv",     "deadlock",     "gridlock", "saturat",
+        "overflow", "unbounded", "head-of-line",
     }) or (hasExactWord(tokens, &.{ "pool", "queue", "buffer", "capacity", "slots", "handles" }) and
         hasWordPrefix(tokens, &.{ "full", "block", "leak", "limit", "deplet" })))
     {
@@ -553,7 +628,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "abort",      "rollback",  "cancel",    "orphan",    "residual",
+        "abort",    "rollback", "cancel", "orphan", "residual",
         "leftover",
     }) or containsPhraseIgnoreCase(text, "rolled back") or
         containsPhraseIgnoreCase(text, "half-written") or
@@ -564,7 +639,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "clobber",    "overwrit",  "reorder",   "straggler", "zombie",
+        "clobber", "overwrit", "reorder", "straggler", "zombie",
     }) or containsPhraseIgnoreCase(text, "split-brain") or
         containsPhraseIgnoreCase(text, "split brain") or
         containsPhraseIgnoreCase(text, "lost update") or
@@ -576,7 +651,7 @@ pub fn extractStructuralSignature(arena: std.mem.Allocator, text: []const u8) !S
     }
 
     if (hasWordPrefix(tokens, &.{
-        "stamped",    "herd",      "thundering", "simultaneous", "synchroniz",
+        "stamped", "herd", "thundering", "simultaneous", "synchroniz",
     }) or (hasWordPrefix(tokens, &.{ "expir", "miss", "ttl", "refresh", "renew" }) and
         hasWordPrefix(tokens, &.{ "all", "simultaneous", "spike", "surge", "storm", "flood", "burst" })))
     {
@@ -1140,12 +1215,12 @@ const TriggerProfile = struct {
 };
 
 const compound_head_nouns = [_][]const u8{
-    "component", "module",     "service",   "worker",    "valve",
-    "sensor",    "reagent",    "catalyst",  "channel",   "stage",
-    "adapter",   "driver",     "daemon",    "controller", "pump",
-    "buffer",    "queue",      "shard",     "partition", "subsystem",
-    "node",      "reactor",    "manifold",  "chamber",   "pipeline",
-    "filter",    "engine",     "relay",     "broker",    "agent",
+    "component", "module",  "service",  "worker",     "valve",
+    "sensor",    "reagent", "catalyst", "channel",    "stage",
+    "adapter",   "driver",  "daemon",   "controller", "pump",
+    "buffer",    "queue",   "shard",    "partition",  "subsystem",
+    "node",      "reactor", "manifold", "chamber",    "pipeline",
+    "filter",    "engine",  "relay",    "broker",     "agent",
 };
 
 fn isCompoundHeadNoun(word: []const u8) bool {
@@ -1156,28 +1231,28 @@ fn isCompoundHeadNoun(word: []const u8) bool {
 }
 
 const hypothesis_stopwords = [_][]const u8{
-    "a",             "an",           "and",         "are",          "as",
-    "at",            "be",           "because",     "been",         "before",
-    "but",           "by",           "can",         "cannot",       "cant",
-    "check",         "checking",     "could",       "current",      "currently",
-    "did",           "do",           "does",        "due",          "during",
-    "early",         "either",       "for",         "from",         "had",
-    "hard",          "has",          "have",        "hypotheses",   "hypothesis",
-    "if",            "in",           "into",        "investigate",  "investigating",
-    "investigation", "is",           "issue",       "it",           "its",
-    "let",           "may",          "maybe",       "might",        "need",
-    "next",          "no",           "not",         "of",           "on",
-    "open",          "or",           "our",         "pause",        "paused",
-    "pausing",       "plausible",    "possible",    "prior",        "problem",
-    "question",      "reproduce",    "reproduced",  "remaining",    "root",
-    "ruled",         "so",           "still",       "suspect",      "suspected",
-    "suspects",      "test",         "tested",      "testing",      "that",
-    "the",           "their",        "theory",      "there",        "these",
-    "this",          "thread",       "to",          "unable",       "under",
-    "unresolved",    "unverified",   "verify",      "was",          "we",
-    "were",          "what",         "when",        "whether",      "which",
-    "while",         "with",         "without",     "wonder",       "working",
-    "would",         "yet",          "intermittent", "cause",       "causes",
+    "a",             "an",         "and",          "are",         "as",
+    "at",            "be",         "because",      "been",        "before",
+    "but",           "by",         "can",          "cannot",      "cant",
+    "check",         "checking",   "could",        "current",     "currently",
+    "did",           "do",         "does",         "due",         "during",
+    "early",         "either",     "for",          "from",        "had",
+    "hard",          "has",        "have",         "hypotheses",  "hypothesis",
+    "if",            "in",         "into",         "investigate", "investigating",
+    "investigation", "is",         "issue",        "it",          "its",
+    "let",           "may",        "maybe",        "might",       "need",
+    "next",          "no",         "not",          "of",          "on",
+    "open",          "or",         "our",          "pause",       "paused",
+    "pausing",       "plausible",  "possible",     "prior",       "problem",
+    "question",      "reproduce",  "reproduced",   "remaining",   "root",
+    "ruled",         "so",         "still",        "suspect",     "suspected",
+    "suspects",      "test",       "tested",       "testing",     "that",
+    "the",           "their",      "theory",       "there",       "these",
+    "this",          "thread",     "to",           "unable",      "under",
+    "unresolved",    "unverified", "verify",       "was",         "we",
+    "were",          "what",       "when",         "whether",     "which",
+    "while",         "with",       "without",      "wonder",      "working",
+    "would",         "yet",        "intermittent", "cause",       "causes",
 };
 
 fn isHypothesisStopword(word: []const u8) bool {
@@ -1602,12 +1677,12 @@ pub const OutcomeEpisode = struct {
 };
 
 const ignored_json_factor_keys = [_][]const u8{
-    "id",        "qid",       "run",       "run_id",    "runid",
-    "trial",     "episode",   "step",      "index",     "seed",
-    "timestamp", "time",      "date",      "createdat", "path",
-    "file",      "filename",  "cmd",       "command",   "tool",
-    "toolname",  "session",   "sessionid", "timeout",   "timeout_ms",
-    "nonce",     "uuid",      "request_id",
+    "id",        "qid",      "run",        "run_id",    "runid",
+    "trial",     "episode",  "step",       "index",     "seed",
+    "timestamp", "time",     "date",       "createdat", "path",
+    "file",      "filename", "cmd",        "command",   "tool",
+    "toolname",  "session",  "sessionid",  "timeout",   "timeout_ms",
+    "nonce",     "uuid",     "request_id",
 };
 
 fn isIgnoredJsonFactorKey(norm_key: []const u8) bool {
@@ -1619,14 +1694,14 @@ fn isIgnoredJsonFactorKey(norm_key: []const u8) bool {
 }
 
 const factor_trim_words = [_][]const u8{
-    "the",       "a",         "an",        "both",      "only",
-    "all",       "just",      "either",    "flag",      "flags",
-    "option",    "options",   "setting",   "settings",  "parameter",
-    "feature",   "mode",      "condition", "with",      "when",
-    "using",     "under",     "during",    "enabled",   "disabled",
-    "active",    "inactive",  "on",        "off",       "engaged",
-    "set",       "true",      "false",     "is",        "are",
-    "was",       "were",
+    "the",     "a",        "an",        "both",     "only",
+    "all",     "just",     "either",    "flag",     "flags",
+    "option",  "options",  "setting",   "settings", "parameter",
+    "feature", "mode",     "condition", "with",     "when",
+    "using",   "under",    "during",    "enabled",  "disabled",
+    "active",  "inactive", "on",        "off",      "engaged",
+    "set",     "true",     "false",     "is",       "are",
+    "was",     "were",
 };
 
 fn isFactorTrimWord(word: []const u8) bool {
@@ -1749,9 +1824,9 @@ fn normalizeOutcomeValueMode(arena: std.mem.Allocator, raw: []const u8, allow_ca
 
 fn isBinaryOkWord(w: []const u8) bool {
     const ok_words = [_][]const u8{
-        "ok",        "okay",      "pass",      "passed",    "passing",
-        "success",   "succeeded", "successful", "clean",    "cleanly",
-        "nominal",   "healthy",   "stable",    "completed",
+        "ok",      "okay",      "pass",       "passed",    "passing",
+        "success", "succeeded", "successful", "clean",     "cleanly",
+        "nominal", "healthy",   "stable",     "completed",
     };
     for (ok_words) |ow| if (std.mem.eql(u8, w, ow)) return true;
     return false;
@@ -1759,11 +1834,11 @@ fn isBinaryOkWord(w: []const u8) bool {
 
 fn isBinaryFaultWord(w: []const u8) bool {
     const fault_words = [_][]const u8{
-        "fault",     "faulted",   "faults",    "fail",      "failed",
-        "failure",   "error",     "errored",   "errors",    "crash",
-        "crashed",   "trip",      "tripped",   "abort",     "aborted",
-        "deadlock",  "corrupt",   "corrupted", "panic",     "panicked",
-        "timeout",   "halted",
+        "fault",    "faulted", "faults",    "fail",   "failed",
+        "failure",  "error",   "errored",   "errors", "crash",
+        "crashed",  "trip",    "tripped",   "abort",  "aborted",
+        "deadlock", "corrupt", "corrupted", "panic",  "panicked",
+        "timeout",  "halted",
     };
     for (fault_words) |fw| if (std.mem.eql(u8, w, fw)) return true;
     return false;
@@ -1992,12 +2067,12 @@ fn extractFactorsAndOutcomeFromText(
 
     // 2. Explicit arrow or outcome label (`-> fault`, `=> quorum_commit`, `outcome: ok`, `result: failed`)
     const arrow_markers = [_][]const u8{
-        "=>",            "->",            "outcome:",      "result:",
-        "status:",       "verdict:",      "returned ",     "returns ",
-        "produced ",     "produces ",     "triggered ",    "triggers ",
-        "exhibited ",    "exhibits ",     "achieved ",     "achieves ",
-        "yielded ",      "yields ",       "routed to ",    "routes to ",
-        "switched to ",  "defaults to ",  "commits via ",  "enforces ",
+        "=>",           "->",           "outcome:",     "result:",
+        "status:",      "verdict:",     "returned ",    "returns ",
+        "produced ",    "produces ",    "triggered ",   "triggers ",
+        "exhibited ",   "exhibits ",    "achieved ",    "achieves ",
+        "yielded ",     "yields ",      "routed to ",   "routes to ",
+        "switched to ", "defaults to ", "commits via ", "enforces ",
         "operates in ",
     };
     for (arrow_markers) |marker| {
@@ -2192,13 +2267,13 @@ fn parseBareWithFactors(
         // Cut at the first predicate/outcome verb or parenthetical boundary.
         var end = rest.len;
         const stop_markers = [_][]const u8{
-            " (",          " ->",        " =>",         " caused",
-            " causes",     " triggered", " triggers",   " produced",
-            " produces",   " resulted",  " results",    " yielded",
-            " yields",     " returned",  " returns",    " completed",
-            " succeeded",  " passed",    " failed",     " faulted",
-            " crashed",    " tripped",   " aborted",    " routed",
-            " routes",     " gave",      " led to",
+            " (",         " ->",        " =>",       " caused",
+            " causes",    " triggered", " triggers", " produced",
+            " produces",  " resulted",  " results",  " yielded",
+            " yields",    " returned",  " returns",  " completed",
+            " succeeded", " passed",    " failed",   " faulted",
+            " crashed",   " tripped",   " aborted",  " routed",
+            " routes",    " gave",      " led to",
         };
         for (stop_markers) |sm| {
             if (std.ascii.indexOfIgnoreCase(rest, sm)) |sp| {
@@ -2265,14 +2340,12 @@ pub fn extractOutcomeEpisodes(arena: std.mem.Allocator, turns: []const TurnEpiso
         var ts = turn.timestamp;
 
         for (turn.items) |item| {
-            // Skip open-hypothesis or probe questions so speculative "if X fails" isn't counted as an empirical trial!
-            if (hasOpenHypothesisCue(item.text) or hasFalsificationCue(item.text)) continue;
-
             const before_active = active.items.len;
             const before_neg = negated.items.len;
             const before_outcome = outcome;
 
             if (item.kind == .tool_call) {
+                if (hasOpenHypothesisCue(item.text) or hasFalsificationCue(item.text)) continue;
                 if (item.tool_name) |tname| {
                     if (try normalizeFactorName(arena, tname)) |nt| {
                         try appendUniqueStr(arena, &tool_names, try std.fmt.allocPrint(arena, "tool_{s}", .{nt}));
@@ -2309,8 +2382,18 @@ pub fn extractOutcomeEpisodes(arena: std.mem.Allocator, turns: []const TurnEpiso
                     }
                 }
             } else {
-                if (hasMigrationCue(item.text)) migration = true;
-                try extractFactorsAndOutcomeFromText(arena, item.text, &active, &negated, &outcome);
+                // Filter out speculative open-hypothesis or falsification clauses per sentence so
+                // multi-sentence logs ("Ruled out H1. With X enabled, run passed ok.") keep empirical trials!
+                const item_clauses = try splitClausesForHypotheses(arena, item.text);
+                var empirical_buf = std.ArrayList(u8).empty;
+                for (item_clauses) |cl| {
+                    if (hasOpenHypothesisCue(cl) or hasFalsificationCue(cl)) continue;
+                    if (empirical_buf.items.len > 0) try empirical_buf.appendSlice(arena, ". ");
+                    try empirical_buf.appendSlice(arena, cl);
+                }
+                if (empirical_buf.items.len == 0) continue;
+                if (hasMigrationCue(empirical_buf.items)) migration = true;
+                try extractFactorsAndOutcomeFromText(arena, empirical_buf.items, &active, &negated, &outcome);
             }
 
             const contributed = active.items.len > before_active or
@@ -3046,17 +3129,17 @@ pub const MmrOptions = struct {
 };
 
 const constraint_keywords = [_][]const u8{
-    "must",          "never",         "cannot",        "sla",
-    "compliance",    "invariant",     "ceiling",       "limit",
-    "cap",           "caps",          "capped",        "maximum",
-    "minimum",       "prohibit",      "forbid",        "forbidden",
-    "mandat",        "require",       "erasure",       "retention",
-    "cryptographic", "amplification", "fanout",        "overhead",
-    "isolation",     "speculative",   "violat",        "deadline",
-    "budget",        "quota",         "threshold",     "bound",
-    "constraint",    "guarantee",     "policy",        "uncompacted",
-    "directive",     "covenant",      "revocation",    "purge",
-    "unpurgeable",   "immutable",     "enclave",       "blinded",
+    "must",          "never",         "cannot",     "sla",
+    "compliance",    "invariant",     "ceiling",    "limit",
+    "cap",           "caps",          "capped",     "maximum",
+    "minimum",       "prohibit",      "forbid",     "forbidden",
+    "mandat",        "require",       "erasure",    "retention",
+    "cryptographic", "amplification", "fanout",     "overhead",
+    "isolation",     "speculative",   "violat",     "deadline",
+    "budget",        "quota",         "threshold",  "bound",
+    "constraint",    "guarantee",     "policy",     "uncompacted",
+    "directive",     "covenant",      "revocation", "purge",
+    "unpurgeable",   "immutable",     "enclave",    "blinded",
 };
 
 /// Scores architectural/operational constraint density in `[0.0, 1.0]`.
@@ -3632,4 +3715,900 @@ test "cross-cluster MMR speaker cap prevents verbose assistant replies from pois
         if (idx == 3) has_user_s21 = true;
     }
     try std.testing.expect(has_user_s10 and has_user_s21);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Sleep-Time Rumination: Procedural Playbook Compilation & Contradiction Discovery
+
+fn isPositiveToolOrEpisodeStatus(status_opt: ?[]const u8, err_opt: ?[]const u8) bool {
+    if (err_opt) |err| {
+        if (std.mem.trim(u8, err, " \t\r\n").len > 0) return false;
+    }
+    const st = std.mem.trim(u8, status_opt orelse return true, " \t\r\n");
+    if (st.len == 0) return true;
+    return std.ascii.eqlIgnoreCase(st, "ok") or
+        std.ascii.eqlIgnoreCase(st, "success") or
+        std.ascii.eqlIgnoreCase(st, "passed") or
+        std.ascii.eqlIgnoreCase(st, "completed");
+}
+
+fn isFailedToolOrEpisodeStatus(status_opt: ?[]const u8, err_opt: ?[]const u8) bool {
+    if (err_opt) |err| {
+        if (std.mem.trim(u8, err, " \t\r\n").len > 0) return true;
+    }
+    const st = std.mem.trim(u8, status_opt orelse return false, " \t\r\n");
+    if (st.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(st, "error") or
+        std.ascii.eqlIgnoreCase(st, "failed") or
+        std.ascii.eqlIgnoreCase(st, "fault") or
+        std.ascii.eqlIgnoreCase(st, "timeout") or
+        std.ascii.eqlIgnoreCase(st, "aborted");
+}
+
+fn hasPositiveResolutionPhrase(text: []const u8) bool {
+    return containsPhraseIgnoreCase(text, "passed") or
+        containsPhraseIgnoreCase(text, "succeeded") or
+        containsPhraseIgnoreCase(text, "solved") or
+        containsPhraseIgnoreCase(text, "unlocked") or
+        containsPhraseIgnoreCase(text, "resolved") or
+        containsPhraseIgnoreCase(text, "verified") or
+        containsPhraseIgnoreCase(text, "fixed") or
+        containsPhraseIgnoreCase(text, "stabilized") or
+        containsPhraseIgnoreCase(text, "0 issues") or
+        containsPhraseIgnoreCase(text, "zero errors") or
+        containsPhraseIgnoreCase(text, "completed cleanly") or
+        containsPhraseIgnoreCase(text, "all tests green");
+}
+
+fn summarizeToolCallAction(arena: std.mem.Allocator, tool_name: []const u8, input_json: ?[]const u8) ![]const u8 {
+    if (input_json) |inp_raw| {
+        const trimmed = std.mem.trim(u8, inp_raw, " \t\r\n");
+        if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "{}")) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{})) |val| {
+                if (val == .object) {
+                    const primary_keys = [_][]const u8{
+                        "command", "cmd", "script", "action", "query", "path", "file", "target", "args",
+                    };
+                    for (primary_keys) |k| {
+                        if (val.object.get(k)) |v| {
+                            if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) {
+                                const arg = std.mem.trim(u8, v.string, " \t\r\n");
+                                const clamped = if (arg.len > 140) arg[0..140] else arg;
+                                return std.fmt.allocPrint(arena, "{s} ({s})", .{ tool_name, clamped });
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+            const clamped_inp = if (trimmed.len > 120) trimmed[0..120] else trimmed;
+            return std.fmt.allocPrint(arena, "{s} {s}", .{ tool_name, clamped_inp });
+        }
+    }
+    return arena.dupe(u8, tool_name);
+}
+
+fn isVerificationToolOrText(tool_name: ?[]const u8, text: []const u8) bool {
+    if (tool_name) |tn| {
+        if (containsPhraseIgnoreCase(tn, "test") or
+            containsPhraseIgnoreCase(tn, "verify") or
+            containsPhraseIgnoreCase(tn, "check") or
+            containsPhraseIgnoreCase(tn, "health") or
+            containsPhraseIgnoreCase(tn, "validate"))
+        {
+            return true;
+        }
+    }
+    return containsPhraseIgnoreCase(text, "zig build test") or
+        containsPhraseIgnoreCase(text, "pytest") or
+        containsPhraseIgnoreCase(text, "npm test") or
+        containsPhraseIgnoreCase(text, "just test") or
+        containsPhraseIgnoreCase(text, "verify") or
+        containsPhraseIgnoreCase(text, "passed") or
+        containsPhraseIgnoreCase(text, "0 issues") or
+        containsPhraseIgnoreCase(text, "unlocked");
+}
+
+/// Compiles verified multi-step / tool trajectories from chronological `turns`
+/// into reusable `Playbook` nodes, folding earlier failed tool invocations and
+/// falsified hypotheses in the scope into `avoidance_notes`.
+pub fn compilePlaybooks(
+    arena: std.mem.Allocator,
+    turns: []const TurnEpisode,
+    hypotheses: []const InducedHypothesis,
+) ![]InducedPlaybook {
+    var out = std.ArrayList(InducedPlaybook).empty;
+    if (turns.len == 0) return out.toOwnedSlice(arena);
+
+    const PriorFailure = struct {
+        note: []const u8,
+        tokens: []const []const u8,
+        qid: []const u8,
+        privacy: PrivacyClass,
+    };
+    var prior_failures = std.ArrayList(PriorFailure).empty;
+
+    // Pre-collect falsified hypotheses and failed tool calls / error observations across the scope.
+    for (hypotheses) |hyp| {
+        if (hyp.state != .falsified or hyp.evidence_qids.len == 0) continue;
+        const toks = try contentTokenSet(arena, hyp.text);
+        const note = try std.fmt.allocPrint(arena, "Avoid dead-end hypothesis: {s}", .{hyp.text});
+        try prior_failures.append(arena, .{
+            .note = note,
+            .tokens = toks,
+            .qid = hyp.evidence_qids[0],
+            .privacy = hyp.privacy_class,
+        });
+    }
+
+    for (turns) |t| {
+        for (t.items) |it| {
+            if (it.kind == .tool_call and isFailedToolOrEpisodeStatus(it.status, it.error_text)) {
+                const action_desc = try summarizeToolCallAction(arena, it.tool_name orelse "tool", it.input_json);
+                const reason = if (it.error_text) |et|
+                    (if (std.mem.trim(u8, et, " \t\r\n").len > 0) std.mem.trim(u8, et, " \t\r\n") else (it.status orelse "error"))
+                else
+                    (it.status orelse "error");
+                const note = try std.fmt.allocPrint(arena, "Avoid {s}: triggered {s}", .{ action_desc, reason });
+                const toks = try contentTokenSet(arena, it.text);
+                try prior_failures.append(arena, .{
+                    .note = note,
+                    .tokens = toks,
+                    .qid = it.qid,
+                    .privacy = PrivacyClass.strictest(t.privacy_class, it.privacy_class),
+                });
+            } else if (it.kind == .observation) {
+                const is_err_obs = if (it.obs_type) |ot|
+                    (containsPhraseIgnoreCase(ot, "error") or containsPhraseIgnoreCase(ot, "fail"))
+                else
+                    false;
+                if (is_err_obs) {
+                    const clamped = if (it.text.len > 140) it.text[0..140] else it.text;
+                    const note = try std.fmt.allocPrint(arena, "Avoid pitfall: {s}", .{clamped});
+                    const toks = try contentTokenSet(arena, it.text);
+                    try prior_failures.append(arena, .{
+                        .note = note,
+                        .tokens = toks,
+                        .qid = it.qid,
+                        .privacy = PrivacyClass.strictest(t.privacy_class, it.privacy_class),
+                    });
+                }
+            }
+        }
+    }
+
+    var claimed = try arena.alloc(bool, turns.len);
+    @memset(claimed, false);
+
+    for (turns, 0..) |first_turn, i| {
+        if (claimed[i]) continue;
+        const sess_key = first_turn.session_id orelse first_turn.session_qid;
+        var group = std.ArrayList(usize).empty;
+        try group.append(arena, i);
+        claimed[i] = true;
+
+        if (sess_key) |sk| {
+            if (sk.len > 0) {
+                for (turns[i + 1 ..], i + 1..) |later, j| {
+                    if (claimed[j]) continue;
+                    const lsk = later.session_id orelse later.session_qid orelse continue;
+                    if (std.mem.eql(u8, sk, lsk)) {
+                        try group.append(arena, j);
+                        claimed[j] = true;
+                    }
+                }
+            }
+        }
+
+        var goal_text: ?[]const u8 = null;
+        var preconditions = std.ArrayList([]const u8).empty;
+        var steps = std.ArrayList([]const u8).empty;
+        var avoidance = std.ArrayList([]const u8).empty;
+        var evidence = std.ArrayList([]const u8).empty;
+        var verification: ?[]const u8 = null;
+        var privacy: PrivacyClass = .normal;
+        var created_at: ?[]const u8 = null;
+        var saw_positive_tool = false;
+        var saw_positive_resolution = false;
+        var saw_explicit_steps = false;
+        var last_step_succeeded = false;
+        var combined_text = std.ArrayList(u8).empty;
+
+        for (group.items) |t_idx| {
+            const t = turns[t_idx];
+            privacy = PrivacyClass.strictest(privacy, t.privacy_class);
+            if (created_at == null) created_at = t.timestamp;
+
+            for (t.items) |it| {
+                const trimmed = std.mem.trim(u8, it.text, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                if (combined_text.items.len > 0) try combined_text.append(arena, ' ');
+                try combined_text.appendSlice(arena, trimmed);
+                if (created_at == null) created_at = it.timestamp;
+
+                switch (it.kind) {
+                    .tool_call => {
+                        const action_desc = try summarizeToolCallAction(arena, it.tool_name orelse "tool", it.input_json);
+                        if (isFailedToolOrEpisodeStatus(it.status, it.error_text)) {
+                            const reason = if (it.error_text) |et|
+                                (if (std.mem.trim(u8, et, " \t\r\n").len > 0) std.mem.trim(u8, et, " \t\r\n") else (it.status orelse "error"))
+                            else
+                                (it.status orelse "error");
+                            const note = try std.fmt.allocPrint(arena, "Avoid {s}: triggered {s}", .{ action_desc, reason });
+                            try appendUniqueStr(arena, &avoidance, note);
+                            try appendUniqueStr(arena, &evidence, it.qid);
+                            privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                            last_step_succeeded = false;
+                        } else if (isPositiveToolOrEpisodeStatus(it.status, it.error_text)) {
+                            const step_line = try std.fmt.allocPrint(arena, "Execute {s}", .{action_desc});
+                            try appendUniqueStr(arena, &steps, step_line);
+                            try appendUniqueStr(arena, &evidence, it.qid);
+                            privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                            saw_positive_tool = true;
+                            last_step_succeeded = true;
+                            if (isVerificationToolOrText(it.tool_name, it.text)) {
+                                verification = try std.fmt.allocPrint(arena, "Verify {s} completes with status=ok", .{action_desc});
+                            }
+                        }
+                    },
+                    .observation => {
+                        if (goal_text == null and !hasPositiveResolutionPhrase(trimmed)) {
+                            goal_text = if (trimmed.len > 140) trimmed[0..140] else trimmed;
+                            try appendUniqueStr(arena, &evidence, it.qid);
+                            privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                        }
+                        if (hasPositiveResolutionPhrase(trimmed)) {
+                            saw_positive_resolution = true;
+                            if (verification == null) {
+                                verification = if (trimmed.len > 160) trimmed[0..160] else trimmed;
+                            }
+                            try appendUniqueStr(arena, &evidence, it.qid);
+                            privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                        }
+                    },
+                    .message => {
+                        if (goal_text == null and std.mem.eql(u8, it.role, "user")) {
+                            const first_line_end = std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len;
+                            const fl = std.mem.trim(u8, trimmed[0..first_line_end], " \t");
+                            if (fl.len > 0) {
+                                goal_text = if (fl.len > 140) fl[0..140] else fl;
+                                try appendUniqueStr(arena, &evidence, it.qid);
+                                privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                            }
+                        }
+                        if (hasPositiveResolutionPhrase(trimmed)) {
+                            saw_positive_resolution = true;
+                            if (verification == null and saw_positive_tool) {
+                                verification = if (trimmed.len > 160) trimmed[0..160] else trimmed;
+                            }
+                        }
+                        // Support explicit procedural steps logged in messages ("Step 1:", "1) ", "Fixed by ... then ...")
+                        if (containsPhraseIgnoreCase(trimmed, "step 1") or
+                            containsPhraseIgnoreCase(trimmed, "playbook:") or
+                            containsPhraseIgnoreCase(trimmed, "procedure:"))
+                        {
+                            var lines = std.mem.tokenizeAny(u8, trimmed, "\r\n;");
+                            while (lines.next()) |raw_ln| {
+                                const ln = std.mem.trim(u8, raw_ln, " \t-");
+                                if (ln.len < 6) continue;
+                                if (std.ascii.startsWithIgnoreCase(ln, "step ") or
+                                    (ln.len > 3 and std.ascii.isDigit(ln[0]) and (ln[1] == '.' or ln[1] == ')')))
+                                {
+                                    try appendUniqueStr(arena, &steps, if (ln.len > 160) ln[0..160] else ln);
+                                    saw_explicit_steps = true;
+                                } else if (std.ascii.startsWithIgnoreCase(ln, "avoid ") or
+                                    std.ascii.startsWithIgnoreCase(ln, "do not "))
+                                {
+                                    try appendUniqueStr(arena, &avoidance, if (ln.len > 160) ln[0..160] else ln);
+                                } else if (std.ascii.startsWithIgnoreCase(ln, "precondition:") or
+                                    std.ascii.startsWithIgnoreCase(ln, "requires:"))
+                                {
+                                    try appendUniqueStr(arena, &preconditions, if (ln.len > 160) ln[0..160] else ln);
+                                }
+                            }
+                            if (saw_explicit_steps) {
+                                try appendUniqueStr(arena, &evidence, it.qid);
+                                privacy = PrivacyClass.strictest(privacy, it.privacy_class);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        // Qualification gate:
+        // Require >= 1 concrete step, >= 1 live evidence node, AND a verified positive
+        // outcome (either a successful tool trajectory ending cleanly + resolution/multi-step
+        // or recovery from failure, OR explicit procedural steps with positive verification).
+        const qualifies = steps.items.len > 0 and
+            evidence.items.len > 0 and
+            ((saw_positive_tool and last_step_succeeded and (saw_positive_resolution or steps.items.len >= 2 or avoidance.items.len >= 1)) or
+                (saw_explicit_steps and saw_positive_resolution));
+        if (!qualifies) continue;
+
+        // Enrich `avoidanceNotes` with matching prior failures from earlier sessions in the same scope!
+        const traj_tokens = try contentTokenSet(arena, combined_text.items);
+        for (prior_failures.items) |pf| {
+            if (avoidance.items.len >= 6) break;
+            if (sliceContains(avoidance.items, pf.note)) continue;
+            const shared = countSharedStrings(traj_tokens, pf.tokens);
+            if (shared >= 2 or (pf.tokens.len > 0 and pf.tokens.len <= 3 and shared >= 1)) {
+                try appendUniqueStr(arena, &avoidance, pf.note);
+                try appendUniqueStr(arena, &evidence, pf.qid);
+                privacy = PrivacyClass.strictest(privacy, pf.privacy);
+            }
+        }
+
+        const raw_trigger = goal_text orelse steps.items[0];
+        const title = try std.fmt.allocPrint(arena, "Playbook: {s}", .{raw_trigger});
+        const ver_check = verification orelse "Confirm final step completes with status=ok and zero errors.";
+
+        // Extract lightweight preconditions from active flags/factors mentioned in the goal/trajectory.
+        if (preconditions.items.len == 0) {
+            for (traj_tokens[0..@min(traj_tokens.len, 4)]) |tok| {
+                if (std.mem.indexOfScalar(u8, tok, '_') != null) {
+                    try appendUniqueStr(arena, &preconditions, tok);
+                }
+            }
+        }
+
+        // Canonical key for deterministic upsert across sleep passes.
+        var key_buf = std.ArrayList(u8).empty;
+        const trig_tokens = try contentTokenSet(arena, raw_trigger);
+        if (trig_tokens.len > 0) {
+            for (trig_tokens[0..@min(trig_tokens.len, 6)], 0..) |tk, k_idx| {
+                if (k_idx > 0) try key_buf.append(arena, '_');
+                try key_buf.appendSlice(arena, tk);
+            }
+        } else {
+            try key_buf.appendSlice(arena, raw_trigger);
+        }
+
+        var text_buf = std.ArrayList(u8).empty;
+        try text_buf.print(arena, "{s}. Trigger: {s}. Steps: ", .{ title, raw_trigger });
+        for (steps.items, 0..) |st, s_idx| {
+            if (s_idx > 0) try text_buf.appendSlice(arena, "; ");
+            try text_buf.print(arena, "({d}) {s}", .{ s_idx + 1, st });
+        }
+        if (avoidance.items.len > 0) {
+            try text_buf.appendSlice(arena, ". Avoidance notes: ");
+            for (avoidance.items, 0..) |av, a_idx| {
+                if (a_idx > 0) try text_buf.appendSlice(arena, "; ");
+                try text_buf.appendSlice(arena, av);
+            }
+        }
+        try text_buf.print(arena, ". Verification: {s}", .{ver_check});
+
+        var search_buf = std.ArrayList(u8).empty;
+        try search_buf.appendSlice(arena, "playbook procedure ");
+        try search_buf.appendSlice(arena, text_buf.items);
+        for (preconditions.items) |pc| {
+            try search_buf.append(arena, ' ');
+            try search_buf.appendSlice(arena, pc);
+        }
+
+        try out.append(arena, .{
+            .playbook_key = try key_buf.toOwnedSlice(arena),
+            .title = title,
+            .text = try text_buf.toOwnedSlice(arena),
+            .search_text = try search_buf.toOwnedSlice(arena),
+            .trigger_pattern = raw_trigger,
+            .preconditions = try preconditions.toOwnedSlice(arena),
+            .steps = try steps.toOwnedSlice(arena),
+            .avoidance_notes = try avoidance.toOwnedSlice(arena),
+            .verification_check = ver_check,
+            .evidence_qids = try evidence.toOwnedSlice(arena),
+            .created_at = created_at,
+            .privacy_class = privacy,
+        });
+    }
+
+    return out.toOwnedSlice(arena);
+}
+
+fn hasNegativeDirectivePolarity(text: []const u8) bool {
+    return containsPhraseIgnoreCase(text, "never ") or
+        containsPhraseIgnoreCase(text, "do not ") or
+        containsPhraseIgnoreCase(text, "don't ") or
+        containsPhraseIgnoreCase(text, "must not ") or
+        containsPhraseIgnoreCase(text, "forbid") or
+        containsPhraseIgnoreCase(text, "prohibit") or
+        containsPhraseIgnoreCase(text, "disable ") or
+        containsPhraseIgnoreCase(text, "avoid ");
+}
+
+fn hasAffirmativeDirectivePolarity(text: []const u8) bool {
+    if (hasNegativeDirectivePolarity(text)) return false;
+    return containsPhraseIgnoreCase(text, "always ") or
+        containsPhraseIgnoreCase(text, "must ") or
+        containsPhraseIgnoreCase(text, "enable ") or
+        containsPhraseIgnoreCase(text, "require ") or
+        containsPhraseIgnoreCase(text, "use ");
+}
+
+fn hasExplicitSupersessionCue(text: []const u8) bool {
+    return containsPhraseIgnoreCase(text, "migrated") or
+        containsPhraseIgnoreCase(text, "switched from") or
+        containsPhraseIgnoreCase(text, "replaced ") or
+        containsPhraseIgnoreCase(text, "updated from") or
+        containsPhraseIgnoreCase(text, "no longer") or
+        containsPhraseIgnoreCase(text, "instead of");
+}
+
+fn formatFactorJoin(arena: std.mem.Allocator, factors: []const []const u8) ![]const u8 {
+    var buf = std.ArrayList(u8).empty;
+    for (factors, 0..) |f, idx| {
+        if (idx > 0) try buf.appendSlice(arena, " + ");
+        try buf.appendSlice(arena, f);
+    }
+    return buf.toOwnedSlice(arena);
+}
+
+/// Discovers unresolved contradictions across active claims and empirical outcomes
+/// in one scope, and marks previously open contradictions as `resolved` once a
+/// `SUPERSEDES` rule/claim, `ANOMALY_OF` boundary exception, or `Update` explains them.
+pub fn discoverContradictions(
+    arena: std.mem.Allocator,
+    turns: []const TurnEpisode,
+    claims: []const ScopedClaimInput,
+    existing: []const ExistingContradictionInput,
+) ![]InducedContradiction {
+    var results = std.ArrayList(InducedContradiction).empty;
+    var seen_keys = std.StringHashMap(usize).init(arena);
+
+    // Map claim QID -> ScopedClaimInput for quick lookup during resolution.
+    var claim_by_qid = std.StringHashMap(ScopedClaimInput).init(arena);
+    for (claims) |cl| {
+        try claim_by_qid.put(cl.qid, cl);
+    }
+
+    // Helper to check if an active CausalRule already resolves a factor-set conflict
+    // via ANOMALY_OF (`boundary_exception_evidence_qids` / conditions) or SUPERSEDES.
+    const findResolvingCausalRule = struct {
+        fn call(
+            all_claims: []const ScopedClaimInput,
+            factors: []const []const u8,
+            ev_a: []const []const u8,
+            ev_b: []const []const u8,
+        ) ?[]const u8 {
+            for (all_claims) |cl| {
+                if (!std.mem.eql(u8, cl.label, "CausalRule")) continue;
+                if (!std.mem.eql(u8, cl.state, "current")) continue;
+                if (cl.antecedent_factors.len > 0) {
+                    var covers_all = true;
+                    for (cl.antecedent_factors) |af| {
+                        if (!sliceContains(factors, af)) {
+                            covers_all = false;
+                            break;
+                        }
+                    }
+                    if (covers_all) {
+                        if (cl.supersedes_qids.len > 0) return cl.qid;
+                        if (countSharedStrings(cl.boundary_exception_evidence_qids, ev_a) > 0 or
+                            countSharedStrings(cl.boundary_exception_evidence_qids, ev_b) > 0)
+                        {
+                            return cl.qid;
+                        }
+                    }
+                }
+                if (cl.supersedes_qids.len > 0 and
+                    (countSharedStrings(cl.evidence_qids, ev_a) > 0 or countSharedStrings(cl.evidence_qids, ev_b) > 0))
+                {
+                    return cl.qid;
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    // 1. Evaluate existing contradictions first for resolution!
+    for (existing) |ex| {
+        if (ex.evidence_qids.len == 0) continue;
+        const tkey = ex.tension_key orelse ex.qid;
+        var resolved_by: ?[]const u8 = if (std.mem.eql(u8, ex.resolution_state, "resolved")) ex.resolution_qid else null;
+
+        if (resolved_by == null) {
+            if (ex.claim_a_qid) |ca| {
+                if (claim_by_qid.get(ca)) |cla| {
+                    if (cla.superseded_by_qid) |sup| resolved_by = sup;
+                }
+            }
+        }
+        if (resolved_by == null) {
+            if (ex.claim_b_qid) |cb| {
+                if (claim_by_qid.get(cb)) |clb| {
+                    if (clb.superseded_by_qid) |sup| resolved_by = sup;
+                }
+            }
+        }
+        if (resolved_by == null) {
+            // Check if any current CausalRule now explains the conflicting evidence via SUPERSEDES or ANOMALY_OF.
+            for (claims) |cl| {
+                if (!std.mem.eql(u8, cl.label, "CausalRule") or !std.mem.eql(u8, cl.state, "current")) continue;
+                if (countSharedStrings(cl.boundary_exception_evidence_qids, ex.evidence_qids) > 0) {
+                    resolved_by = cl.qid;
+                    break;
+                }
+                if (cl.supersedes_qids.len > 0 and countSharedStrings(cl.evidence_qids, ex.evidence_qids) > 0) {
+                    resolved_by = cl.qid;
+                    break;
+                }
+            }
+        }
+
+        if (resolved_by != null) {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "Resolved contradiction ({s}): {s}",
+                .{ resolved_by.?, ex.tension_summary },
+            );
+            const idx = results.items.len;
+            try results.append(arena, .{
+                .tension_key = tkey,
+                .resolved = true,
+                .resolution_qid = resolved_by,
+                .claim_a_qid = ex.claim_a_qid,
+                .claim_b_qid = ex.claim_b_qid,
+                .tension_summary = ex.tension_summary,
+                .disambiguation_question = ex.disambiguation_question,
+                .text = text,
+                .search_text = ex.tension_summary,
+                .evidence_qids = ex.evidence_qids,
+                .created_at = ex.created_at,
+                .privacy_class = ex.privacy_class,
+            });
+            try seen_keys.put(tkey, idx);
+        }
+    }
+
+    // 2. Active claim-vs-claim contradictions (same slotKey or subject+attribute or opposing directive polarity without SUPERSEDES).
+    for (claims, 0..) |ca, i| {
+        if (!std.mem.eql(u8, ca.state, "current") or ca.superseded_by_qid != null) continue;
+        if (ca.evidence_qids.len == 0) continue;
+
+        for (claims[i + 1 ..]) |cb| {
+            if (!std.mem.eql(u8, cb.state, "current") or cb.superseded_by_qid != null) continue;
+            if (cb.evidence_qids.len == 0) continue;
+            if (sliceContains(ca.supersedes_qids, cb.qid) or sliceContains(cb.supersedes_qids, ca.qid)) continue;
+
+            var conflict_topic: ?[]const u8 = null;
+            var val_a: []const u8 = ca.value orelse ca.outcome orelse ca.text;
+            var val_b: []const u8 = cb.value orelse cb.outcome orelse cb.text;
+
+            if (ca.slot_key != null and cb.slot_key != null and
+                ca.slot_key.?.len > 0 and std.mem.eql(u8, ca.slot_key.?, cb.slot_key.?))
+            {
+                if (!std.ascii.eqlIgnoreCase(val_a, val_b)) {
+                    conflict_topic = ca.slot_key.?;
+                }
+            } else if (ca.subject != null and cb.subject != null and ca.attribute != null and cb.attribute != null and
+                std.ascii.eqlIgnoreCase(ca.subject.?, cb.subject.?) and
+                std.ascii.eqlIgnoreCase(ca.attribute.?, cb.attribute.?))
+            {
+                if (!std.ascii.eqlIgnoreCase(val_a, val_b)) {
+                    conflict_topic = try std.fmt.allocPrint(arena, "{s}.{s}", .{ ca.subject.?, ca.attribute.? });
+                }
+            } else if (ca.antecedent_factors.len > 0 and sameStringSet(ca.antecedent_factors, cb.antecedent_factors)) {
+                const oa = ca.outcome orelse "";
+                const ob = cb.outcome orelse "";
+                if (oa.len > 0 and ob.len > 0 and !std.ascii.eqlIgnoreCase(oa, ob)) {
+                    conflict_topic = try formatFactorJoin(arena, ca.antecedent_factors);
+                    val_a = oa;
+                    val_b = ob;
+                }
+            } else {
+                // Check opposing affirmative vs negative directive polarity on shared domain anchors (>= 2 shared content stems).
+                const a_neg = hasNegativeDirectivePolarity(ca.text);
+                const b_neg = hasNegativeDirectivePolarity(cb.text);
+                const a_aff = hasAffirmativeDirectivePolarity(ca.text);
+                const b_aff = hasAffirmativeDirectivePolarity(cb.text);
+                if ((a_neg and b_aff) or (a_aff and b_neg)) {
+                    const toks_a = try contentTokenSet(arena, ca.text);
+                    const toks_b = try contentTokenSet(arena, cb.text);
+                    var shared = std.ArrayList([]const u8).empty;
+                    for (toks_a) |ta| {
+                        if (sliceContains(toks_b, ta)) try shared.append(arena, ta);
+                    }
+                    if (shared.items.len >= 2) {
+                        conflict_topic = try formatFactorJoin(arena, shared.items[0..@min(shared.items.len, 3)]);
+                    }
+                }
+            }
+
+            const topic = conflict_topic orelse continue;
+            const first_q = if (std.mem.order(u8, ca.qid, cb.qid) == .lt) ca.qid else cb.qid;
+            const second_q = if (std.mem.order(u8, ca.qid, cb.qid) == .lt) cb.qid else ca.qid;
+            const tkey = try std.fmt.allocPrint(arena, "claims:{s}:{s}:{s}", .{ topic, first_q, second_q });
+            if (seen_keys.contains(tkey)) continue;
+
+            var ev = std.ArrayList([]const u8).empty;
+            for (ca.evidence_qids) |q| try appendUniqueStr(arena, &ev, q);
+            for (cb.evidence_qids) |q| try appendUniqueStr(arena, &ev, q);
+
+            const summary = try std.fmt.allocPrint(
+                arena,
+                "Unresolved contradiction on '{s}': [{s}] asserts '{s}', whereas [{s}] asserts '{s}'.",
+                .{ topic, ca.qid, if (val_a.len > 120) val_a[0..120] else val_a, cb.qid, if (val_b.len > 120) val_b[0..120] else val_b },
+            );
+            const question = try std.fmt.allocPrint(
+                arena,
+                "Which belief holds for '{s}' ('{s}' vs '{s}'), or under what boundary condition does each apply?",
+                .{ topic, if (val_a.len > 60) val_a[0..60] else val_a, if (val_b.len > 60) val_b[0..60] else val_b },
+            );
+            const full_txt = try std.fmt.allocPrint(arena, "{s} Disambiguation needed: {s}", .{ summary, question });
+            const search_txt = try std.fmt.allocPrint(arena, "contradiction epistemic tension {s} {s} {s}", .{ topic, val_a, val_b });
+
+            const idx = results.items.len;
+            try results.append(arena, .{
+                .tension_key = tkey,
+                .resolved = false,
+                .resolution_qid = null,
+                .claim_a_qid = ca.qid,
+                .claim_b_qid = cb.qid,
+                .tension_summary = summary,
+                .disambiguation_question = question,
+                .text = full_txt,
+                .search_text = search_txt,
+                .evidence_qids = try ev.toOwnedSlice(arena),
+                .created_at = cb.timestamp orelse ca.timestamp,
+                .privacy_class = PrivacyClass.strictest(ca.privacy_class, cb.privacy_class),
+            });
+            try seen_keys.put(tkey, idx);
+        }
+    }
+
+    // 3. Empirical outcome contradictions & belief-violation observations across TurnEpisodes!
+    const episodes = try extractOutcomeEpisodes(arena, turns);
+    for (episodes, 0..) |epa, i| {
+        for (episodes[i + 1 ..]) |epb| {
+            if (std.ascii.eqlIgnoreCase(epa.outcome, epb.outcome)) continue;
+            if (epa.has_migration_cue or epb.has_migration_cue) continue;
+            if (!sameStringSet(epa.factors, epb.factors)) continue;
+            // Ignore synthetic `tool_*`-only single-factor pairs (routine tool calls succeeding vs failing on different commands).
+            if (epa.factors.len == 1 and std.mem.startsWith(u8, epa.factors[0], "tool_")) continue;
+
+            const factor_label = try formatFactorJoin(arena, epa.factors);
+            const tkey = try std.fmt.allocPrint(arena, "factors:{s}", .{factor_label});
+            if (seen_keys.contains(tkey)) continue;
+
+            if (findResolvingCausalRule(claims, epa.factors, epa.evidence_qids, epb.evidence_qids)) |resolving_rule_qid| {
+                // Only emit resolved if an existing unresolved contradiction matched this key
+                for (existing) |ex| {
+                    if (ex.tension_key != null and std.mem.eql(u8, ex.tension_key.?, tkey) and
+                        !std.mem.eql(u8, ex.resolution_state, "resolved"))
+                    {
+                        var ev = std.ArrayList([]const u8).empty;
+                        for (ex.evidence_qids) |q| try appendUniqueStr(arena, &ev, q);
+                        const idx = results.items.len;
+                        try results.append(arena, .{
+                            .tension_key = tkey,
+                            .resolved = true,
+                            .resolution_qid = resolving_rule_qid,
+                            .claim_a_qid = ex.claim_a_qid,
+                            .claim_b_qid = ex.claim_b_qid,
+                            .tension_summary = ex.tension_summary,
+                            .disambiguation_question = ex.disambiguation_question,
+                            .text = try std.fmt.allocPrint(arena, "Resolved contradiction ({s}): {s}", .{ resolving_rule_qid, ex.tension_summary }),
+                            .search_text = ex.tension_summary,
+                            .evidence_qids = try ev.toOwnedSlice(arena),
+                            .created_at = ex.created_at,
+                            .privacy_class = ex.privacy_class,
+                        });
+                        try seen_keys.put(tkey, idx);
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            var ev = std.ArrayList([]const u8).empty;
+            for (epa.evidence_qids) |q| try appendUniqueStr(arena, &ev, q);
+            for (epb.evidence_qids) |q| try appendUniqueStr(arena, &ev, q);
+            if (ev.items.len == 0) continue;
+
+            const ca_qid = epa.evidence_qids[0];
+            const cb_qid = epb.evidence_qids[0];
+            const summary = try std.fmt.allocPrint(
+                arena,
+                "Opposing outcomes under '{s}': episode [{s}] produced '{s}', whereas episode [{s}] produced '{s}' without a disambiguating boundary condition or regime shift.",
+                .{ factor_label, ca_qid, epa.outcome, cb_qid, epb.outcome },
+            );
+            const question = try std.fmt.allocPrint(
+                arena,
+                "What unlogged factor or state distinguishes '{s}' from '{s}' when running '{s}'?",
+                .{ epa.outcome, epb.outcome, factor_label },
+            );
+            const full_txt = try std.fmt.allocPrint(arena, "{s} Disambiguation question: {s}", .{ summary, question });
+            const search_txt = try std.fmt.allocPrint(arena, "contradiction conflict {s} {s} {s}", .{ factor_label, epa.outcome, epb.outcome });
+
+            const idx = results.items.len;
+            try results.append(arena, .{
+                .tension_key = tkey,
+                .resolved = false,
+                .resolution_qid = null,
+                .claim_a_qid = ca_qid,
+                .claim_b_qid = cb_qid,
+                .tension_summary = summary,
+                .disambiguation_question = question,
+                .text = full_txt,
+                .search_text = search_txt,
+                .evidence_qids = try ev.toOwnedSlice(arena),
+                .created_at = epb.timestamp orelse epa.timestamp,
+                .privacy_class = PrivacyClass.strictest(epa.privacy_class, epb.privacy_class),
+            });
+            try seen_keys.put(tkey, idx);
+        }
+    }
+
+    // 4. Raw directive polarity tensions across distinct turns (e.g. "Always enable X on Y" vs "Never enable X on Y / X caused panic on Y").
+    const RawDirective = struct {
+        qid: []const u8,
+        negative: bool,
+        text: []const u8,
+        tokens: []const []const u8,
+        timestamp: ?[]const u8,
+        privacy: PrivacyClass,
+    };
+    var directives = std.ArrayList(RawDirective).empty;
+    for (turns) |t| {
+        for (t.items) |it| {
+            if (it.kind == .tool_call) continue;
+            if (hasExplicitSupersessionCue(it.text)) continue;
+            const is_neg = hasNegativeDirectivePolarity(it.text);
+            const is_aff = hasAffirmativeDirectivePolarity(it.text);
+            if (!is_neg and !is_aff) continue;
+            const toks = try contentTokenSet(arena, it.text);
+            if (toks.len < 2) continue;
+            try directives.append(arena, .{
+                .qid = it.qid,
+                .negative = is_neg,
+                .text = it.text,
+                .tokens = toks,
+                .timestamp = it.timestamp orelse t.timestamp,
+                .privacy = PrivacyClass.strictest(t.privacy_class, it.privacy_class),
+            });
+        }
+    }
+    for (directives.items, 0..) |da, i| {
+        for (directives.items[i + 1 ..]) |db| {
+            if (da.negative == db.negative) continue;
+            if (std.mem.eql(u8, da.qid, db.qid)) continue;
+            var shared = std.ArrayList([]const u8).empty;
+            for (da.tokens) |ta| {
+                if (sliceContains(db.tokens, ta)) try shared.append(arena, ta);
+            }
+            if (shared.items.len < 2) continue;
+            const sim = jaccardSortedSets(da.tokens, db.tokens);
+            if (sim < 0.25 and shared.items.len < 3) continue;
+
+            const topic = try formatFactorJoin(arena, shared.items[0..@min(shared.items.len, 3)]);
+            const tkey = try std.fmt.allocPrint(arena, "directive:{s}", .{topic});
+            if (seen_keys.contains(tkey)) continue;
+
+            // Check if a current Fact/Procedure/CausalRule with SUPERSEDES already resolved one side.
+            var superseded = false;
+            for (claims) |cl| {
+                if (std.mem.eql(u8, cl.state, "current") and cl.supersedes_qids.len > 0) {
+                    if (sliceContains(cl.evidence_qids, da.qid) or sliceContains(cl.evidence_qids, db.qid)) {
+                        superseded = true;
+                        break;
+                    }
+                }
+            }
+            if (superseded) continue;
+
+            var ev = std.ArrayList([]const u8).empty;
+            try appendUniqueStr(arena, &ev, da.qid);
+            try appendUniqueStr(arena, &ev, db.qid);
+
+            const ca_txt = if (da.text.len > 110) da.text[0..110] else da.text;
+            const cb_txt = if (db.text.len > 110) db.text[0..110] else db.text;
+            const summary = try std.fmt.allocPrint(
+                arena,
+                "Conflicting operational guidance on '{s}': [{s}] states \"{s}\", whereas [{s}] states \"{s}\".",
+                .{ topic, da.qid, ca_txt, db.qid, cb_txt },
+            );
+            const question = try std.fmt.allocPrint(
+                arena,
+                "Should '{s}' be enabled or avoided, or does a specific environment/version condition govern this rule?",
+                .{topic},
+            );
+            const full_txt = try std.fmt.allocPrint(arena, "{s} Disambiguation question: {s}", .{ summary, question });
+            const search_txt = try std.fmt.allocPrint(arena, "contradiction directive conflict {s} {s} {s}", .{ topic, ca_txt, cb_txt });
+
+            const idx = results.items.len;
+            try results.append(arena, .{
+                .tension_key = tkey,
+                .resolved = false,
+                .resolution_qid = null,
+                .claim_a_qid = da.qid,
+                .claim_b_qid = db.qid,
+                .tension_summary = summary,
+                .disambiguation_question = question,
+                .text = full_txt,
+                .search_text = search_txt,
+                .evidence_qids = try ev.toOwnedSlice(arena),
+                .created_at = db.timestamp orelse da.timestamp,
+                .privacy_class = PrivacyClass.strictest(da.privacy, db.privacy),
+            });
+            try seen_keys.put(tkey, idx);
+        }
+    }
+
+    return results.toOwnedSlice(arena);
+}
+
+test "compilePlaybooks synthesizes multi-step recovery playbook with avoidance notes from prior failed tools" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const turns = [_]TurnEpisode{
+        .{
+            .turn_qid = "t1",
+            .session_id = "s_mig",
+            .timestamp = "2026-03-01T10:00:00Z",
+            .items = &.{
+                .{ .qid = "m1", .kind = .message, .role = "user", .text = "Unlock stuck WAL checkpoint migration on shard-4" },
+                .{ .qid = "tc1", .kind = .tool_call, .tool_name = "db_admin", .input_json = "{\"command\":\"force_truncate_wal --hot\"}", .status = "error", .error_text = "LATTICE_ERROR_LOCK_TIMEOUT active reader", .text = "db_admin force_truncate_wal LATTICE_ERROR_LOCK_TIMEOUT" },
+                .{ .qid = "tc2", .kind = .tool_call, .tool_name = "db_admin", .input_json = "{\"command\":\"quiesce_readers --shard 4\"}", .status = "ok", .text = "db_admin quiesce_readers shard 4 ok" },
+                .{ .qid = "tc3", .kind = .tool_call, .tool_name = "db_admin", .input_json = "{\"command\":\"checkpoint_passive_then_truncate\"}", .status = "ok", .text = "db_admin checkpoint_passive_then_truncate ok" },
+                .{ .qid = "obs1", .kind = .observation, .text = "Shard-4 WAL migration unlocked and passed verification with 0 issues." },
+            },
+        },
+    };
+
+    const playbooks = try compilePlaybooks(arena, &turns, &.{});
+    try std.testing.expectEqual(@as(usize, 1), playbooks.len);
+    const pb = playbooks[0];
+    try std.testing.expect(pb.steps.len >= 2);
+    try std.testing.expect(pb.avoidance_notes.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, pb.avoidance_notes[0], "Avoid db_admin") != null);
+    try std.testing.expect(sliceContains(pb.evidence_qids, "tc1"));
+    try std.testing.expect(sliceContains(pb.evidence_qids, "tc2"));
+    try std.testing.expect(sliceContains(pb.evidence_qids, "obs1"));
+}
+
+test "discoverContradictions detects opposing outcomes and resolves when ANOMALY_OF rule explains conflict" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const turns = [_]TurnEpisode{
+        .{ .turn_qid = "t1", .timestamp = "2026-03-01T10:00:00Z", .items = &.{.{ .qid = "m1", .kind = .message, .text = "With zero_copy_dma enabled, storage soak passed ok." }} },
+        .{ .turn_qid = "t2", .timestamp = "2026-03-02T10:00:00Z", .items = &.{.{ .qid = "m2", .kind = .message, .text = "With zero_copy_dma enabled, storage soak crashed with fault." }} },
+    };
+
+    const opened = try discoverContradictions(arena, &turns, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), opened.len);
+    try std.testing.expect(!opened[0].resolved);
+    try std.testing.expect(sliceContains(opened[0].evidence_qids, "m1"));
+    try std.testing.expect(sliceContains(opened[0].evidence_qids, "m2"));
+
+    // Now supply a CausalRule explaining `m2` via `boundary_exception_evidence_qids` (ANOMALY_OF):
+    const existing = [_]ExistingContradictionInput{.{
+        .qid = "q_cntr_test",
+        .tension_key = opened[0].tension_key,
+        .resolution_state = "unresolved",
+        .claim_a_qid = opened[0].claim_a_qid,
+        .claim_b_qid = opened[0].claim_b_qid,
+        .evidence_qids = opened[0].evidence_qids,
+        .tension_summary = opened[0].tension_summary,
+        .disambiguation_question = opened[0].disambiguation_question,
+    }};
+    const rules = [_]ScopedClaimInput{.{
+        .qid = "q_rule_resolved",
+        .label = "CausalRule",
+        .state = "current",
+        .text = "Under zero_copy_dma, outcome is ok; ANOMALY_OF kernel_iommu_strict -> fault",
+        .antecedent_factors = &.{"zero_copy_dma"},
+        .outcome = "ok",
+        .boundary_exception_conditions = &.{"kernel_iommu_strict"},
+        .boundary_exception_evidence_qids = &.{"m2"},
+        .evidence_qids = &.{ "m1", "m2" },
+    }};
+
+    const after_rule = try discoverContradictions(arena, &turns, &rules, &existing);
+    try std.testing.expectEqual(@as(usize, 1), after_rule.len);
+    try std.testing.expect(after_rule[0].resolved);
+    try std.testing.expectEqualStrings("q_rule_resolved", after_rule[0].resolution_qid.?);
 }

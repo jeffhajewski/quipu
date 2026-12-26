@@ -114,6 +114,9 @@ pub const InMemoryAdapter = struct {
     tx_depth: usize = 0,
     tx_pending_publishes: std.ArrayList(PendingStreamPublish) = .empty,
     next_tx_id: u64 = 1,
+    is_fork: bool = false,
+    fork_base_node_hashes: std.StringHashMapUnmanaged(u64) = .empty,
+    fork_base_edge_hashes: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) InMemoryAdapter {
         return .{
@@ -172,6 +175,14 @@ pub const InMemoryAdapter = struct {
         var stream_key_it = self.stream_sequences.keyIterator();
         while (stream_key_it.next()) |key| self.allocator.free(key.*);
         self.stream_sequences.deinit(self.allocator);
+
+        var fn_key_it = self.fork_base_node_hashes.keyIterator();
+        while (fn_key_it.next()) |key| self.allocator.free(key.*);
+        self.fork_base_node_hashes.deinit(self.allocator);
+
+        var fe_key_it = self.fork_base_edge_hashes.keyIterator();
+        while (fe_key_it.next()) |key| self.allocator.free(key.*);
+        self.fork_base_edge_hashes.deinit(self.allocator);
     }
 
     fn deinitAdjacency(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(std.ArrayList(usize))) void {
@@ -977,6 +988,273 @@ pub const InMemoryAdapter = struct {
         return @ptrCast(@alignCast(context));
     }
 
+    fn backingAllocator(context: *anyopaque) std.mem.Allocator {
+        return ctx(context).allocator;
+    }
+
+    fn hashNodeState(label: []const u8, properties_json: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0x7175_6970_755f_6e64);
+        hasher.update(label);
+        hasher.update(&.{0});
+        hasher.update(properties_json);
+        return hasher.final();
+    }
+
+    fn hashEdgeState(from_qid: []const u8, to_qid: []const u8, edge_type: []const u8, properties_json: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0x7175_6970_755f_6564);
+        hasher.update(from_qid);
+        hasher.update(&.{0});
+        hasher.update(to_qid);
+        hasher.update(&.{0});
+        hasher.update(edge_type);
+        hasher.update(&.{0});
+        hasher.update(properties_json);
+        return hasher.final();
+    }
+
+    fn isInternalDiffCountSkipLabel(label: []const u8) bool {
+        return std.mem.eql(u8, label, "Job") or
+            std.mem.eql(u8, label, "Idempotency") or
+            std.mem.eql(u8, label, "Schema") or
+            std.mem.eql(u8, label, "Migration") or
+            std.mem.eql(u8, label, "Retrieval");
+    }
+
+    fn isDiffAddedItemSkipLabel(label: []const u8) bool {
+        return isInternalDiffCountSkipLabel(label) or
+            std.mem.eql(u8, label, "Session") or
+            std.mem.eql(u8, label, "Turn") or
+            std.mem.eql(u8, label, "Chunk");
+    }
+
+    fn extractDiffItemText(allocator: std.mem.Allocator, label: []const u8, properties_json: []const u8) !?[]u8 {
+        if (isDiffAddedItemSkipLabel(label)) return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer parsed.deinit();
+        const object = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return null,
+        };
+        if (object.get("deleted")) |dv| {
+            if (dv == .bool and dv.bool) return null;
+        }
+        const candidates = [_][]const u8{ "text", "content", "summary", "title", "canonicalName", "toolName" };
+        for (candidates) |key| {
+            if (object.get(key)) |val| {
+                if (val == .string and std.mem.trim(u8, val.string, " \t\r\n").len > 0) {
+                    return try allocator.dupe(u8, val.string);
+                }
+            }
+        }
+        return try allocator.dupe(u8, label);
+    }
+
+    fn forkAdapter(context: *anyopaque, allocator: std.mem.Allocator) !storage.Adapter {
+        const self = ctx(context);
+        const forked = try allocator.create(InMemoryAdapter);
+        errdefer allocator.destroy(forked);
+        forked.* = InMemoryAdapter.init(allocator);
+        forked.io = self.io;
+        forked.is_fork = true;
+        errdefer forked.deinit();
+
+        for (self.records.items) |rec| {
+            try putNode(forked, .{
+                .qid = rec.qid,
+                .label = rec.label,
+                .properties_json = rec.properties_json,
+            });
+            const k = try allocator.dupe(u8, rec.qid);
+            errdefer allocator.free(k);
+            try forked.fork_base_node_hashes.put(allocator, k, hashNodeState(rec.label, rec.properties_json));
+        }
+
+        for (self.edges.items) |edge| {
+            if (edge.deleted) continue;
+            try putEdge(forked, .{
+                .qid = edge.qid,
+                .from_qid = edge.from_qid,
+                .to_qid = edge.to_qid,
+                .edge_type = edge.edge_type,
+                .properties_json = edge.properties_json,
+            });
+            const ek = try allocator.dupe(u8, edge.qid);
+            errdefer allocator.free(ek);
+            try forked.fork_base_edge_hashes.put(
+                allocator,
+                ek,
+                hashEdgeState(edge.from_qid, edge.to_qid, edge.edge_type, edge.properties_json),
+            );
+        }
+
+        self.stream_lock.lock();
+        defer self.stream_lock.unlock();
+        for (self.streams.items) |entry| {
+            const owned_stream = try allocator.dupe(u8, entry.stream);
+            errdefer allocator.free(owned_stream);
+            const owned_payload = try allocator.dupe(u8, entry.payload_json);
+            errdefer allocator.free(owned_payload);
+            try forked.streams.append(allocator, .{
+                .stream = owned_stream,
+                .sequence = entry.sequence,
+                .payload_json = owned_payload,
+            });
+            const seq_gop = try forked.stream_sequences.getOrPut(allocator, entry.stream);
+            if (!seq_gop.found_existing) {
+                seq_gop.key_ptr.* = allocator.dupe(u8, entry.stream) catch |err| {
+                    forked.stream_sequences.removeByPtr(seq_gop.key_ptr);
+                    return err;
+                };
+                seq_gop.value_ptr.* = entry.sequence;
+            } else {
+                seq_gop.value_ptr.* = @max(seq_gop.value_ptr.*, entry.sequence);
+            }
+        }
+
+        return forked.adapter();
+    }
+
+    fn destroyForkAdapter(context: *anyopaque, allocator: std.mem.Allocator) void {
+        const self = ctx(context);
+        self.deinit();
+        allocator.destroy(self);
+    }
+
+    fn diffAdapter(branch_ctx: *anyopaque, base_ctx: *anyopaque, allocator: std.mem.Allocator) !storage.BranchDiff {
+        const branch = ctx(branch_ctx);
+        const base = ctx(base_ctx);
+        var nodes_added: usize = 0;
+        var nodes_modified: usize = 0;
+        var edges_added: usize = 0;
+        var added_items = std.ArrayList(storage.BranchDiffItem).empty;
+        errdefer {
+            for (added_items.items) |it| {
+                allocator.free(it.qid);
+                allocator.free(it.label);
+                allocator.free(it.text);
+            }
+            added_items.deinit(allocator);
+        }
+
+        for (branch.records.items) |rec| {
+            if (isInternalDiffCountSkipLabel(rec.label)) continue;
+            const cur_h = hashNodeState(rec.label, rec.properties_json);
+            const base_h: ?u64 = if (branch.is_fork)
+                branch.fork_base_node_hashes.get(rec.qid)
+            else if (base.recordFor(rec.qid)) |b_rec|
+                hashNodeState(b_rec.label, b_rec.properties_json)
+            else
+                null;
+
+            if (base_h) |bh| {
+                if (bh != cur_h) nodes_modified += 1;
+            } else {
+                nodes_added += 1;
+                if (try extractDiffItemText(allocator, rec.label, rec.properties_json)) |txt| {
+                    errdefer allocator.free(txt);
+                    const qid_cp = try allocator.dupe(u8, rec.qid);
+                    errdefer allocator.free(qid_cp);
+                    const lbl_cp = try allocator.dupe(u8, rec.label);
+                    errdefer allocator.free(lbl_cp);
+                    try added_items.append(allocator, .{
+                        .qid = qid_cp,
+                        .label = lbl_cp,
+                        .text = txt,
+                    });
+                }
+            }
+        }
+
+        for (branch.edges.items) |edge| {
+            if (edge.deleted) continue;
+            const existed = if (branch.is_fork)
+                branch.fork_base_edge_hashes.contains(edge.qid)
+            else
+                base.edge_index.contains(edge.qid);
+            if (!existed) edges_added += 1;
+        }
+
+        return .{
+            .nodes_added = nodes_added,
+            .nodes_modified = nodes_modified,
+            .edges_added = edges_added,
+            .added_items = try added_items.toOwnedSlice(allocator),
+        };
+    }
+
+    fn mergeForkAdapter(target_ctx: *anyopaque, fork_ctx: *anyopaque, _: std.mem.Allocator) !storage.BranchMergeStats {
+        const target = ctx(target_ctx);
+        const fork = ctx(fork_ctx);
+        var stats = storage.BranchMergeStats{};
+
+        for (fork.records.items) |rec| {
+            const cur_h = hashNodeState(rec.label, rec.properties_json);
+            if (fork.fork_base_node_hashes.get(rec.qid)) |base_h| {
+                if (cur_h == base_h) continue;
+                try putNode(target, .{
+                    .qid = rec.qid,
+                    .label = rec.label,
+                    .properties_json = rec.properties_json,
+                });
+                if (!isInternalDiffCountSkipLabel(rec.label)) stats.nodes_modified += 1;
+            } else {
+                const already_in_target = target.nodes.contains(rec.qid);
+                if (already_in_target and std.mem.eql(u8, rec.label, "Job")) continue;
+                try putNode(target, .{
+                    .qid = rec.qid,
+                    .label = rec.label,
+                    .properties_json = rec.properties_json,
+                });
+                if (!isInternalDiffCountSkipLabel(rec.label)) {
+                    if (already_in_target) stats.nodes_modified += 1 else stats.nodes_added += 1;
+                }
+            }
+        }
+
+        var del_it = fork.fork_base_edge_hashes.keyIterator();
+        while (del_it.next()) |base_eqid| {
+            if (fork.edge_index.contains(base_eqid.*)) continue;
+            for (fork.edges.items) |edge| {
+                if (edge.deleted and std.mem.eql(u8, edge.qid, base_eqid.*)) {
+                    try deleteEdge(target, edge.from_qid, edge.to_qid, edge.edge_type);
+                    stats.edges_deleted += 1;
+                    break;
+                }
+            }
+        }
+
+        for (fork.edges.items) |edge| {
+            if (edge.deleted) continue;
+            const cur_eh = hashEdgeState(edge.from_qid, edge.to_qid, edge.edge_type, edge.properties_json);
+            if (fork.fork_base_edge_hashes.get(edge.qid)) |base_eh| {
+                if (cur_eh == base_eh) continue;
+                try putEdge(target, .{
+                    .qid = edge.qid,
+                    .from_qid = edge.from_qid,
+                    .to_qid = edge.to_qid,
+                    .edge_type = edge.edge_type,
+                    .properties_json = edge.properties_json,
+                });
+                stats.edges_modified += 1;
+            } else {
+                const existed = target.edge_index.contains(edge.qid);
+                try putEdge(target, .{
+                    .qid = edge.qid,
+                    .from_qid = edge.from_qid,
+                    .to_qid = edge.to_qid,
+                    .edge_type = edge.edge_type,
+                    .properties_json = edge.properties_json,
+                });
+                if (existed) stats.edges_modified += 1 else stats.edges_added += 1;
+            }
+        }
+
+        return stats;
+    }
+
     const vtable = storage.Adapter.VTable{
         .capabilities = capabilities,
         .put_node = putNode,
@@ -990,6 +1268,11 @@ pub const InMemoryAdapter = struct {
         .prefetch_embeddings = prefetchEmbeddings,
         .clear_prefetched_embeddings = clearPrefetchedEmbeddings,
         .vector_search = vectorSearch,
+        .backing_allocator = backingAllocator,
+        .fork_adapter = forkAdapter,
+        .destroy_fork_adapter = destroyForkAdapter,
+        .diff_adapter = diffAdapter,
+        .merge_fork_adapter = mergeForkAdapter,
         .append_stream = appendStream,
         .read_stream = readStream,
         .wait_stream = waitForStream,
@@ -1502,4 +1785,48 @@ test "in-memory adapter waitForStream wakes immediately on commit and notifies l
     try std.testing.expectEqual(@as(usize, 1), tracker.count.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), tracker.last_seq.load(.acquire));
     try std.testing.expect(elapsed_ms < 1000);
+}
+
+test "in-memory adapter forkAdapter isolates branch writes, computes diff, and merges without duplicate qids" {
+    const allocator = std.testing.allocator;
+    var base_state = InMemoryAdapter.init(allocator);
+    defer base_state.deinit();
+    const base = base_state.adapter();
+
+    try base.putNode(.{ .qid = "q_msg_1", .label = "Message", .properties_json = "{\"content\":\"baseline memory\"}" });
+
+    const fork = try base.forkAdapter(allocator);
+    var fork_destroyed = false;
+    defer if (!fork_destroyed) fork.destroyForkAdapter(allocator);
+
+    // Concurrent writes on base and fork, including a colliding content-hashed qid.
+    try base.putNode(.{ .qid = "q_msg_2", .label = "Message", .properties_json = "{\"content\":\"main post-fork note\"}" });
+    try base.putNode(.{ .qid = "q_sess_shared", .label = "Session", .properties_json = "{\"sessionId\":\"shared\",\"messageCount\":1}" });
+
+    try fork.putNode(.{ .qid = "q_msg_b1_2", .label = "Message", .properties_json = "{\"content\":\"speculative branch discovery\"}" });
+    try fork.putNode(.{ .qid = "q_sess_shared", .label = "Session", .properties_json = "{\"sessionId\":\"shared\",\"messageCount\":2}" });
+    try fork.putEdge(.{ .qid = "q_edge_b1_1", .from_qid = "q_msg_b1_2", .to_qid = "q_msg_1", .edge_type = "DERIVED_FROM", .properties_json = "{}" });
+
+    // Base does not see branch nodes before merge.
+    try std.testing.expect((try base.getNode(allocator, "q_msg_b1_2")) == null);
+
+    const diff = try fork.diffAdapter(base, allocator);
+    defer diff.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), diff.nodes_added);
+    try std.testing.expectEqual(@as(usize, 1), diff.edges_added);
+    try std.testing.expectEqual(@as(usize, 1), diff.added_items.len);
+    try std.testing.expectEqualStrings("q_msg_b1_2", diff.added_items[0].qid);
+
+    const stats = try base.mergeForkAdapter(fork, allocator);
+    fork.destroyForkAdapter(allocator);
+    fork_destroyed = true;
+    try std.testing.expect(stats.nodes_added >= 1);
+
+    const merged_node = (try base.getNode(allocator, "q_msg_b1_2")) orelse return error.TestUnexpectedResult;
+    defer base.freeNode(allocator, merged_node);
+    try std.testing.expect(std.mem.indexOf(u8, merged_node.properties_json, "speculative branch discovery") != null);
+
+    const issues = try base.verify(allocator);
+    defer freeVerificationIssues(allocator, issues);
+    try std.testing.expectEqual(@as(usize, 0), issues.len);
 }

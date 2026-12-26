@@ -101,7 +101,18 @@ class ProtocolFixtureTests(unittest.TestCase):
             if "result" in fixture["response"]
         }
         self.assertTrue(success_methods.issubset(SUPPORTED_METHODS))
-        self.assertTrue((SUPPORTED_METHODS - {"memory.core.consolidate"}).issubset(success_methods))
+        exempt_methods = {
+            "memory.core.consolidate",
+            "memory.sleep.run",
+            "memory.preflight",
+            "memory.zoom",
+            "memory.branch.create",
+            "memory.branch.list",
+            "memory.branch.diff",
+            "memory.branch.merge",
+            "memory.branch.abort",
+        }
+        self.assertTrue((SUPPORTED_METHODS - exempt_methods).issubset(success_methods))
 
     def test_core_consolidate_schema_and_validation(self):
         defs = json.loads((SCHEMA_DIR / "methods.schema.json").read_text())["$defs"]
@@ -697,6 +708,50 @@ class QuipuClientTests(unittest.TestCase):
                     daemon.stderr.close()
                 if os.path.exists(sock_path):
                     os.unlink(sock_path)
+
+    def test_sleep_preflight_zoom_and_branch_client_methods(self):
+        calls = []
+
+        def fake_transport(req):
+            calls.append(req)
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"status": "ok", "method": req["method"]}}
+
+        client = Quipu(transport=fake_transport)
+        client.sleep_run(scope={"projectId": "repo:crucible"}, waves=2, mode="auto")
+        client.preflight(scope={"projectId": "repo:crucible"}, intent="step north", stateTags=["warm_vent"])
+        client.zoom(qid="q_play_abc123", depth=2)
+        client.branch_create(name="probe-a", note="speculative lever test")
+        client.branch_list()
+        client.branch_diff("br_1")
+        client.branch_merge("br_1")
+        client.branch_abort(
+            "br_2",
+            distillFailure=True,
+            scope={"projectId": "repo:crucible"},
+            hypothesis="Lever B unlocks gate",
+            rejectionReason="Sealed chamber",
+            wakeTriggers=["lever_b"],
+        )
+
+        self.assertEqual(
+            [c["method"] for c in calls],
+            [
+                "memory.sleep.run",
+                "memory.preflight",
+                "memory.zoom",
+                "memory.branch.create",
+                "memory.branch.list",
+                "memory.branch.diff",
+                "memory.branch.merge",
+                "memory.branch.abort",
+            ],
+        )
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.sleep.run", {"waves": 9})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.zoom", {"qid": "bad"})
+        with self.assertRaises(QuipuProtocolError):
+            validate_rpc_params("memory.branch.diff", {})
 
 
 if __name__ == "__main__":

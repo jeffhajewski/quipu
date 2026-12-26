@@ -33,7 +33,15 @@ export type QuipuMethod =
   | "memory.feedback"
   | "memory.core.get"
   | "memory.core.update"
-  | "memory.core.consolidate";
+  | "memory.core.consolidate"
+  | "memory.sleep.run"
+  | "memory.preflight"
+  | "memory.zoom"
+  | "memory.branch.create"
+  | "memory.branch.list"
+  | "memory.branch.diff"
+  | "memory.branch.merge"
+  | "memory.branch.abort";
 
 export type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -78,6 +86,7 @@ export type RememberRequest = {
   importanceHint?: number;
   privacyClass?: "public" | "normal" | "private" | "secret";
   idempotencyKey?: string;
+  branchId?: string;
 };
 
 export type QueryExpansionMode = "off" | "rules" | "llm";
@@ -100,6 +109,8 @@ export type MemoryItemType =
   | "mechanism"
   | "hypothesis"
   | "causal_rule"
+  | "playbook"
+  | "contradiction"
   | "observation"
   | "tool";
 
@@ -147,6 +158,7 @@ export type RetrieveRequest = {
     eventWindowEnd?: string | null;
   };
   options?: RetrieveOptions;
+  branchId?: string;
 };
 
 export type AnswerOptions = RetrieveOptions & {
@@ -227,6 +239,14 @@ export const SUPPORTED_METHODS: QuipuMethod[] = [
   "memory.core.get",
   "memory.core.update",
   "memory.core.consolidate",
+  "memory.sleep.run",
+  "memory.preflight",
+  "memory.zoom",
+  "memory.branch.create",
+  "memory.branch.list",
+  "memory.branch.diff",
+  "memory.branch.merge",
+  "memory.branch.abort",
 ];
 
 const METHOD_SET = new Set<string>(SUPPORTED_METHODS);
@@ -369,9 +389,11 @@ function validateRemember(params: Record<string, unknown>): void {
       "importanceHint",
       "privacyClass",
       "idempotencyKey",
+      "branchId",
     ]),
     "memory.remember params",
   );
+  optionalString(params, "branchId", "memory.remember params");
   const messages = params.messages;
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new QuipuProtocolError("memory.remember messages must be a non-empty list");
@@ -412,7 +434,8 @@ function validateRemember(params: Record<string, unknown>): void {
 }
 
 function validateRetrieve(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"]), "memory.retrieve params");
+  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"]), "memory.retrieve params");
+  optionalString(params, "branchId", "memory.retrieve params");
   requireNonEmptyString(params.query, "query");
   optionalString(params, "task", "memory.retrieve params");
   if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
@@ -483,7 +506,8 @@ function validateRetrieve(params: Record<string, unknown>): void {
 }
 
 function validateAnswer(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options"]), "memory.answer params");
+  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"]), "memory.answer params");
+  optionalString(params, "branchId", "memory.answer params");
   requireNonEmptyString(params.query, "query");
   optionalString(params, "task", "memory.answer params");
   if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
@@ -556,7 +580,8 @@ function validateAnswer(params: Record<string, unknown>): void {
 }
 
 function validateSearch(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["query", "mode", "labels", "scope", "limit", "includeDeleted"]), "memory.search params");
+  rejectExtra(params, new Set(["query", "mode", "labels", "scope", "limit", "includeDeleted", "branchId"]), "memory.search params");
+  optionalString(params, "branchId", "memory.search params");
   requireNonEmptyString(params.query, "query");
   if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
     throw new QuipuProtocolError("mode is invalid");
@@ -654,12 +679,97 @@ function validateCoreUpdate(params: Record<string, unknown>): void {
 }
 
 function validateCoreConsolidate(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["scope", "blockKey", "limit"]), "memory.core.consolidate params");
+  rejectExtra(params, new Set(["scope", "blockKey", "limit", "branchId"]), "memory.core.consolidate params");
+  optionalString(params, "branchId", "memory.core.consolidate params");
   if ("scope" in params) validateScope(params.scope);
   if ("blockKey" in params) requireNonEmptyString(params.blockKey, "blockKey");
   if ("limit" in params) {
     if (!Number.isInteger(params.limit) || Number(params.limit) < 1) {
       throw new QuipuProtocolError("limit must be a positive integer");
+    }
+  }
+}
+
+function validateSleepRun(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["scope", "mode", "waves", "owner", "branchId"]), "memory.sleep.run params");
+  if ("scope" in params) validateScope(params.scope);
+  if ("mode" in params && !["auto", "llm_only", "llm-only", "deterministic"].includes(String(params.mode))) {
+    throw new QuipuProtocolError("mode must be auto, llm_only, or deterministic");
+  }
+  if ("waves" in params && (!Number.isInteger(params.waves) || Number(params.waves) < 1 || Number(params.waves) > 5)) {
+    throw new QuipuProtocolError("waves must be an integer between 1 and 5");
+  }
+  optionalString(params, "owner", "memory.sleep.run params");
+  optionalString(params, "branchId", "memory.sleep.run params");
+}
+
+function validatePreflight(params: Record<string, unknown>): void {
+  rejectExtra(
+    params,
+    new Set(["scope", "intent", "toolName", "command", "filePaths", "stateTags", "limit", "branchId"]),
+    "memory.preflight params",
+  );
+  if ("scope" in params) validateScope(params.scope);
+  for (const key of ["intent", "toolName", "command", "branchId"]) {
+    optionalString(params, key, "memory.preflight params");
+  }
+  for (const listKey of ["filePaths", "stateTags"]) {
+    if (listKey in params) {
+      const val = params[listKey];
+      if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+        throw new QuipuProtocolError(`${listKey} must be a list of strings`);
+      }
+    }
+  }
+  if ("limit" in params && (!Number.isInteger(params.limit) || Number(params.limit) < 1 || Number(params.limit) > 32)) {
+    throw new QuipuProtocolError("limit must be between 1 and 32");
+  }
+}
+
+function validateZoom(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["qid", "depth", "limit", "branchId"]), "memory.zoom params");
+  validateQid(params.qid, "qid");
+  if ("depth" in params && (!Number.isInteger(params.depth) || Number(params.depth) < 1 || Number(params.depth) > 3)) {
+    throw new QuipuProtocolError("depth must be between 1 and 3");
+  }
+  if ("limit" in params && (!Number.isInteger(params.limit) || Number(params.limit) < 1 || Number(params.limit) > 100)) {
+    throw new QuipuProtocolError("limit must be between 1 and 100");
+  }
+  optionalString(params, "branchId", "memory.zoom params");
+}
+
+function validateBranchCreate(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["name", "note", "parentBranchId"]), "memory.branch.create params");
+  for (const key of ["name", "note", "parentBranchId"]) {
+    optionalString(params, key, "memory.branch.create params");
+  }
+}
+
+function validateBranchList(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set([]), "memory.branch.list params");
+}
+
+function validateBranchRef(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["branchId"]), "memory.branch params");
+  requireNonEmptyString(params.branchId, "branchId");
+}
+
+function validateBranchAbort(params: Record<string, unknown>): void {
+  rejectExtra(
+    params,
+    new Set(["branchId", "distillFailure", "scope", "hypothesis", "rejectionReason", "wakeTriggers", "evidenceText"]),
+    "memory.branch.abort params",
+  );
+  requireNonEmptyString(params.branchId, "branchId");
+  optionalBoolean(params, "distillFailure", "memory.branch.abort params");
+  if ("scope" in params) validateScope(params.scope);
+  for (const key of ["hypothesis", "rejectionReason", "evidenceText"]) {
+    optionalString(params, key, "memory.branch.abort params");
+  }
+  if ("wakeTriggers" in params) {
+    const wt = params.wakeTriggers;
+    if (!Array.isArray(wt) || wt.some((item) => typeof item !== "string")) {
+      throw new QuipuProtocolError("wakeTriggers must be a list of strings");
     }
   }
 }
@@ -676,6 +786,14 @@ const VALIDATORS: Record<QuipuMethod, (params: Record<string, unknown>) => void>
   "memory.core.get": validateCoreGet,
   "memory.core.update": validateCoreUpdate,
   "memory.core.consolidate": validateCoreConsolidate,
+  "memory.sleep.run": validateSleepRun,
+  "memory.preflight": validatePreflight,
+  "memory.zoom": validateZoom,
+  "memory.branch.create": validateBranchCreate,
+  "memory.branch.list": validateBranchList,
+  "memory.branch.diff": validateBranchRef,
+  "memory.branch.merge": validateBranchRef,
+  "memory.branch.abort": validateBranchAbort,
 };
 
 export function validateRpcParams(method: string, params: unknown = {}): asserts method is QuipuMethod {
@@ -1162,5 +1280,45 @@ export class Quipu {
 
   coreConsolidate(params: CoreConsolidateParams = {}): Promise<CoreConsolidateResult> {
     return this.call<CoreConsolidateResult>("memory.core.consolidate", compactRecord(params as Record<string, unknown>));
+  }
+
+  sleepRun(params: Record<string, unknown> = {}): Promise<JsonObject> {
+    return this.call("memory.sleep.run", compactRecord(params));
+  }
+
+  preflight(params: Record<string, unknown>): Promise<JsonObject> {
+    return this.call("memory.preflight", compactRecord(params));
+  }
+
+  zoom(params: { qid: string; depth?: number; limit?: number; branchId?: string }): Promise<JsonObject> {
+    return this.call("memory.zoom", compactRecord(params as Record<string, unknown>));
+  }
+
+  branchCreate(params: { name?: string; note?: string; parentBranchId?: string | null } = {}): Promise<JsonObject> {
+    return this.call("memory.branch.create", compactRecord(params as Record<string, unknown>));
+  }
+
+  branchList(): Promise<JsonObject> {
+    return this.call("memory.branch.list", {});
+  }
+
+  branchDiff(branchId: string): Promise<JsonObject> {
+    return this.call("memory.branch.diff", { branchId });
+  }
+
+  branchMerge(branchId: string): Promise<JsonObject> {
+    return this.call("memory.branch.merge", { branchId });
+  }
+
+  branchAbort(params: {
+    branchId: string;
+    distillFailure?: boolean;
+    scope?: QuipuScope;
+    hypothesis?: string;
+    rejectionReason?: string;
+    wakeTriggers?: string[];
+    evidenceText?: string;
+  }): Promise<JsonObject> {
+    return this.call("memory.branch.abort", compactRecord(params as Record<string, unknown>));
   }
 }

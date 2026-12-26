@@ -468,7 +468,18 @@ pub fn handleHttpRequest(
             return try handleGetCore(allocator, state, query);
         }
         if (std.mem.eql(u8, path, "/api/verify")) {
-            return try forwardRpc(allocator, state, "system.verify", "{\"leaks\":true}");
+            const branch_id = try parseQueryString(allocator, query, "branchId");
+            const params_json = try stringifyAlloc(allocator, .{
+                .leaks = true,
+                .branchId = nonEmptyOpt(branch_id),
+            });
+            return try forwardRpc(allocator, state, "system.verify", params_json);
+        }
+        if (std.mem.eql(u8, path, "/api/zoom")) {
+            return try handleGetZoom(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/branches")) {
+            return try forwardRpc(allocator, state, "memory.branch.list", "{}");
         }
         if (std.mem.eql(u8, path, "/api/llm-config")) {
             return try forwardRpc(allocator, state, "memory.dashboard.llm_config", "{}");
@@ -488,11 +499,20 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/search")) {
             return try forwardRpc(allocator, state, "memory.search", clean_body);
         }
+        if (std.mem.eql(u8, path, "/api/preflight")) {
+            return try forwardRpc(allocator, state, "memory.preflight", clean_body);
+        }
+        if (std.mem.eql(u8, path, "/api/zoom")) {
+            return try forwardRpc(allocator, state, "memory.zoom", clean_body);
+        }
         if (std.mem.eql(u8, path, "/api/forget-preview")) {
             return try handleForgetPreview(allocator, state, clean_body);
         }
         if (std.mem.eql(u8, path, "/api/why-missed")) {
             return try forwardRpc(allocator, state, "memory.dashboard.why_missed", clean_body);
+        }
+        if (std.mem.eql(u8, path, "/api/branches")) {
+            return try handlePostBranches(allocator, state, clean_body);
         }
 
         // Mutating endpoints enforce read-only guard!
@@ -816,23 +836,59 @@ fn handleForgetPreview(allocator: Allocator, state: *DashboardState, body: []con
     return forwardRpc(allocator, state, "memory.forget", forced_json);
 }
 
-fn handleRunSleepCycle(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
-    _ = body;
-    const extract_res = callRpcResultValue(allocator, state, "memory.extract.run", "{\"limit\":100}") catch Value.null;
-    const consolidate_res = callRpcResultValue(allocator, state, "memory.consolidate.run", "{\"limit\":100}") catch Value.null;
-    const summaries_res = callRpcResultValue(allocator, state, "memory.summaries.run", "{\"limit\":100}") catch Value.null;
-    const patterns_res = callRpcResultValue(allocator, state, "memory.patterns.run", "{\"limit\":100}") catch Value.null;
-    const cognition_res = callRpcResultValue(allocator, state, "memory.cognition.run", "{}") catch Value.null;
-
-    const out = try stringifyAlloc(allocator, .{
-        .status = "ok",
-        .extract = extract_res,
-        .consolidate = consolidate_res,
-        .summaries = summaries_res,
-        .patterns = patterns_res,
-        .cognition = cognition_res,
+fn handleGetZoom(allocator: Allocator, state: *DashboardState, query: []const u8) !HttpResponse {
+    const qid = (try parseQueryString(allocator, query, "qid")) orelse {
+        return jsonError(allocator, 400, "Bad Request", "Missing required query parameter 'qid'");
+    };
+    if (std.mem.trim(u8, qid, " \t\r\n").len == 0) {
+        return jsonError(allocator, 400, "Bad Request", "Query parameter 'qid' must not be empty");
+    }
+    const depth = parseQueryU64(allocator, query, "depth") orelse 1;
+    const limit = parseQueryU64(allocator, query, "limit") orelse 24;
+    const branch_id = try parseQueryString(allocator, query, "branchId");
+    const params_json = try stringifyAlloc(allocator, .{
+        .qid = qid,
+        .depth = depth,
+        .limit = limit,
+        .branchId = nonEmptyOpt(branch_id),
     });
-    return .{ .body = out };
+    return forwardRpc(allocator, state, "memory.zoom", params_json);
+}
+
+fn handlePostBranches(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSliceLeaky(Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed != .object) {
+        return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    }
+    const action = if (parsed.object.get("action")) |av|
+        (if (av == .string) std.mem.trim(u8, av.string, " \t\r\n") else "")
+    else
+        "";
+    if (std.mem.eql(u8, action, "diff")) {
+        return forwardRpc(allocator, state, "memory.branch.diff", body);
+    }
+    if (std.mem.eql(u8, action, "list")) {
+        return forwardRpc(allocator, state, "memory.branch.list", body);
+    }
+    if (state.read_only) {
+        return jsonError(allocator, 403, "Forbidden", "Quipu Studio is running in read-only mode");
+    }
+    if (std.mem.eql(u8, action, "create")) {
+        return forwardRpc(allocator, state, "memory.branch.create", body);
+    }
+    if (std.mem.eql(u8, action, "merge")) {
+        return forwardRpc(allocator, state, "memory.branch.merge", body);
+    }
+    if (std.mem.eql(u8, action, "abort")) {
+        return forwardRpc(allocator, state, "memory.branch.abort", body);
+    }
+    return jsonError(allocator, 400, "Bad Request", "Invalid or missing branch action; expected create, diff, merge, or abort");
+}
+
+fn handleRunSleepCycle(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
+    return forwardRpc(allocator, state, "memory.sleep.run", body);
 }
 
 fn forwardRpc(
@@ -1134,4 +1190,63 @@ test "Quipu Studio router serves UI, snapshot, retrieval lab, dry-run forget, ve
     const preview_body = try std.fmt.allocPrint(arena, "{{\"selector\":{{\"qids\":[\"{s}\"]}}}}", .{first_qid});
     const preview_resp = try handleHttpRequest(arena, &state, "POST", "/api/forget-preview", preview_body);
     try std.testing.expectEqual(@as(u16, 200), preview_resp.status_code);
+
+    // 9. Frontier HTTP routes: /api/sleep, /api/preflight, /api/zoom, /api/branches (read-write & read-only guards)
+    const ro_preflight = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/preflight",
+        "{\"scope\":{\"projectId\":\"repo:quipu\"},\"intent\":\"run tests\",\"command\":\"just test\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), ro_preflight.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ro_preflight.body, "\"status\":") != null);
+
+    const ro_zoom_url = try std.fmt.allocPrint(arena, "/api/zoom?qid={s}&depth=1", .{fact_or_msg_qid});
+    const ro_zoom = try handleHttpRequest(arena, &state, "GET", ro_zoom_url, "");
+    try std.testing.expectEqual(@as(u16, 200), ro_zoom.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ro_zoom.body, "\"root\":") != null);
+
+    const ro_branch_create = try handleHttpRequest(arena, &state, "POST", "/api/branches", "{\"action\":\"create\",\"name\":\"ro-test\"}");
+    try std.testing.expectEqual(@as(u16, 403), ro_branch_create.status_code);
+
+    state.read_only = false;
+    const sleep_resp = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/sleep",
+        "{\"scope\":{\"projectId\":\"repo:quipu\"},\"mode\":\"deterministic\",\"waves\":2}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), sleep_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, sleep_resp.body, "\"status\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sleep_resp.body, "\"rumination\":") != null);
+
+    const br_create = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/branches",
+        "{\"action\":\"create\",\"name\":\"exp-branch\",\"note\":\"testing speculative fork\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), br_create.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, br_create.body, "\"branchId\":\"br_1\"") != null);
+
+    const br_list = try handleHttpRequest(arena, &state, "GET", "/api/branches", "");
+    try std.testing.expectEqual(@as(u16, 200), br_list.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, br_list.body, "\"exp-branch\"") != null);
+
+    const br_diff = try handleHttpRequest(arena, &state, "POST", "/api/branches", "{\"action\":\"diff\",\"branchId\":\"br_1\"}");
+    try std.testing.expectEqual(@as(u16, 200), br_diff.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, br_diff.body, "\"nodesAdded\":0") != null);
+
+    const br_abort = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/branches",
+        "{\"action\":\"abort\",\"branchId\":\"br_1\",\"distillFailure\":true,\"scope\":{\"projectId\":\"repo:quipu\"},\"hypothesis\":\"Zero-lock mmap write path\",\"rejectionReason\":\"Triggered SIGBUS on page truncate\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), br_abort.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, br_abort.body, "\"status\":\"aborted\"") != null);
 }

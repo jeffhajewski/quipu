@@ -190,6 +190,9 @@ pub const LatticeAdapter = struct {
     /// True when LatticeDB 0.21.0 Format-5 scoped VSQ8 vector indexes
     /// (`QuipuContent.contentVec` and `Assertion.assertionVec`) are active.
     scoped_vectors_enabled: bool = false,
+    is_fork: bool = false,
+    fork_base_qids: std.StringHashMapUnmanaged(u64) = .empty,
+    fork_base_edges: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Inspects an existing `.lattice` database header without acquiring a
     /// file lock and returns its recorded vector dimensions, or null when the
@@ -338,6 +341,12 @@ pub const LatticeAdapter = struct {
         self.prefetched.deinit(self.allocator);
         self.clearEdgeMeta();
         self.edge_meta.deinit(self.allocator);
+        var fbq_it = self.fork_base_qids.keyIterator();
+        while (fbq_it.next()) |k| self.allocator.free(k.*);
+        self.fork_base_qids.deinit(self.allocator);
+        var fbe_it = self.fork_base_edges.keyIterator();
+        while (fbe_it.next()) |k| self.allocator.free(k.*);
+        self.fork_base_edges.deinit(self.allocator);
         self.node_to_qid.deinit();
         var it = self.qid_to_node.iterator();
         while (it.next()) |entry| {
@@ -2451,6 +2460,513 @@ pub const LatticeAdapter = struct {
         return @ptrCast(@alignCast(context));
     }
 
+    fn backingAllocator(context: *anyopaque) std.mem.Allocator {
+        return ctx(context).allocator;
+    }
+
+    fn hashLatticeNodeState(label: []const u8, properties_json: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0x7175_6970_755f_6e64);
+        hasher.update(label);
+        hasher.update(&.{0});
+        hasher.update(properties_json);
+        return hasher.final();
+    }
+
+    fn isInternalDiffCountSkipLabel(label: []const u8) bool {
+        return std.mem.eql(u8, label, "Job") or
+            std.mem.eql(u8, label, "Idempotency") or
+            std.mem.eql(u8, label, "Schema") or
+            std.mem.eql(u8, label, "Migration") or
+            std.mem.eql(u8, label, "Retrieval");
+    }
+
+    fn isDiffAddedItemSkipLabel(label: []const u8) bool {
+        return isInternalDiffCountSkipLabel(label) or
+            std.mem.eql(u8, label, "Session") or
+            std.mem.eql(u8, label, "Turn") or
+            std.mem.eql(u8, label, "Chunk");
+    }
+
+    fn extractDiffItemText(allocator: std.mem.Allocator, label: []const u8, properties_json: []const u8) !?[]u8 {
+        if (isDiffAddedItemSkipLabel(label)) return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer parsed.deinit();
+        const object = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return null,
+        };
+        if (object.get("deleted")) |dv| {
+            if (dv == .bool and dv.bool) return null;
+        }
+        const candidates = [_][]const u8{ "text", "content", "summary", "title", "canonicalName", "toolName" };
+        for (candidates) |key| {
+            if (object.get(key)) |val| {
+                if (val == .string and std.mem.trim(u8, val.string, " \t\r\n").len > 0) {
+                    return try allocator.dupe(u8, val.string);
+                }
+            }
+        }
+        return try allocator.dupe(u8, label);
+    }
+
+    fn forkAdapter(context: *anyopaque, allocator: std.mem.Allocator) !storage.Adapter {
+        const self = ctx(context);
+        if (self.active_tx != null) return error.LockTimeout;
+
+        // Ensure `__QuipuMeta` exists before CoW fork so base and fork share its node ID.
+        if (self.meta_node_id == null) {
+            const mtx = try self.beginWrite();
+            errdefer self.rollbackQuiet(mtx);
+            self.persisted_runtime_id = 0;
+            try self.syncMetaRuntimeId(mtx);
+            try check(c.lattice_commit(mtx));
+        }
+
+        var fork_db: ?*c.lattice_database = null;
+        try check(c.lattice_database_fork(self.db, &fork_db));
+        var fork_db_transferred = false;
+        errdefer if (!fork_db_transferred) if (fork_db) |fdb| {
+            _ = c.lattice_close(fdb);
+        };
+
+        const owned_path = try std.fmt.allocPrint(allocator, "{s}#fork", .{self.path});
+        var path_transferred = false;
+        errdefer if (!path_transferred) allocator.free(owned_path);
+
+        const owned_url = try allocator.dupeZ(u8, self.embedding_url);
+        var url_transferred = false;
+        errdefer if (!url_transferred) allocator.free(owned_url);
+
+        const owned_model = try allocator.dupeZ(u8, self.embedding_model);
+        var model_transferred = false;
+        errdefer if (!model_transferred) allocator.free(owned_model);
+
+        const owned_api_key = if (self.embedding_api_key) |k| try allocator.dupeZ(u8, k) else null;
+        var key_transferred = false;
+        errdefer if (!key_transferred) if (owned_api_key) |k| allocator.free(k);
+
+        const forked = try allocator.create(LatticeAdapter);
+        errdefer allocator.destroy(forked);
+
+        forked.* = .{
+            .allocator = allocator,
+            .io = self.io,
+            .db = fork_db,
+            .path = owned_path,
+            .qid_to_node = std.StringHashMap(NodeIndex).init(allocator),
+            .node_to_qid = std.AutoHashMap(u64, []const u8).init(allocator),
+            .page_size = self.page_size,
+            .vector_dimensions = self.vector_dimensions,
+            .embedding_provider = self.embedding_provider,
+            .embedding_url = owned_url,
+            .embedding_model = owned_model,
+            .embedding_api_key = owned_api_key,
+            .embedding_request_dimensions = self.embedding_request_dimensions,
+            .embedding_timeout_ms = self.embedding_timeout_ms,
+            .skip_close = false,
+            .meta_node_id = self.meta_node_id,
+            .persisted_runtime_id = self.persisted_runtime_id,
+            .next_runtime_id = self.next_runtime_id,
+            .scoped_vectors_enabled = self.scoped_vectors_enabled,
+            .is_fork = true,
+        };
+        fork_db_transferred = true;
+        path_transferred = true;
+        url_transferred = true;
+        model_transferred = true;
+        key_transferred = true;
+        errdefer forked.deinit();
+
+        try forked.loadIndexes();
+
+        // Snapshot pre-fork node state hashes and edge qids for exact branch diffing.
+        const rtx = try forked.beginRead();
+        defer forked.rollbackQuiet(rtx);
+
+        var node_it = forked.qid_to_node.iterator();
+        while (node_it.next()) |entry| {
+            const props = (try readNodeString(allocator, rtx, entry.value_ptr.node_id, "propertiesJson")) orelse continue;
+            defer allocator.free(props);
+            const qcopy = try allocator.dupe(u8, entry.key_ptr.*);
+            errdefer allocator.free(qcopy);
+            try forked.fork_base_qids.put(allocator, qcopy, hashLatticeNodeState(entry.value_ptr.label, props));
+        }
+
+        var edge_res: ?*c.lattice_edge_result = null;
+        try check(c.lattice_edge_scan(rtx, null, 0, &edge_res));
+        defer if (edge_res) |ptr| c.lattice_edge_result_free(ptr);
+        const edge_count = c.lattice_edge_result_count(edge_res);
+        var eidx: u32 = 0;
+        while (eidx < edge_count) : (eidx += 1) {
+            var eid: c.lattice_edge_id = 0;
+            try check(c.lattice_edge_result_get_id(edge_res, eidx, &eid));
+            const eqid = (try readEdgeString(allocator, rtx, eid, "qid")) orelse continue;
+            if (forked.fork_base_edges.contains(eqid)) {
+                allocator.free(eqid);
+                continue;
+            }
+            try forked.fork_base_edges.put(allocator, eqid, {});
+        }
+
+        return forked.adapter();
+    }
+
+    fn destroyForkAdapter(context: *anyopaque, allocator: std.mem.Allocator) void {
+        const self = ctx(context);
+        self.deinit();
+        allocator.destroy(self);
+    }
+
+    fn diffAdapter(branch_ctx: *anyopaque, base_ctx: *anyopaque, allocator: std.mem.Allocator) !storage.BranchDiff {
+        const branch = ctx(branch_ctx);
+        const base = ctx(base_ctx);
+
+        var json_ptr: [*c]u8 = null;
+        var json_len: usize = 0;
+        try check(c.lattice_database_diff_json(branch.db, base.db, &json_ptr, &json_len));
+        defer if (json_ptr != null) c.lattice_free_string(json_ptr);
+        const engine_json = if (json_ptr != null and json_len > 0)
+            try allocator.dupe(u8, json_ptr[0..json_len])
+        else
+            null;
+        errdefer if (engine_json) |j| allocator.free(j);
+
+        var nodes_added: usize = 0;
+        var nodes_modified: usize = 0;
+        var edges_added: usize = 0;
+        var added_items = std.ArrayList(storage.BranchDiffItem).empty;
+        errdefer {
+            for (added_items.items) |it| {
+                allocator.free(it.qid);
+                allocator.free(it.label);
+                allocator.free(it.text);
+            }
+            added_items.deinit(allocator);
+        }
+
+        const rtx = try branch.acquireReadTx();
+        defer branch.releaseReadTx(rtx);
+
+        const node_ids = try nodesWithLabel(allocator, rtx.tx, node_label);
+        defer allocator.free(node_ids);
+        std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
+
+        const base_rtx = if (!branch.is_fork) try base.acquireReadTx() else null;
+        defer if (base_rtx) |br| base.releaseReadTx(br);
+
+        for (node_ids) |nid| {
+            const qid = branch.node_to_qid.get(nid) orelse continue;
+            const info = branch.qid_to_node.get(qid) orelse continue;
+            if (isInternalDiffCountSkipLabel(info.label)) continue;
+            const props = (try readNodeString(allocator, rtx.tx, nid, "propertiesJson")) orelse continue;
+            defer allocator.free(props);
+            const cur_h = hashLatticeNodeState(info.label, props);
+
+            const base_h: ?u64 = if (branch.is_fork)
+                branch.fork_base_qids.get(qid)
+            else blk: {
+                const binfo = base.qid_to_node.get(qid) orelse break :blk null;
+                const bprops = (try readNodeString(allocator, base_rtx.?.tx, binfo.node_id, "propertiesJson")) orelse break :blk null;
+                defer allocator.free(bprops);
+                break :blk hashLatticeNodeState(binfo.label, bprops);
+            };
+
+            if (base_h) |bh| {
+                if (bh != cur_h) nodes_modified += 1;
+            } else {
+                nodes_added += 1;
+                if (try extractDiffItemText(allocator, info.label, props)) |txt| {
+                    errdefer allocator.free(txt);
+                    const qcp = try allocator.dupe(u8, qid);
+                    errdefer allocator.free(qcp);
+                    const lcp = try allocator.dupe(u8, info.label);
+                    errdefer allocator.free(lcp);
+                    try added_items.append(allocator, .{
+                        .qid = qcp,
+                        .label = lcp,
+                        .text = txt,
+                    });
+                }
+            }
+        }
+
+        var edge_res: ?*c.lattice_edge_result = null;
+        try check(c.lattice_edge_scan(rtx.tx, null, 0, &edge_res));
+        defer if (edge_res) |ptr| c.lattice_edge_result_free(ptr);
+        const edge_count = c.lattice_edge_result_count(edge_res);
+        var eidx: u32 = 0;
+        while (eidx < edge_count) : (eidx += 1) {
+            var eid: c.lattice_edge_id = 0;
+            try check(c.lattice_edge_result_get_id(edge_res, eidx, &eid));
+            const eqid = (try readEdgeString(allocator, rtx.tx, eid, "qid")) orelse continue;
+            defer allocator.free(eqid);
+            if (branch.is_fork) {
+                if (!branch.fork_base_edges.contains(eqid)) edges_added += 1;
+            } else {
+                edges_added += 1;
+            }
+        }
+
+        return .{
+            .nodes_added = nodes_added,
+            .nodes_modified = nodes_modified,
+            .edges_added = edges_added,
+            .engine_diff_json = engine_json,
+            .added_items = try added_items.toOwnedSlice(allocator),
+        };
+    }
+
+    fn mergeForkAdapter(target_ctx: *anyopaque, fork_ctx: *anyopaque, allocator: std.mem.Allocator) !storage.BranchMergeStats {
+        const target = ctx(target_ctx);
+        const fork = ctx(fork_ctx);
+        if (target.active_tx != null or fork.active_tx != null) return error.LockTimeout;
+
+        const diff_preview = try diffAdapter(fork_ctx, target_ctx, allocator);
+        defer diff_preview.deinit(allocator);
+
+        var c_stats: c.lattice_merge_stats = std.mem.zeroes(c.lattice_merge_stats);
+        try check(c.lattice_database_merge_fork(target.db, fork.db, &c_stats));
+        target.next_runtime_id = @max(target.next_runtime_id, fork.next_runtime_id);
+
+        try target.deduplicateAndReloadAfterMerge(allocator);
+
+        return .{
+            .nodes_added = diff_preview.nodes_added,
+            .nodes_modified = diff_preview.nodes_modified,
+            .edges_added = diff_preview.edges_added,
+            .nodes_deleted = @intCast(c_stats.nodes_deleted),
+            .edges_modified = @intCast(c_stats.edges_modified),
+            .edges_deleted = @intCast(c_stats.edges_deleted),
+        };
+    }
+
+    fn resetInMemoryIndexes(self: *LatticeAdapter) void {
+        self.clearEdgeMeta();
+        self.node_to_qid.clearRetainingCapacity();
+        var it = self.qid_to_node.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.qid_to_node.clearRetainingCapacity();
+        self.meta_node_id = null;
+        self.persisted_runtime_id = 0;
+    }
+
+    /// Reconciles any post-fork content-hashed or stream-numbered `qid` collisions
+    /// created concurrently on `target` and `fork` after the fork point so no two
+    /// Lattice nodes ever carry the same `qid`, then reloads all in-memory indexes.
+    fn deduplicateAndReloadAfterMerge(self: *LatticeAdapter, allocator: std.mem.Allocator) !void {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const DupNodePlan = struct {
+            qid: []u8,
+            canonical_id: u64,
+            dup_id: u64,
+            dup_label: []u8,
+            dup_props: []u8,
+        };
+        const RepointEdgePlan = struct {
+            src: u64,
+            dst: u64,
+            edge_type_z: [:0]const u8,
+            qid: []const u8,
+            from_qid: []const u8,
+            to_qid: []const u8,
+            props: []const u8,
+        };
+
+        var dup_nodes = std.ArrayList(DupNodePlan).empty;
+        var extra_metas = std.ArrayList(u64).empty;
+        var primary_meta: ?u64 = null;
+
+        {
+            const rtx = try self.beginRead();
+            defer self.rollbackQuiet(rtx);
+
+            const node_ids = try nodesWithLabel(arena, rtx, node_label);
+            std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
+
+            var seen = std.StringHashMap(u64).init(arena);
+            for (node_ids) |nid| {
+                const qid = (try readNodeString(arena, rtx, nid, "qid")) orelse continue;
+                if (seen.get(qid)) |canonical_id| {
+                    const lbl = (try readNodeString(arena, rtx, nid, "quipuLabel")) orelse try arena.dupe(u8, "Message");
+                    const props = (try readNodeString(arena, rtx, nid, "propertiesJson")) orelse try arena.dupe(u8, "{}");
+                    try dup_nodes.append(arena, .{
+                        .qid = qid,
+                        .canonical_id = canonical_id,
+                        .dup_id = nid,
+                        .dup_label = lbl,
+                        .dup_props = props,
+                    });
+                } else {
+                    try seen.put(qid, nid);
+                }
+            }
+
+            const meta_ids = try nodesWithLabel(arena, rtx, meta_label);
+            std.mem.sort(u64, meta_ids, {}, std.sort.asc(u64));
+            if (meta_ids.len > 0) {
+                primary_meta = meta_ids[0];
+                for (meta_ids) |mid| {
+                    if (try readNodeInt(rtx, mid, "nextRuntimeId")) |stored_next| {
+                        if (stored_next > 0) {
+                            self.next_runtime_id = @max(self.next_runtime_id, @as(u64, @intCast(stored_next)));
+                        }
+                    }
+                }
+                for (meta_ids[1..]) |extra_id| {
+                    try extra_metas.append(arena, extra_id);
+                }
+            }
+        }
+
+        if (dup_nodes.items.len > 0 or extra_metas.items.len > 0) {
+            var remap = std.AutoHashMap(u64, u64).init(arena);
+            for (dup_nodes.items) |dn| {
+                try remap.put(dn.dup_id, dn.canonical_id);
+            }
+
+            const wtx = try self.beginWrite();
+            errdefer self.rollbackQuiet(wtx);
+
+            var repoints = std.ArrayList(RepointEdgePlan).empty;
+            for (dup_nodes.items) |dn| {
+                // Collect outgoing edges from dup_id
+                {
+                    var out_res: ?*c.lattice_edge_result = null;
+                    try check(c.lattice_edge_get_outgoing(wtx, dn.dup_id, &out_res));
+                    defer if (out_res) |ptr| c.lattice_edge_result_free(ptr);
+                    const cnt = c.lattice_edge_result_count(out_res);
+                    var i: u32 = 0;
+                    while (i < cnt) : (i += 1) {
+                        var s: c.lattice_node_id = 0;
+                        var t: c.lattice_node_id = 0;
+                        var tp: [*c]const u8 = null;
+                        var tl: c_uint = 0;
+                        try check(c.lattice_edge_result_get(out_res, i, &s, &t, &tp, &tl));
+                        var eid: c.lattice_edge_id = 0;
+                        try check(c.lattice_edge_result_get_id(out_res, i, &eid));
+                        const eqid = (try readEdgeString(arena, wtx, eid, "qid")) orelse continue;
+                        const efrom = (try readEdgeString(arena, wtx, eid, "fromQid")) orelse dn.qid;
+                        const eto = (try readEdgeString(arena, wtx, eid, "toQid")) orelse continue;
+                        const eprops = (try readEdgeString(arena, wtx, eid, "propertiesJson")) orelse "{}";
+                        try repoints.append(arena, .{
+                            .src = remap.get(@intCast(s)) orelse @intCast(s),
+                            .dst = remap.get(@intCast(t)) orelse @intCast(t),
+                            .edge_type_z = try arena.dupeZ(u8, tp[0..tl]),
+                            .qid = eqid,
+                            .from_qid = efrom,
+                            .to_qid = eto,
+                            .props = eprops,
+                        });
+                    }
+                }
+                // Collect incoming edges to dup_id
+                {
+                    var in_res: ?*c.lattice_edge_result = null;
+                    try check(c.lattice_edge_get_incoming(wtx, dn.dup_id, &in_res));
+                    defer if (in_res) |ptr| c.lattice_edge_result_free(ptr);
+                    const cnt = c.lattice_edge_result_count(in_res);
+                    var i: u32 = 0;
+                    while (i < cnt) : (i += 1) {
+                        var s: c.lattice_node_id = 0;
+                        var t: c.lattice_node_id = 0;
+                        var tp: [*c]const u8 = null;
+                        var tl: c_uint = 0;
+                        try check(c.lattice_edge_result_get(in_res, i, &s, &t, &tp, &tl));
+                        if (remap.contains(@intCast(s))) continue; // already collected in outgoing pass
+                        var eid: c.lattice_edge_id = 0;
+                        try check(c.lattice_edge_result_get_id(in_res, i, &eid));
+                        const eqid = (try readEdgeString(arena, wtx, eid, "qid")) orelse continue;
+                        const efrom = (try readEdgeString(arena, wtx, eid, "fromQid")) orelse continue;
+                        const eto = (try readEdgeString(arena, wtx, eid, "toQid")) orelse dn.qid;
+                        const eprops = (try readEdgeString(arena, wtx, eid, "propertiesJson")) orelse "{}";
+                        try repoints.append(arena, .{
+                            .src = remap.get(@intCast(s)) orelse @intCast(s),
+                            .dst = remap.get(@intCast(t)) orelse @intCast(t),
+                            .edge_type_z = try arena.dupeZ(u8, tp[0..tl]),
+                            .qid = eqid,
+                            .from_qid = efrom,
+                            .to_qid = eto,
+                            .props = eprops,
+                        });
+                    }
+                }
+            }
+
+            for (repoints.items) |rp| {
+                // Skip if an edge with `rp.qid` already joins `(rp.src, rp.dst, rp.edge_type_z)`
+                var existing_res: ?*c.lattice_edge_result = null;
+                try check(c.lattice_edge_get_outgoing_by_type(wtx, rp.src, rp.edge_type_z.ptr, 0, &existing_res));
+                defer if (existing_res) |ptr| c.lattice_edge_result_free(ptr);
+                const cnt = c.lattice_edge_result_count(existing_res);
+                var exists = false;
+                var i: u32 = 0;
+                while (i < cnt) : (i += 1) {
+                    var s: c.lattice_node_id = 0;
+                    var t: c.lattice_node_id = 0;
+                    var tp: [*c]const u8 = null;
+                    var tl: c_uint = 0;
+                    try check(c.lattice_edge_result_get(existing_res, i, &s, &t, &tp, &tl));
+                    if (t != rp.dst) continue;
+                    var eid: c.lattice_edge_id = 0;
+                    try check(c.lattice_edge_result_get_id(existing_res, i, &eid));
+                    const eq = (try readEdgeString(arena, wtx, eid, "qid")) orelse continue;
+                    if (std.mem.eql(u8, eq, rp.qid)) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    var created_eid: c.lattice_edge_id = 0;
+                    try check(c.lattice_edge_create(wtx, rp.src, rp.dst, rp.edge_type_z.ptr, &created_eid));
+                    try setEdgeString(wtx, created_eid, "qid", rp.qid);
+                    try setEdgeString(wtx, created_eid, "fromQid", rp.from_qid);
+                    try setEdgeString(wtx, created_eid, "toQid", rp.to_qid);
+                    if (!std.mem.eql(u8, rp.props, "{}")) {
+                        try setEdgeString(wtx, created_eid, "propertiesJson", rp.props);
+                    }
+                }
+            }
+
+            for (dup_nodes.items) |dn| {
+                try self.dropNodeVector(wtx, dn.dup_id);
+                _ = c.lattice_node_remove_label(wtx, dn.dup_id, content_label);
+                _ = c.lattice_node_remove_label(wtx, dn.dup_id, search_label);
+                _ = c.lattice_node_remove_label(wtx, dn.dup_id, node_label);
+                try check(c.lattice_node_detach_delete(wtx, dn.dup_id));
+            }
+            for (extra_metas.items) |em| {
+                try check(c.lattice_node_detach_delete(wtx, em));
+            }
+            self.meta_node_id = primary_meta;
+            self.persisted_runtime_id = 0;
+            try self.syncMetaRuntimeId(wtx);
+            try check(c.lattice_commit(wtx));
+        }
+
+        self.resetInMemoryIndexes();
+        try self.loadIndexes();
+
+        // Upsert branch property state onto surviving canonical nodes for non-Job collisions
+        // so FTS, native property indexes, and VSQ8 vectors match the merged node properties.
+        for (dup_nodes.items) |dn| {
+            if (std.mem.eql(u8, dn.dup_label, "Job")) continue;
+            try putNode(self, .{
+                .qid = dn.qid,
+                .label = dn.dup_label,
+                .properties_json = dn.dup_props,
+            });
+        }
+    }
+
     const vtable = storage.Adapter.VTable{
         .capabilities = capabilities,
         .put_node = putNode,
@@ -2466,6 +2982,11 @@ pub const LatticeAdapter = struct {
         .vector_search = vectorSearch,
         .graph_ppr = personalizedPageRank,
         .engine_metrics_json = engineMetricsJson,
+        .backing_allocator = backingAllocator,
+        .fork_adapter = forkAdapter,
+        .destroy_fork_adapter = destroyForkAdapter,
+        .diff_adapter = diffAdapter,
+        .merge_fork_adapter = mergeForkAdapter,
         .append_stream = appendStream,
         .read_stream = readStream,
         .wait_stream = waitForStream,
@@ -3165,7 +3686,9 @@ fn isVectorIndexedLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Preference") or
         std.mem.eql(u8, label, "Procedure") or
         std.mem.eql(u8, label, "Assertion") or
-        std.mem.eql(u8, label, "Core");
+        std.mem.eql(u8, label, "Core") or
+        std.mem.eql(u8, label, "Playbook") or
+        std.mem.eql(u8, label, "Contradiction");
 }
 
 fn isContentVectorIndexedLabel(label: []const u8) bool {
@@ -5004,4 +5527,72 @@ test "lattice adapter 0.21.0 scoped VSQ8 vectors, OR FTS filters, edge cache, PP
         defer freeTestIssues(issues);
         try std.testing.expectEqual(@as(usize, 0), issues.len);
     }
+}
+
+test "lattice adapter 0.21.0 indexes Playbook and Contradiction in FTS + VSQ8 and forks/diffs/merges CoW branches with zero duplicate_qid issues" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("v021-fork-playbook.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const base = state.adapter();
+
+    try testPut(base, "q_msg_1", "Message", "{\"content\":\"shard-7 WAL migration deadlock diagnostic\"}");
+    try testPut(base, "q_play_base", "Playbook", "{\"kind\":\"playbook\",\"qtype\":\"playbook\",\"state\":\"current\",\"title\":\"Playbook: Unlock WAL\",\"text\":\"Quiesce shard readers before passive checkpoint\",\"searchText\":\"playbook quiesce shard readers passive checkpoint\",\"evidenceQids\":[\"q_msg_1\"],\"deleted\":false}");
+    try testEdge(base, "q_edge_ev1", "q_play_base", "q_msg_1", "EVIDENCED_BY", "{}");
+
+    // Verify Playbook is indexed in both FTS and scoped VSQ8 `QuipuContent.contentVec`.
+    const pb_fts = try base.fullTextSearch(allocator, .{ .text = "quiesce passive", .limit = 5, .only_label = "Playbook" });
+    defer freeTestHits(pb_fts);
+    try std.testing.expectEqual(@as(usize, 1), pb_fts.len);
+    try std.testing.expectEqualStrings("q_play_base", pb_fts[0].qid);
+
+    const pb_vec_q = try base.embedText(allocator, "playbook quiesce shard readers passive checkpoint");
+    defer allocator.free(pb_vec_q);
+    const pb_vec = try base.vectorSearch(allocator, .{ .vector = pb_vec_q, .limit = 5, .exclude_assertions = true });
+    defer freeTestHits(pb_vec);
+    try std.testing.expect(hitsContain(pb_vec, "q_play_base"));
+
+    // Instant zero-copy CoW fork via `lattice_database_fork`.
+    const fork = try base.forkAdapter(allocator);
+    var fork_destroyed = false;
+    defer if (!fork_destroyed) fork.destroyForkAdapter(allocator);
+
+    // Concurrent writes on base AND fork, deliberately creating overlapping content-hashed QIDs (`q_sess_collide`, `q_job_collide`) after fork!
+    try testPut(base, "q_msg_main_2", "Message", "{\"content\":\"main concurrent write\"}");
+    try testPut(base, "q_sess_collide", "Session", "{\"sessionId\":\"collide\",\"messageCount\":1}");
+    try testPut(base, "q_job_collide", "Job", "{\"kind\":\"job\",\"status\":\"pending\"}");
+
+    try testPut(fork, "q_msg_b1_2", "Message", "{\"content\":\"branch contradiction evidence\"}");
+    try testPut(fork, "q_sess_collide", "Session", "{\"sessionId\":\"collide\",\"messageCount\":2}");
+    try testPut(fork, "q_job_collide", "Job", "{\"kind\":\"job\",\"status\":\"pending\"}");
+    try testPut(fork, "q_cntr_b1", "Contradiction", "{\"kind\":\"contradiction\",\"qtype\":\"contradiction\",\"state\":\"current\",\"resolutionState\":\"unresolved\",\"text\":\"Conflicting DMA flags on NVMe\",\"searchText\":\"contradiction conflicting DMA flags NVMe\",\"tensionSummary\":\"DMA conflict\",\"disambiguationQuestion\":\"Is IOMMU strict enabled?\",\"evidenceQids\":[\"q_msg_b1_2\"],\"deleted\":false}");
+    try testEdge(fork, "q_edge_b1_ev", "q_cntr_b1", "q_msg_b1_2", "EVIDENCED_BY", "{}");
+    try testEdge(fork, "q_edge_b1_st", "q_sess_collide", "q_msg_b1_2", "HAS_MESSAGE", "{}");
+
+    // Base remains isolated from fork mutations prior to merge.
+    try std.testing.expect((try base.getNode(allocator, "q_cntr_b1")) == null);
+
+    // Diff via `lattice_database_diff_json` + Quipu diff item extraction.
+    const diff = try fork.diffAdapter(base, allocator);
+    defer diff.deinit(allocator);
+    try std.testing.expect(diff.engine_diff_json != null);
+    try std.testing.expect(diff.nodes_added >= 2);
+    try std.testing.expect(diff.edges_added >= 2);
+
+    // Merge fork back into base and verify 0 duplicate_qid or index issues!
+    const stats = try base.mergeForkAdapter(fork, allocator);
+    fork.destroyForkAdapter(allocator);
+    fork_destroyed = true;
+    try std.testing.expect(stats.nodes_added >= 2);
+
+    const cntr_fts = try base.fullTextSearch(allocator, .{ .text = "DMA NVMe", .limit = 5, .only_label = "Contradiction" });
+    defer freeTestHits(cntr_fts);
+    try std.testing.expectEqual(@as(usize, 1), cntr_fts.len);
+    try std.testing.expectEqualStrings("q_cntr_b1", cntr_fts[0].qid);
+
+    const issues = try base.verify(allocator);
+    defer freeTestIssues(issues);
+    try std.testing.expectEqual(@as(usize, 0), issues.len);
 }

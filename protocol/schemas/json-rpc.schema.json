@@ -23,7 +23,15 @@
         "memory.feedback",
         "memory.core.get",
         "memory.core.update",
-        "memory.core.consolidate"
+        "memory.core.consolidate",
+        "memory.sleep.run",
+        "memory.preflight",
+        "memory.zoom",
+        "memory.branch.create",
+        "memory.branch.list",
+        "memory.branch.diff",
+        "memory.branch.merge",
+        "memory.branch.abort"
       ]
     },
     "errorCode": {
