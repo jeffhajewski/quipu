@@ -10044,17 +10044,44 @@ pub const Runtime = struct {
                 optionalStringField(&props, "sessionId") orelse
                 node.qid;
             const clamped_text = if (body_text.len > 900) body_text[0..utf8SafePrefixLen(body_text, 900)] else body_text;
-            const title_raw = optionalStringField(&props, "title") orelse
-                optionalStringField(&props, "canonicalName") orelse
-                optionalStringField(&props, "blockKey") orelse
-                slot_key orelse
-                abstract_pat orelse
-                optionalStringField(&props, "toolName") orelse
-                session_id orelse
-                clamped_text;
-            const clamped_title = if (title_raw.len > 96) title_raw[0..utf8SafePrefixLen(title_raw, 96)] else title_raw;
-            const subtitle = if (is_del)
+            const first_line_raw = blk: {
+                const nl = std.mem.indexOfAny(u8, clamped_text, "\r\n") orelse clamped_text.len;
+                const trimmed = std.mem.trim(u8, clamped_text[0..nl], " \t-*#>");
+                break :blk if (trimmed.len > 0) trimmed else clamped_text;
+            };
+            const is_raw_turn = std.mem.eql(u8, node.label, "Message") or
+                std.mem.eql(u8, node.label, "Observation") or
+                std.mem.eql(u8, node.label, "ToolCall");
+            const is_claim_node = isSlotMemoryLabel(node.label) or
+                std.mem.eql(u8, node.label, "Assertion") or
+                std.mem.eql(u8, node.label, "Hypothesis") or
+                std.mem.eql(u8, node.label, "CausalRule");
+            const title_raw = if (std.mem.eql(u8, node.label, "Entity"))
+                (optionalStringField(&props, "canonicalName") orelse first_line_raw)
+            else if (std.mem.eql(u8, node.label, "Core"))
+                (optionalStringField(&props, "blockKey") orelse first_line_raw)
+            else if (std.mem.eql(u8, node.label, "Summary"))
+                (optionalStringField(&props, "title") orelse first_line_raw)
+            else if (is_raw_turn or is_claim_node)
+                first_line_raw
+            else
+                (optionalStringField(&props, "title") orelse
+                    optionalStringField(&props, "canonicalName") orelse
+                    optionalStringField(&props, "blockKey") orelse
+                    first_line_raw);
+            const clamped_title = if (title_raw.len > 120) title_raw[0..utf8SafePrefixLen(title_raw, 120)] else title_raw;
+            const subtitle_raw = if (is_del)
                 "tombstone (deleted)"
+            else if (std.mem.eql(u8, node.label, "Entity"))
+                (optionalStringField(&props, "entityType") orelse "entity")
+            else if (std.mem.eql(u8, node.label, "Core"))
+                first_line_raw
+            else if (std.mem.eql(u8, node.label, "Summary"))
+                first_line_raw
+            else if (slot_key) |sk|
+                sk
+            else if (abstract_pat) |ap|
+                ap
             else if (std.mem.eql(u8, state_str orelse "", "superseded"))
                 "superseded belief"
             else if (std.mem.eql(u8, state_str orelse "", "falsified"))
@@ -10063,10 +10090,13 @@ pub const Runtime = struct {
                 rk
             else if (role) |r|
                 r
+            else if (session_id) |sid|
+                sid
             else if (state_str) |st|
                 st
             else
                 node.label;
+            const subtitle = if (subtitle_raw.len > 96) subtitle_raw[0..utf8SafePrefixLen(subtitle_raw, 96)] else subtitle_raw;
 
             const layer = if (std.mem.eql(u8, node.label, "Mechanism") or
                 std.mem.eql(u8, node.label, "Hypothesis") or
@@ -10206,11 +10236,12 @@ pub const Runtime = struct {
             if (label_filter) |lf| {
                 if (lf.len > 0 and !std.mem.eql(u8, node.label, lf)) continue;
             } else {
-                // In default overview, skip low-level chunks & internal job/event nodes so canvas stays high-signal.
+                // In default overview, skip low-level chunks & internal job/event/retrieval telemetry nodes so canvas stays high-signal.
                 if (std.mem.eql(u8, node.label, "Chunk") or
                     std.mem.eql(u8, node.label, "Job") or
                     std.mem.eql(u8, node.label, "Turn") or
                     std.mem.eql(u8, node.label, "AuditEvent") or
+                    std.mem.eql(u8, node.label, "Retrieval") or
                     std.mem.eql(u8, node.label, "RetrievalEvent") or
                     std.mem.eql(u8, node.label, "Feedback"))
                 {
@@ -13101,12 +13132,14 @@ pub const Runtime = struct {
         };
         const include_deleted = boolField(params, "includeDeleted") orelse false;
 
-        const NeighborNode = struct {
+            const NeighborNode = struct {
             qid: []const u8,
             label: []const u8,
             title: []const u8,
+            subtitle: []const u8,
             text: []const u8,
             state: ?[]const u8 = null,
+            slotKey: ?[]const u8 = null,
             createdAt: ?[]const u8 = null,
             validFrom: ?[]const u8 = null,
             validTo: ?[]const u8 = null,
@@ -13156,17 +13189,44 @@ pub const Runtime = struct {
                 optionalStringField(&props, "summary") orelse
                 optionalStringField(&props, "canonicalName") orelse
                 nqid;
-            const title_raw = optionalStringField(&props, "title") orelse
-                optionalStringField(&props, "canonicalName") orelse
-                optionalStringField(&props, "slotKey") orelse
-                optionalStringField(&props, "blockKey") orelse
-                body;
+            const first_line = blk: {
+                const nl = std.mem.indexOfAny(u8, body, "\r\n") orelse body.len;
+                const trimmed = std.mem.trim(u8, body[0..nl], " \t-*#>");
+                break :blk if (trimmed.len > 0) trimmed else body;
+            };
+            const is_turn_or_claim = std.mem.eql(u8, node.label, "Message") or
+                std.mem.eql(u8, node.label, "Observation") or
+                std.mem.eql(u8, node.label, "ToolCall") or
+                isSlotMemoryLabel(node.label) or
+                std.mem.eql(u8, node.label, "Assertion") or
+                std.mem.eql(u8, node.label, "Hypothesis") or
+                std.mem.eql(u8, node.label, "CausalRule");
+            const title_raw = if (std.mem.eql(u8, node.label, "Entity"))
+                (optionalStringField(&props, "canonicalName") orelse first_line)
+            else if (std.mem.eql(u8, node.label, "Core"))
+                (optionalStringField(&props, "blockKey") orelse first_line)
+            else if (std.mem.eql(u8, node.label, "Summary"))
+                (optionalStringField(&props, "title") orelse first_line)
+            else if (is_turn_or_claim)
+                first_line
+            else
+                (optionalStringField(&props, "title") orelse
+                    optionalStringField(&props, "canonicalName") orelse
+                    optionalStringField(&props, "blockKey") orelse
+                    first_line);
+            const sub_raw = optionalStringField(&props, "slotKey") orelse
+                optionalStringField(&props, "entityType") orelse
+                optionalStringField(&props, "role") orelse
+                optionalStringField(&props, "state") orelse
+                node.label;
             try nodes_out.append(arena, .{
                 .qid = nqid,
                 .label = node.label,
-                .title = if (title_raw.len > 84) title_raw[0..utf8SafePrefixLen(title_raw, 84)] else title_raw,
+                .title = if (title_raw.len > 120) title_raw[0..utf8SafePrefixLen(title_raw, 120)] else title_raw,
+                .subtitle = if (sub_raw.len > 96) sub_raw[0..utf8SafePrefixLen(sub_raw, 96)] else sub_raw,
                 .text = if (body.len > 360) body[0..utf8SafePrefixLen(body, 360)] else body,
                 .state = optionalStringField(&props, "state"),
+                .slotKey = optionalStringField(&props, "slotKey"),
                 .createdAt = optionalStringField(&props, "createdAt"),
                 .validFrom = optionalStringField(&props, "validFrom"),
                 .validTo = optionalStringField(&props, "validTo"),

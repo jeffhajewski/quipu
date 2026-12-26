@@ -960,16 +960,59 @@
     position: absolute;
     right: 12px;
     bottom: 12px;
-    width: 184px;
-    height: 118px;
+    width: 196px;
+    height: 126px;
     background: var(--bg-glass);
     backdrop-filter: blur(8px);
     border: 1px solid var(--line);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-float);
     overflow: hidden;
+    cursor: pointer;
   }
   #minimapCanvas { width: 100%; height: 100%; display: block; }
+
+  .seg-toggle {
+    display: inline-flex;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 4px;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  .seg-btn:hover { color: var(--ink-primary); }
+  .seg-btn.active {
+    background: var(--bg-panel);
+    color: var(--accent);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .graph-hover-card {
+    position: absolute;
+    z-index: 30;
+    max-width: 340px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-float);
+    pointer-events: none;
+    display: none;
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--ink-primary);
+  }
 
   /* ═════════════════════════════════════════════════════════════
      WORKSPACE 4 & 5: INTERACT & OBSERVABILITY
@@ -1378,35 +1421,50 @@
     <section id="ws-graph" class="workspace">
       <div class="graph-stage-wrap" id="canvasStage">
         <canvas id="graphCanvas"></canvas>
+        <div id="graphHoverCard" class="graph-hover-card"></div>
 
         <div class="graph-hud-top">
           <div class="hud-card">
-            <select id="graphLayoutSelect" class="select" style="width:152px;height:27px;font-size:11.5px">
-              <option value="layered">Layered Architecture</option>
-              <option value="force">Force Topology</option>
+            <div class="seg-toggle" role="group" aria-label="Node Render Style">
+              <button type="button" class="seg-btn active" data-gstyle="cards" title="Readable 2-line architectural memory cards">Cards</button>
+              <button type="button" class="seg-btn" data-gstyle="orbs" title="Compact constellation orbs with collision-free pill labels">Orbs</button>
+            </div>
+            <select id="graphLayoutSelect" class="select" style="width:158px;height:27px;font-size:11.5px">
+              <option value="force" selected>Force Topology</option>
+              <option value="layered">Layered Swimlanes</option>
               <option value="radial">Radial Focus</option>
             </select>
-            <input id="graphSearchInput" class="input" type="text" placeholder="Highlight node..." style="width:165px;height:27px;font-size:11.5px" />
+            <input id="graphSearchInput" class="input" type="text" placeholder="Search &amp; highlight..." style="width:162px;height:27px;font-size:11.5px" />
             <select id="graphEdgeFilter" class="select" style="width:144px;height:27px;font-size:11.5px" title="Filter edge relationship types">
               <option value="">All Edge Types</option>
               <option value="provenance">Provenance Only</option>
               <option value="SUPERSEDES">SUPERSEDES Only</option>
               <option value="MENTIONS">MENTIONS (Entities)</option>
             </select>
-            <select id="graphHopsSelect" class="select" style="width:86px;height:27px;font-size:11.5px">
+            <select id="graphHopsSelect" class="select" style="width:82px;height:27px;font-size:11.5px">
               <option value="1">1 Hop</option>
               <option value="2" selected>2 Hops</option>
               <option value="3">3 Hops</option>
             </select>
-            <button id="btnResetGraph" class="btn btn-sm">Reset</button>
           </div>
 
           <div class="hud-card">
             <span id="graphQueryOverlayBadge" style="display:none" class="pill pill-core mono"></span>
+            <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink-secondary);cursor:pointer;padding:0 4px" title="Include raw conversation turns and tool observations on canvas">
+              <input id="chkGraphRawTurns" type="checkbox" />
+              <span>Raw Turns</span>
+            </label>
             <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink-secondary);cursor:pointer;padding:0 4px">
               <input id="chkGraphDeleted" type="checkbox" />
               <span>Tombstones</span>
             </label>
+            <div style="display:inline-flex;align-items:center;gap:3px;border-left:1px solid var(--line);padding-left:6px">
+              <button id="btnZoomOut" class="btn btn-xs" type="button" title="Zoom Out (-)">&minus;</button>
+              <span id="graphZoomReadout" class="mono" style="font-size:11px;min-width:40px;text-align:center;color:var(--ink-secondary)">80%</span>
+              <button id="btnZoomIn" class="btn btn-xs" type="button" title="Zoom In (+)">+</button>
+              <button id="btnFitGraph" class="btn btn-xs" type="button" title="Fit Entire Graph in View (F)">Fit</button>
+              <button id="btnResetGraph" class="btn btn-xs" type="button" title="Reset filters and re-center readable view">Reset</button>
+            </div>
           </div>
         </div>
 
@@ -1888,21 +1946,29 @@
 
     // Workspace 3: Graph + Timeline Scrubber
     snapshot: null,
-    graphLayout: "layered",
+    graphInitialized: false,
+    graphNodeStyle: "cards",
+    graphLayout: "force",
+    graphIncludeRawTurns: false,
     graphNodes: new Map(),
     graphEdges: [],
+    graphSwimlanes: [],
+    graphSimAlpha: 0,
+    graphAnimRunning: false,
     focusQid: "",
     activeLabelFilter: "",
     edgeTypeFilter: "",
     selectedGraphQid: "",
     hoveredGraphQid: "",
     queryOverlayQids: new Set(),
+    pendingOverlayFocus: false,
     livePulseQids: new Map(),
     timelineTimestamps: [],
     timelineCutoffIso: "",
     timelineTimer: null,
-    camera: { x: 0, y: 0, zoom: 0.92 },
+    camera: { x: 0, y: 0, zoom: 0.82, targetX: 0, targetY: 0, targetZoom: 0.82, animating: false },
     draggingNode: null,
+    dragMoved: false,
     panning: false,
     panStart: { x: 0, y: 0, camX: 0, camY: 0 },
 
@@ -2043,7 +2109,9 @@
       renderQaInspector();
     } else if (ws === "graph") {
       resizeCanvas();
-      loadGraphSnapshot(true);
+      const preserve = state.graphInitialized && !state.pendingOverlayFocus;
+      state.graphInitialized = true;
+      loadGraphSnapshot(preserve);
     } else if (ws === "interact") {
       syncInteractScopeInputs();
       loadCoreBlock();
@@ -2225,12 +2293,13 @@
     if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   }
 
-  $("globalScopeSelect").addEventListener("change", (e) => {
+    $("globalScopeSelect").addEventListener("change", (e) => {
     if (!e.target.value) state.activeScope = { tenantId: "", userId: "", agentId: "", projectId: "" };
     else { try { state.activeScope = JSON.parse(e.target.value); } catch {} }
     state.catalogOffset = 0;
     state.focusQid = "";
     state.activeTranscriptSessionId = "";
+    state.graphInitialized = false;
     refreshGlobalHeader().catch(() => {});
     switchWorkspace(state.activeWorkspace);
   });
@@ -2936,9 +3005,22 @@
       el.addEventListener("click", () => {
         const nextQid = el.dataset.jumpQid;
         if (state.activeWorkspace === "graph") {
+          const prevSel = state.selectedGraphQid;
           state.selectedGraphQid = nextQid;
           inspectMemoryNode(nextQid, "graphInspectorBody", "graphNodeActions");
-          requestAnimationFrame(drawGraph);
+          const targetNode = state.graphNodes.get(nextQid);
+          if (targetNode) {
+            state.camera.targetX = targetNode.x;
+            state.camera.targetY = targetNode.y;
+            state.camera.targetZoom = Math.max(state.camera.zoom, 0.82);
+            state.camera.animating = true;
+            scheduleGraphRender();
+          } else if (prevSel && state.graphNodes.has(prevSel)) {
+            expandGraphNeighbors(prevSel);
+          } else {
+            state.focusQid = nextQid;
+            loadGraphSnapshot(false);
+          }
         } else {
           state.selectedMemoryQid = nextQid;
           inspectMemoryNode(nextQid, targetBodyId, targetActionsId);
@@ -3463,11 +3545,23 @@
         const t = state.qaTurns[Number(btn.dataset.projectGraph)];
         if (!t || !t.result) return;
         const qids = new Set();
+        let hasRawEvidence = false;
         (t.result.items || []).forEach((it) => {
           qids.add(it.qid);
-          (it.evidence || []).forEach((ev) => { if (ev.qid) qids.add(ev.qid); });
+          if ((it.qid || "").startsWith("q_msg_") || (it.qid || "").startsWith("q_obs_")) hasRawEvidence = true;
+          (it.evidence || []).forEach((ev) => {
+            if (ev.qid) {
+              qids.add(ev.qid);
+              if (ev.qid.startsWith("q_msg_") || ev.qid.startsWith("q_obs_")) hasRawEvidence = true;
+            }
+          });
         });
+        if (hasRawEvidence) {
+          state.graphIncludeRawTurns = true;
+          $("chkGraphRawTurns").checked = true;
+        }
         state.queryOverlayQids = qids;
+        state.pendingOverlayFocus = true;
         switchWorkspace("graph");
         updateGraphOverlayBadge(`Q&A Subgraph (${qids.size} nodes)`);
       });
@@ -3705,25 +3799,168 @@
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // WORKSPACE 3: SMARTER GRAPH CANVAS + TIMELINE SCRUBBER
+  // WORKSPACE 3: ARCHITECTURAL MEMORY GRAPH + TIMELINE SCRUBBER
   // ═══════════════════════════════════════════════════════════════
   const canvas = $("graphCanvas");
   const ctx = canvas.getContext("2d");
   const miniCanvas = $("minimapCanvas");
   const miniCtx = miniCanvas.getContext("2d");
+  const hoverCardEl = $("graphHoverCard");
+
+  const GRAPH_CARD_W = 248;
+  const GRAPH_CARD_H = 86;
+  const RAW_TURN_LABELS = new Set(["Message", "Observation", "ToolCall"]);
 
   function themeForGraphNode(n) {
-    if (n.deleted) return { fill: "#FEEBEB", stroke: "#C53030", darkFill: "#3B181E" };
-    if (n.label === "Core") return { fill: "#DBEAFE", stroke: "#2563EB", darkFill: "#172A46" };
-    if (n.label === "Entity") return { fill: "#CCFBF1", stroke: "#0F766E", darkFill: "#123234" };
+    if (n.deleted) {
+      return {
+        fill: "#FFF5F5", darkFill: "#2A1519",
+        badgeBg: "#FED7D7", darkBadgeBg: "#4A1D24",
+        badgeInk: "#9B2C2C", darkBadgeInk: "#FCA5A5",
+        stroke: "#C53030", tag: "DELETED",
+      };
+    }
+    if (n.label === "Core") {
+      return {
+        fill: "#F5F9FF", darkFill: "#132238",
+        badgeBg: "#DBEAFE", darkBadgeBg: "#1E3A5F",
+        badgeInk: "#1D4ED8", darkBadgeInk: "#93C5FD",
+        stroke: "#2563EB", tag: "CORE",
+      };
+    }
+    if (n.label === "Entity") {
+      return {
+        fill: "#F2FDFB", darkFill: "#11292B",
+        badgeBg: "#CCFBF1", darkBadgeBg: "#154544",
+        badgeInk: "#0F766E", darkBadgeInk: "#5EEAD4",
+        stroke: "#0F766E", tag: "ENTITY",
+      };
+    }
     if (["Fact", "Preference", "Procedure", "Assertion"].includes(n.label)) {
-      return { fill: "#DCFCE7", stroke: "#1E7E55", darkFill: "#133126" };
+      const shortMap = { Fact: "FACT", Preference: "PREF", Procedure: "PROC", Assertion: "CLAIM" };
+      const isSup = n.state === "superseded";
+      return {
+        fill: isSup ? "#FAFBFD" : "#F4FBF7",
+        darkFill: isSup ? "#171E28" : "#112820",
+        badgeBg: isSup ? "#E2E8F0" : "#DCFCE7",
+        darkBadgeBg: isSup ? "#273244" : "#164430",
+        badgeInk: isSup ? "#475569" : "#166534",
+        darkBadgeInk: isSup ? "#94A3B8" : "#86EFAC",
+        stroke: isSup ? "#94A3B8" : "#1E7E55",
+        tag: shortMap[n.label] || "FACT",
+      };
     }
     if (["Pattern", "Mechanism", "Hypothesis", "CausalRule"].includes(n.label)) {
-      return { fill: "#FEF3C7", stroke: "#B4690E", darkFill: "#362712" };
+      const shortMap = { Pattern: "PATTERN", Mechanism: "INSIGHT", Hypothesis: "HYPOTHESIS", CausalRule: "RULE" };
+      return {
+        fill: "#FFFBEB", darkFill: "#2B2011",
+        badgeBg: "#FEF3C7", darkBadgeBg: "#493414",
+        badgeInk: "#B45309", darkBadgeInk: "#FCD34D",
+        stroke: "#D97706", tag: shortMap[n.label] || "RULE",
+      };
     }
-    if (n.label === "Summary") return { fill: "#E0E7FF", stroke: "#4338CA", darkFill: "#1E2246" };
-    return { fill: "#EFF4FA", stroke: "#64748B", darkFill: "#1E293B" };
+    if (n.label === "Summary") {
+      return {
+        fill: "#F6F7FF", darkFill: "#191D38",
+        badgeBg: "#E0E7FF", darkBadgeBg: "#282E5C",
+        badgeInk: "#3730A3", darkBadgeInk: "#A5B4FC",
+        stroke: "#4F46E5", tag: "SUMMARY",
+      };
+    }
+    if (n.label === "Session") {
+      return {
+        fill: "#F8FAFC", darkFill: "#17202C",
+        badgeBg: "#E2E8F0", darkBadgeBg: "#283548",
+        badgeInk: "#334155", darkBadgeInk: "#CBD5E1",
+        stroke: "#475569", tag: "SESSION",
+      };
+    }
+    return {
+      fill: "#FFFFFF", darkFill: "#161E29",
+      badgeBg: "#EDF2F7", darkBadgeBg: "#253041",
+      badgeInk: "#4A5568", darkBadgeInk: "#94A3B8",
+      stroke: "#64748B", tag: n.role ? n.role.toUpperCase() : "TURN",
+    };
+  }
+
+  function orbRadius(n) {
+    const degBoost = Math.min(8, Math.sqrt(n.degree || 0) * 1.8);
+    if (n.label === "Core" || n.label === "Entity") return 18 + degBoost;
+    if (["CausalRule", "Mechanism", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
+    return 12.5 + degBoost * 0.6;
+  }
+
+  function roundRectPath(g, x, y, w, h, r) {
+    const cr = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + cr, y);
+    g.lineTo(x + w - cr, y);
+    g.quadraticCurveTo(x + w, y, x + w, y + cr);
+    g.lineTo(x + w, y + h - cr);
+    g.quadraticCurveTo(x + w, y + h, x + w - cr, y + h);
+    g.lineTo(x + cr, y + h);
+    g.quadraticCurveTo(x, y + h, x, y + h - cr);
+    g.lineTo(x, y + cr);
+    g.quadraticCurveTo(x, y, x + cr, y);
+    g.closePath();
+  }
+
+  function truncateCanvasText(g, str, maxWidth) {
+    const clean = String(str || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (g.measureText(clean).width <= maxWidth) return clean;
+    let lo = 0;
+    let hi = clean.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (g.measureText(clean.slice(0, mid) + "...").width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return clean.slice(0, Math.max(1, lo)).trimEnd() + "...";
+  }
+
+  function wrapCanvasTwoLines(g, str, maxWidth) {
+    const clean = String(str || "").replace(/\s+/g, " ").trim();
+    if (!clean) return [""];
+    if (g.measureText(clean).width <= maxWidth) return [clean];
+    const words = clean.split(" ");
+    let line1 = "";
+    let idx = 0;
+    while (idx < words.length) {
+      const candidate = line1 ? `${line1} ${words[idx]}` : words[idx];
+      if (g.measureText(candidate).width <= maxWidth) {
+        line1 = candidate;
+        idx += 1;
+      } else {
+        if (!line1) {
+          line1 = truncateCanvasText(g, words[idx], maxWidth);
+          idx += 1;
+        }
+        break;
+      }
+    }
+    const rest = words.slice(idx).join(" ");
+    if (!rest) return [line1];
+    return [line1, truncateCanvasText(g, rest, maxWidth)];
+  }
+
+  function cleanDisplayTitle(n) {
+    const raw = (n.title || n.text || n.qid || "").replace(/\s+/g, " ").trim();
+    return raw || n.qid;
+  }
+
+  function cleanDisplaySubtitle(n) {
+    const parts = [];
+    if (n.slotKey) {
+      const shortSlot = n.slotKey.replace(/^(?:fact|preference|procedure)\./, "");
+      parts.push(shortSlot);
+    } else if (n.subtitle && n.subtitle !== n.title && n.subtitle !== n.label) {
+      parts.push(n.subtitle);
+    }
+    if (n.projectId) parts.push(n.projectId);
+    else if (n.userId) parts.push(`@${n.userId}`);
+    if (!parts.length) parts.push(n.qid);
+    return parts.join(" · ");
   }
 
   function resizeCanvas() {
@@ -3745,9 +3982,59 @@
   window.addEventListener("resize", () => {
     if (state.activeWorkspace === "graph") {
       resizeCanvas();
-      requestAnimationFrame(drawGraph);
+      scheduleGraphRender();
     }
   });
+
+  function updateZoomReadout() {
+    const el = $("graphZoomReadout");
+    if (el) el.textContent = `${Math.round(state.camera.zoom * 100)}%`;
+  }
+
+  function scheduleGraphRender() {
+    if (state.graphAnimRunning) return;
+    state.graphAnimRunning = true;
+    requestAnimationFrame(graphAnimationTick);
+  }
+
+  function graphAnimationTick(now) {
+    state.graphAnimRunning = false;
+    if (state.activeWorkspace !== "graph") return;
+
+    let keepGoing = false;
+    if (state.graphLayout === "force" && state.graphSimAlpha > 0.004) {
+      stepForcePhysics();
+      keepGoing = true;
+    }
+
+    const cam = state.camera;
+    if (cam.animating) {
+      cam.x += (cam.targetX - cam.x) * 0.22;
+      cam.y += (cam.targetY - cam.y) * 0.22;
+      cam.zoom += (cam.targetZoom - cam.zoom) * 0.22;
+      if (
+        Math.abs(cam.targetX - cam.x) < 0.35 &&
+        Math.abs(cam.targetY - cam.y) < 0.35 &&
+        Math.abs(cam.targetZoom - cam.zoom) < 0.002
+      ) {
+        cam.x = cam.targetX;
+        cam.y = cam.targetY;
+        cam.zoom = cam.targetZoom;
+        cam.animating = false;
+      } else {
+        keepGoing = true;
+      }
+      updateZoomReadout();
+    }
+
+    // Keep animating gently when an active edge has signal pulses flowing
+    if (state.selectedGraphQid || state.hoveredGraphQid || state.queryOverlayQids.size > 0) {
+      keepGoing = true;
+    }
+
+    drawGraph(now || performance.now());
+    if (keepGoing) scheduleGraphRender();
+  }
 
   function updateGraphOverlayBadge(text) {
     const b = $("graphQueryOverlayBadge");
@@ -3761,7 +4048,7 @@
       b.onclick = () => {
         state.queryOverlayQids.clear();
         updateGraphOverlayBadge("");
-        requestAnimationFrame(drawGraph);
+        scheduleGraphRender();
       };
     }
   }
@@ -3772,14 +4059,14 @@
       focusQid: state.focusQid,
       hops: $("graphHopsSelect").value,
       includeDeleted: $("chkGraphDeleted").checked ? "true" : "",
-      limit: 190,
+      limit: 240,
     });
     const snap = await api("/api/snapshot?" + qs);
     state.snapshot = snap;
     renderGraphLegend(snap.labelCounts || []);
     hydrateGraphLayout(snap.nodes || [], snap.edges || [], preserveCamera);
     rebuildTimelineTimestamps();
-    if (state.selectedGraphQid) {
+    if (state.selectedGraphQid && state.graphNodes.has(state.selectedGraphQid)) {
       inspectMemoryNode(state.selectedGraphQid, "graphInspectorBody", "graphNodeActions");
     }
   }
@@ -3790,14 +4077,18 @@
       const res = await api(`/api/neighbors?qid=${encodeURIComponent(centerQid)}&includeDeleted=${$("chkGraphDeleted").checked}`);
       let added = 0;
       const fresh = (res.nodes || []).filter((n) => !state.graphNodes.has(n.qid));
+      const stepDist = state.graphNodeStyle === "cards" ? 290 : 155;
+      const ringRadius = Math.max(stepDist, (fresh.length * (state.graphNodeStyle === "cards" ? 270 : 110)) / (Math.PI * 2));
       fresh.forEach((n, idx) => {
-        const angle = (idx / Math.max(1, fresh.length)) * Math.PI * 2;
-        const rad = 115 + (idx % 3) * 28;
+        const angle = (idx / Math.max(1, fresh.length)) * Math.PI * 2 - Math.PI / 2;
         state.graphNodes.set(n.qid, {
           ...n,
-          x: center.x + Math.cos(angle) * rad,
-          y: center.y + Math.sin(angle) * rad,
-          r: n.label === "Entity" || n.label === "Core" ? 17 : 13,
+          x: center.x + Math.cos(angle) * ringRadius,
+          y: center.y + Math.sin(angle) * ringRadius,
+          vx: 0,
+          vy: 0,
+          degree: 1,
+          expandedManual: true,
         });
         added += 1;
       });
@@ -3809,12 +4100,27 @@
           state.graphEdges.push(e);
         }
       });
+      recomputeNodeDegrees();
+      if (state.graphLayout === "force" && added > 0) {
+        center.pinned = true;
+        state.graphSimAlpha = 0.45;
+      }
       rebuildTimelineTimestamps();
-      requestAnimationFrame(drawGraph);
+      scheduleGraphRender();
       toast(added > 0 ? `Expanded +${added} connected neighbor${added === 1 ? "" : "s"}` : "All immediate neighbors are already on canvas");
     } catch (err) {
       toast(err.message, true);
     }
+  }
+
+  function recomputeNodeDegrees() {
+    state.graphNodes.forEach((n) => { n.degree = 0; });
+    state.graphEdges.forEach((e) => {
+      const a = state.graphNodes.get(e.from);
+      const b = state.graphNodes.get(e.to);
+      if (a) a.degree = (a.degree || 0) + 1;
+      if (b) b.degree = (b.degree || 0) + 1;
+    });
   }
 
   function rebuildTimelineTimestamps() {
@@ -3842,7 +4148,7 @@
       state.timelineCutoffIso = iso;
       $("graphTimeLabel").textContent = shortTime(iso);
     }
-    requestAnimationFrame(drawGraph);
+    scheduleGraphRender();
   });
 
   $("btnPlayTimeline").addEventListener("click", () => {
@@ -3876,8 +4182,8 @@
       html += `<button class="legend-chip active" id="btnClearGraphFocus">Focused: ${escapeHtml(state.focusQid)} &times;</button>`;
     }
     labelCounts
-      .filter((lc) => !["Chunk", "Turn", "Job", "Retrieval"].includes(lc.label))
-      .slice(0, 9)
+      .filter((lc) => !["Chunk", "Turn", "Job", "Retrieval", "RetrievalEvent", "AuditEvent", "Feedback"].includes(lc.label))
+      .slice(0, 10)
       .forEach((lc) => {
         const th = themeForGraphNode({ label: lc.label });
         const act = state.activeLabelFilter === lc.label ? " active" : "";
@@ -3888,97 +4194,347 @@
     if (cf) cf.addEventListener("click", () => { state.focusQid = ""; loadGraphSnapshot(false); });
     wrap.querySelectorAll("[data-glbl]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.activeLabelFilter = state.activeLabelFilter === btn.dataset.glbl ? "" : btn.dataset.glbl;
+        const nextLbl = state.activeLabelFilter === btn.dataset.glbl ? "" : btn.dataset.glbl;
+        state.activeLabelFilter = nextLbl;
+        if (RAW_TURN_LABELS.has(nextLbl)) {
+          state.graphIncludeRawTurns = true;
+          $("chkGraphRawTurns").checked = true;
+        }
         state.focusQid = "";
         loadGraphSnapshot(false);
       });
     });
   }
 
-  function hydrateGraphLayout(rawNodes, rawEdges, preserveCamera) {
-    state.graphNodes = new Map();
-    const layout = state.graphLayout;
+  function stepForcePhysics() {
+    const arr = [...state.graphNodes.values()];
+    const nLen = arr.length;
+    if (nLen <= 1) return;
+    const isCards = state.graphNodeStyle === "cards";
+    const alpha = state.graphSimAlpha;
+    const repulsion = isCards ? 58000 : 24000;
+    const idealLen = isCards ? 295 : 165;
+    const springK = 0.048;
 
-    if (layout === "layered") {
-      const tiers = { top: [], mid: [], bot: [] };
-      rawNodes.forEach((n) => {
-        if (["Core", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers.top.push(n);
-        else if (["Fact", "Preference", "Procedure", "Assertion", "Entity"].includes(n.label)) tiers.mid.push(n);
-        else tiers.bot.push(n);
-      });
-      const placeTier = (arr, yBase) => {
-        const cols = Math.max(1, Math.min(14, Math.ceil(Math.sqrt(arr.length * 2.2))));
-        arr.forEach((n, i) => {
-          const col = i % cols;
-          const row = Math.floor(i / cols);
-          const rowCount = Math.min(cols, arr.length - row * cols);
-          const x = (col - (rowCount - 1) / 2) * 130 + (row % 2 === 1 ? 32 : 0);
-          const y = yBase + row * 70;
-          state.graphNodes.set(n.qid, { ...n, x, y, r: n.label === "Core" || n.label === "Entity" ? 17 : 13 });
-        });
-      };
-      placeTier(tiers.top, -220);
-      placeTier(tiers.mid, -15);
-      placeTier(tiers.bot, 195);
-    } else if (layout === "radial") {
-      const centerQid = state.focusQid || state.selectedGraphQid || (rawNodes[0] && rawNodes[0].qid);
-      let ringIdx = 0;
-      rawNodes.forEach((n) => {
-        if (n.qid === centerQid) {
-          state.graphNodes.set(n.qid, { ...n, x: 0, y: 0, r: 20 });
-        } else {
-          const hop = Math.max(1, n.hop || ((ringIdx % 3) + 1));
-          const radius = hop * 155 + (ringIdx % 5) * 14;
-          const angle = (ringIdx / Math.max(1, rawNodes.length - 1)) * Math.PI * 2;
-          ringIdx += 1;
-          state.graphNodes.set(n.qid, { ...n, x: Math.cos(angle) * radius, y: Math.sin(angle) * radius, r: 13 });
+    for (let i = 0; i < nLen; i++) {
+      const a = arr[i];
+      for (let j = i + 1; j < nLen; j++) {
+        const b = arr[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+          dx = (i % 2 === 0 ? 1 : -1) * 5;
+          dy = (j % 2 === 0 ? 1 : -1) * 5;
         }
-      });
-    } else {
-      rawNodes.forEach((n, idx) => {
-        const angle = idx * 2.39996;
-        const rad = 36 * Math.sqrt(idx + 1);
-        state.graphNodes.set(n.qid, {
-          ...n, x: Math.cos(angle) * rad, y: Math.sin(angle) * rad, vx: 0, vy: 0,
-          r: n.label === "Entity" || n.label === "Core" ? 17 : 13,
-        });
-      });
-      const arr = [...state.graphNodes.values()];
-      for (let step = 0; step < 85; step++) {
-        for (let i = 0; i < arr.length; i++) {
-          for (let j = i + 1; j < arr.length; j++) {
-            const dx = arr[j].x - arr[i].x;
-            const dy = arr[j].y - arr[i].y;
-            const d2 = Math.max(120, dx * dx + dy * dy);
-            const f = 3400 / d2;
-            const fx = (dx / Math.sqrt(d2)) * f;
-            const fy = (dy / Math.sqrt(d2)) * f;
-            arr[i].vx -= fx; arr[i].vy -= fy;
-            arr[j].vx += fx; arr[j].vy += fy;
-          }
-        }
-        rawEdges.forEach((e) => {
-          const a = state.graphNodes.get(e.from);
-          const b = state.graphNodes.get(e.to);
-          if (!a || !b) return;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const dist = Math.max(1, Math.hypot(dx, dy));
-          const pull = (dist - 112) * 0.03;
-          a.vx += (dx / dist) * pull; a.vy += (dy / dist) * pull;
-          b.vx -= (dx / dist) * pull; b.vy -= (dy / dist) * pull;
-        });
-        arr.forEach((n) => {
-          n.vx = (n.vx - n.x * 0.006) * 0.78;
-          n.vy = (n.vy - n.y * 0.006) * 0.78;
-          n.x += n.vx; n.y += n.vy;
-        });
+        const effDx = isCards ? dx * 0.70 : dx;
+        const d2 = effDx * effDx + dy * dy + 120;
+        const dist = Math.sqrt(d2);
+        const f = (repulsion / d2) * alpha;
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        if (!a.pinned) { a.vx -= fx; a.vy -= fy; }
+        if (!b.pinned) { b.vx += fx; b.vy += fy; }
       }
     }
 
+    state.graphEdges.forEach((e) => {
+      const a = state.graphNodes.get(e.from);
+      const b = state.graphNodes.get(e.to);
+      if (!a || !b || a === b) return;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      const degStretch = Math.min(110, ((a.degree || 1) + (b.degree || 1)) * 6);
+      const pull = (dist - (idealLen + degStretch)) * springK * alpha;
+      const fx = (dx / dist) * pull;
+      const fy = (dy / dist) * pull;
+      if (!a.pinned) { a.vx += fx; a.vy += fy; }
+      if (!b.pinned) { b.vx -= fx; b.vy -= fy; }
+    });
+
+    // Hard Bounding-Box / Orb Overlap Prevention so cards NEVER collide!
+    const minW = isCards ? GRAPH_CARD_W + 38 : 112;
+    const minH = isCards ? GRAPH_CARD_H + 30 : 76;
+    for (let i = 0; i < nLen; i++) {
+      const a = arr[i];
+      for (let j = i + 1; j < nLen; j++) {
+        const b = arr[j];
+        const ox = minW - Math.abs(b.x - a.x);
+        const oy = minH - Math.abs(b.y - a.y);
+        if (ox > 0 && oy > 0) {
+          if (ox < oy) {
+            const push = (ox * 0.42) * (b.x >= a.x ? 1 : -1);
+            if (!a.pinned) a.x -= push;
+            if (!b.pinned) b.x += push;
+          } else {
+            const push = (oy * 0.42) * (b.y >= a.y ? 1 : -1);
+            if (!a.pinned) a.y -= push;
+            if (!b.pinned) b.y += push;
+          }
+        }
+      }
+    }
+
+    for (const n of arr) {
+      if (n.pinned) continue;
+      n.vx = (n.vx - n.x * 0.0028 * alpha) * 0.76;
+      n.vy = (n.vy - n.y * 0.0028 * alpha) * 0.76;
+      n.x += Math.max(-28, Math.min(28, n.vx));
+      n.y += Math.max(-28, Math.min(28, n.vy));
+    }
+    state.graphSimAlpha *= 0.965;
+  }
+
+  function getGraphBounds(subsetQids = null) {
+    const nodes = [];
+    state.graphNodes.forEach((n) => {
+      if (!subsetQids || subsetQids.has(n.qid)) nodes.push(n);
+    });
+    if (!nodes.length) return { minX: -200, maxX: 200, minY: -150, maxY: 150 };
+    const padX = state.graphNodeStyle === "cards" ? GRAPH_CARD_W / 2 + 36 : 64;
+    const padY = state.graphNodeStyle === "cards" ? GRAPH_CARD_H / 2 + 36 : 54;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    nodes.forEach((n) => {
+      if (n.x - padX < minX) minX = n.x - padX;
+      if (n.x + padX > maxX) maxX = n.x + padX;
+      if (n.y - padY < minY) minY = n.y - padY;
+      if (n.y + padY > maxY) maxY = n.y + padY;
+    });
+    return { minX, maxX, minY, maxY };
+  }
+
+  function frameGraphCamera({ fitAll = false, animate = true, subsetQids = null } = {}) {
+    const stage = $("canvasStage");
+    const w = (stage && stage.clientWidth) || 960;
+    const h = (stage && stage.clientHeight) || 640;
+    if (!state.graphNodes.size) {
+      state.camera.x = state.camera.targetX = 0;
+      state.camera.y = state.camera.targetY = 0;
+      state.camera.zoom = state.camera.targetZoom = 0.85;
+      updateZoomReadout();
+      return;
+    }
+
+    const b = getGraphBounds(subsetQids);
+    let cx = (b.minX + b.maxX) / 2;
+    let cy = (b.minY + b.maxY) / 2;
+    const spanX = Math.max(320, b.maxX - b.minX + 120);
+    const spanY = Math.max(260, b.maxY - b.minY + 140);
+    let zoom = Math.max(0.22, Math.min(1.12, Math.min(w / spanX, (h - 90) / spanY)));
+
+    // Keep initial view immediately legible (avoid tiny 3px text on 60-node stores);
+    // center on the highest-connectivity hub or focal node while Fit (F) zooms out fully!
+    const minReadableZoom = state.graphNodeStyle === "cards" ? 0.72 : 0.78;
+    if (!fitAll && !subsetQids && zoom < minReadableZoom) {
+      zoom = minReadableZoom;
+      const focusNode = (state.focusQid && state.graphNodes.get(state.focusQid)) ||
+        (state.selectedGraphQid && state.graphNodes.get(state.selectedGraphQid)) ||
+        [...state.graphNodes.values()].sort((a, bNode) => (bNode.degree || 0) - (a.degree || 0))[0];
+      if (focusNode) {
+        cx = focusNode.x * 0.65 + cx * 0.35;
+        cy = focusNode.y * 0.65 + cy * 0.35;
+      }
+    }
+
+    state.camera.targetX = cx;
+    state.camera.targetY = cy;
+    state.camera.targetZoom = zoom;
+    if (!animate) {
+      state.camera.x = cx;
+      state.camera.y = cy;
+      state.camera.zoom = zoom;
+      state.camera.animating = false;
+    } else {
+      state.camera.animating = true;
+    }
+    updateZoomReadout();
+    scheduleGraphRender();
+  }
+
+  function hydrateGraphLayout(rawNodes, rawEdges, preserveCamera) {
+    const prevPositions = new Map();
+    state.graphNodes.forEach((oldN, qid) => {
+      prevPositions.set(qid, { x: oldN.x, y: oldN.y, pinned: oldN.pinned, expandedManual: oldN.expandedManual });
+    });
+
+    const filteredNodes = rawNodes.filter((n) => {
+      if (state.focusQid && n.qid === state.focusQid) return true;
+      if (state.queryOverlayQids.has(n.qid)) return true;
+      if (state.activeLabelFilter) return true;
+      if (!state.graphIncludeRawTurns && RAW_TURN_LABELS.has(n.label)) return false;
+      return true;
+    });
+
+    state.graphNodes = new Map();
+    state.graphSwimlanes = [];
+    filteredNodes.forEach((n) => {
+      state.graphNodes.set(n.qid, { ...n, x: 0, y: 0, vx: 0, vy: 0, degree: 0, pinned: false });
+    });
+
     state.graphEdges = rawEdges.filter((e) => state.graphNodes.has(e.from) && state.graphNodes.has(e.to));
-    if (!preserveCamera) state.camera = { x: 0, y: 0, zoom: 0.92 };
-    requestAnimationFrame(drawGraph);
+    recomputeNodeDegrees();
+
+    const isCards = state.graphNodeStyle === "cards";
+    const layout = state.graphLayout;
+
+    if (layout === "layered") {
+      const tiers = [
+        {
+          title: "TIER 1 · WORKING MEMORY & ABSTRACTIONS (Core · Rules · Insights · Summaries)",
+          nodes: [],
+        },
+        {
+          title: "TIER 2 · ACTIVE BELIEFS & ENTITIES (Facts · Preferences · Claims · Entities)",
+          nodes: [],
+        },
+        {
+          title: "TIER 3 · EPISODIC SESSIONS & RAW EVIDENCE",
+          nodes: [],
+        },
+      ];
+      state.graphNodes.forEach((n) => {
+        if (["Core", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
+        else if (["Fact", "Preference", "Procedure", "Assertion", "Entity"].includes(n.label)) tiers[1].nodes.push(n);
+        else tiers[2].nodes.push(n);
+      });
+
+      const colGap = isCards ? GRAPH_CARD_W + 44 : 165;
+      const rowGap = isCards ? GRAPH_CARD_H + 42 : 108;
+      const tierGap = isCards ? 128 : 96;
+      let cursorY = 0;
+
+      tiers.forEach((tier) => {
+        if (!tier.nodes.length) return;
+        tier.nodes.sort((a, b) => (b.degree || 0) - (a.degree || 0));
+        const cols = Math.max(1, Math.min(isCards ? 7 : 10, Math.ceil(Math.sqrt(tier.nodes.length * 1.6))));
+        const rows = Math.ceil(tier.nodes.length / cols);
+        let minX = Infinity, maxX = -Infinity;
+
+        tier.nodes.forEach((n, i) => {
+          const col = i % cols;
+          const row = Math.floor(i / cols);
+          const rowCount = Math.min(cols, tier.nodes.length - row * cols);
+          n.x = (col - (rowCount - 1) / 2) * colGap;
+          n.y = cursorY + row * rowGap;
+          minX = Math.min(minX, n.x - (isCards ? GRAPH_CARD_W / 2 + 28 : 70));
+          maxX = Math.max(maxX, n.x + (isCards ? GRAPH_CARD_W / 2 + 28 : 70));
+        });
+
+        const topY = cursorY - (isCards ? GRAPH_CARD_H / 2 + 34 : 52);
+        const botY = cursorY + (rows - 1) * rowGap + (isCards ? GRAPH_CARD_H / 2 + 24 : 42);
+        state.graphSwimlanes.push({
+          title: tier.title,
+          x: minX,
+          y: topY,
+          w: Math.max(460, maxX - minX),
+          h: botY - topY,
+        });
+        cursorY = botY + tierGap;
+      });
+
+      // Re-center vertical stack around y = 0
+      if (state.graphSwimlanes.length) {
+        const totalMidY = (state.graphSwimlanes[0].y + (state.graphSwimlanes[state.graphSwimlanes.length - 1].y + state.graphSwimlanes[state.graphSwimlanes.length - 1].h)) / 2;
+        state.graphNodes.forEach((n) => { n.y -= totalMidY; });
+        state.graphSwimlanes.forEach((sl) => { sl.y -= totalMidY; });
+      }
+      state.graphSimAlpha = 0;
+    } else if (layout === "radial") {
+      const sortedByDeg = [...state.graphNodes.values()].sort((a, b) => (b.degree || 0) - (a.degree || 0));
+      const centerQid = (state.focusQid && state.graphNodes.has(state.focusQid) && state.focusQid) ||
+        (state.selectedGraphQid && state.graphNodes.has(state.selectedGraphQid) && state.selectedGraphQid) ||
+        (sortedByDeg[0] && sortedByDeg[0].qid);
+
+      // Compute shortest hop distance from centerQid over visible edges
+      const hopMap = new Map();
+      if (centerQid) {
+        hopMap.set(centerQid, 0);
+        const queue = [centerQid];
+        while (queue.length) {
+          const cur = queue.shift();
+          const d = hopMap.get(cur);
+          state.graphEdges.forEach((e) => {
+            const nb = e.from === cur ? e.to : (e.to === cur ? e.from : null);
+            if (nb && !hopMap.has(nb)) {
+              hopMap.set(nb, Math.min(3, d + 1));
+              queue.push(nb);
+            }
+          });
+        }
+      }
+
+      const rings = [[], [], [], []];
+      state.graphNodes.forEach((n) => {
+        const h = hopMap.has(n.qid) ? hopMap.get(n.qid) : 3;
+        rings[Math.min(3, h)].push(n);
+      });
+      if (rings[0][0]) {
+        rings[0][0].x = 0;
+        rings[0][0].y = 0;
+      }
+      const baseStep = isCards ? 315 : 190;
+      const arcPerNode = isCards ? GRAPH_CARD_W + 42 : 120;
+      let prevRadius = 0;
+      for (let r = 1; r <= 3; r++) {
+        const list = rings[r];
+        if (!list.length) continue;
+        const neededRadius = (list.length * arcPerNode) / (Math.PI * 2);
+        const radius = Math.max(prevRadius + baseStep, r * baseStep, neededRadius);
+        prevRadius = radius;
+        list.forEach((n, idx) => {
+          const angle = (idx / list.length) * Math.PI * 2 - Math.PI / 2;
+          n.x = Math.cos(angle) * radius;
+          n.y = Math.sin(angle) * radius;
+        });
+      }
+      state.graphSimAlpha = 0;
+    } else {
+      // Force Topology: cluster initially by projectId + label, then pre-settle 110 ticks synchronously!
+      const arr = [...state.graphNodes.values()];
+      arr.sort((a, b) =>
+        String(a.projectId || "").localeCompare(String(b.projectId || "")) ||
+        String(a.label || "").localeCompare(String(b.label || "")) ||
+        ((b.degree || 0) - (a.degree || 0))
+      );
+      const golden = Math.PI * (3 - Math.sqrt(5));
+      const scale = isCards ? 155 : 95;
+      let reusedCount = 0;
+      arr.forEach((n, i) => {
+        const prev = preserveCamera ? prevPositions.get(n.qid) : null;
+        if (prev) {
+          n.x = prev.x;
+          n.y = prev.y;
+          n.pinned = Boolean(prev.pinned);
+          reusedCount += 1;
+        } else {
+          const rad = scale * Math.sqrt(i + 1);
+          const theta = i * golden;
+          n.x = Math.cos(theta) * rad;
+          n.y = Math.sin(theta) * rad;
+        }
+        n.vx = 0;
+        n.vy = 0;
+      });
+
+      if (reusedCount < arr.length) {
+        state.graphSimAlpha = 1.0;
+        for (let tick = 0; tick < 115; tick++) {
+          stepForcePhysics();
+        }
+        state.graphSimAlpha = 0.16;
+      } else {
+        state.graphSimAlpha = 0;
+      }
+    }
+
+    if (state.pendingOverlayFocus && state.queryOverlayQids.size > 0) {
+      state.pendingOverlayFocus = false;
+      frameGraphCamera({ fitAll: true, animate: true, subsetQids: state.queryOverlayQids });
+    } else if (!preserveCamera) {
+      frameGraphCamera({ fitAll: false, animate: false });
+    } else {
+      scheduleGraphRender();
+    }
   }
 
   function worldToScreen(wx, wy, w, h) {
@@ -3986,6 +4542,23 @@
   }
   function screenToWorld(sx, sy, w, h) {
     return { x: (sx - w / 2) / state.camera.zoom + state.camera.x, y: (sy - h / 2) / state.camera.zoom + state.camera.y };
+  }
+
+  function clipPointToGraphNodeBoundary(node, fromX, fromY, pad = 2) {
+    const dx = fromX - node.x;
+    const dy = fromY - node.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.001) return { x: node.x, y: node.y };
+    if (state.graphNodeStyle === "orbs") {
+      const r = orbRadius(node) + pad;
+      return { x: node.x + (dx / dist) * r, y: node.y + (dy / dist) * r };
+    }
+    const hw = GRAPH_CARD_W / 2 + pad;
+    const hh = GRAPH_CARD_H / 2 + pad;
+    const sx = Math.abs(dx) > 0.0001 ? hw / Math.abs(dx) : Infinity;
+    const sy = Math.abs(dy) > 0.0001 ? hh / Math.abs(dy) : Infinity;
+    const t = Math.min(sx, sy);
+    return { x: node.x + dx * t, y: node.y + dy * t };
   }
 
   function nodeVisibleAtCutoff(n) {
@@ -4002,24 +4575,37 @@
     return e.edgeType === f;
   }
 
-  function drawGraph() {
+  function drawGraph(now = 0) {
     const stage = $("canvasStage");
     if (!stage || state.activeWorkspace !== "graph") return;
     const rect = stage.getBoundingClientRect();
     const w = rect.width;
     const h = rect.height;
     const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    const zoom = state.camera.zoom;
+    const isCards = state.graphNodeStyle === "cards";
+    const showFullCardText = isCards && zoom >= 0.54;
 
     ctx.clearRect(0, 0, w, h);
 
-    const step = 28 * state.camera.zoom;
-    if (step >= 12) {
-      ctx.fillStyle = isDark ? "rgba(151,169,190,0.10)" : "rgba(75,94,115,0.13)";
-      const offX = ((w / 2 - state.camera.x * state.camera.zoom) % step + step) % step;
-      const offY = ((h / 2 - state.camera.y * state.camera.zoom) % step + step) % step;
+    // 1. Screen-space blueprint dot grid
+    const step = 32 * zoom;
+    if (step >= 11) {
+      ctx.fillStyle = isDark ? "rgba(151,169,190,0.11)" : "rgba(75,94,115,0.13)";
+      const offX = ((w / 2 - state.camera.x * zoom) % step + step) % step;
+      const offY = ((h / 2 - state.camera.y * zoom) % step + step) % step;
       for (let gx = offX; gx < w; gx += step) {
-        for (let gy = offY; gy < h; gy += step) ctx.fillRect(gx, gy, 1.3, 1.3);
+        for (let gy = offY; gy < h; gy += step) ctx.fillRect(gx - 0.7, gy - 0.7, 1.4, 1.4);
       }
+    }
+
+    if (!state.graphNodes.size) {
+      ctx.font = '500 13px "Geist", -apple-system, sans-serif';
+      ctx.fillStyle = isDark ? "#94A3B8" : "#64748B";
+      ctx.textAlign = "center";
+      ctx.fillText("No memories match the active filter. Toggle 'Raw Turns' or click 'Reset'.", w / 2, h / 2);
+      drawMinimap(w, h, isDark);
+      return;
     }
 
     const searchTerm = $("graphSearchInput").value.trim().toLowerCase();
@@ -4035,117 +4621,400 @@
       });
     }
 
-    // Semantic edges + directional arrowheads
+    // Parallel edge counter for clean curve spreading
+    const pairCounts = new Map();
+    const pairSeen = new Map();
     state.graphEdges.forEach((e) => {
+      if (!edgeMatchesFilter(e)) return;
+      const k = e.from < e.to ? `${e.from}:${e.to}` : `${e.to}:${e.from}`;
+      pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
+    });
+
+    // 2. Enter World-Space Camera Transform
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-state.camera.x, -state.camera.y);
+
+    // Optional Layered Swimlane Backdrops
+    if (state.graphLayout === "layered" && state.graphSwimlanes.length) {
+      state.graphSwimlanes.forEach((sl) => {
+        roundRectPath(ctx, sl.x, sl.y, sl.w, sl.h, 16);
+        ctx.fillStyle = isDark ? "rgba(22, 30, 41, 0.48)" : "rgba(255, 255, 255, 0.52)";
+        ctx.fill();
+        ctx.lineWidth = 1 / zoom;
+        ctx.strokeStyle = isDark ? "rgba(148, 163, 184, 0.16)" : "rgba(100, 116, 139, 0.18)";
+        ctx.stroke();
+
+        ctx.font = '700 11px "Geist Mono", ui-monospace, monospace';
+        ctx.fillStyle = isDark ? "#94A3B8" : "#475569";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(sl.title, sl.x + 16, sl.y + 11);
+      });
+    }
+
+    // Optional Radial Blueprint Rings
+    if (state.graphLayout === "radial") {
+      const ringStep = isCards ? 315 : 190;
+      ctx.save();
+      ctx.strokeStyle = isDark ? "rgba(148,163,184,0.15)" : "rgba(100,116,139,0.16)";
+      ctx.lineWidth = 1 / zoom;
+      ctx.setLineDash([6 / zoom, 6 / zoom]);
+      for (let r = 1; r <= 3; r++) {
+        ctx.beginPath();
+        ctx.arc(0, 0, r * ringStep, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 3. Draw Curved Boundary-Clipped Bezier Edges
+    const pendingEdgeBadges = [];
+    state.graphEdges.forEach((e, eIdx) => {
       if (!edgeMatchesFilter(e)) return;
       const a = state.graphNodes.get(e.from);
       const b = state.graphNodes.get(e.to);
-      if (!a || !b) return;
+      if (!a || !b || a === b) return;
       if (!nodeVisibleAtCutoff(a) || !nodeVisibleAtCutoff(b)) return;
 
-      const pa = worldToScreen(a.x, a.y, w, h);
-      const pb = worldToScreen(b.x, b.y, w, h);
       const isActiveEdge = (activeQid && (e.from === activeQid || e.to === activeQid)) ||
         (hasOverlay && state.queryOverlayQids.has(e.from) && state.queryOverlayQids.has(e.to));
 
-      let strokeColor = isDark ? "rgba(151,169,190,0.26)" : "rgba(75,94,115,0.26)";
-      if (e.edgeType === "SUPERSEDES") strokeColor = isActiveEdge ? "#E59A38" : "rgba(229,154,56,0.65)";
-      else if (e.edgeType === "MENTIONS") strokeColor = isActiveEdge ? "#2DD4BF" : "rgba(15,118,110,0.42)";
-      else if (isActiveEdge) strokeColor = isDark ? "#5CA2EA" : "#2E78C7";
-      else if (activeQid || hasOverlay) strokeColor = isDark ? "rgba(151,169,190,0.08)" : "rgba(75,94,115,0.08)";
+      const k = e.from < e.to ? `${e.from}:${e.to}` : `${e.to}:${e.from}`;
+      const totalParallel = pairCounts.get(k) || 1;
+      const pIdx = pairSeen.get(k) || 0;
+      pairSeen.set(k, pIdx + 1);
+      const spread = totalParallel > 1 ? (pIdx - (totalParallel - 1) / 2) * 34 : 16;
+
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const ctrlX = (a.x + b.x) / 2 + nx * spread;
+      const ctrlY = (a.y + b.y) / 2 + ny * spread;
+
+      const p0 = clipPointToGraphNodeBoundary(a, ctrlX, ctrlY, 1);
+      const p3 = clipPointToGraphNodeBoundary(b, ctrlX, ctrlY, 3);
+
+      let strokeColor = isDark ? "rgba(148,163,184,0.28)" : "rgba(71,85,105,0.26)";
+      if (e.edgeType === "SUPERSEDES") {
+        strokeColor = isActiveEdge ? "#F59E0B" : (activeQid || hasOverlay ? "rgba(245,158,11,0.18)" : "rgba(217,119,6,0.72)");
+      } else if (e.edgeType === "MENTIONS") {
+        strokeColor = isActiveEdge ? "#14B8A6" : (activeQid || hasOverlay ? "rgba(20,184,166,0.12)" : "rgba(15,118,110,0.36)");
+      } else if (isActiveEdge) {
+        strokeColor = isDark ? "#60A5FA" : "#2563EB";
+      } else if (activeQid || hasOverlay) {
+        strokeColor = isDark ? "rgba(148,163,184,0.07)" : "rgba(71,85,105,0.07)";
+      }
 
       ctx.save();
-      if (e.edgeType === "SUPERSEDES") ctx.setLineDash([5, 4]);
+      if (e.edgeType === "SUPERSEDES") ctx.setLineDash([6, 4]);
       ctx.beginPath();
-      ctx.moveTo(pa.x, pa.y);
-      ctx.lineTo(pb.x, pb.y);
-      ctx.lineWidth = isActiveEdge ? 2 : 1.1;
+      ctx.moveTo(p0.x, p0.y);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, p3.x, p3.y);
+      ctx.lineWidth = isActiveEdge ? 2.2 : 1.25;
       ctx.strokeStyle = strokeColor;
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Directional arrowhead near target perimeter
-      const angle = Math.atan2(pb.y - pa.y, pb.x - pa.x);
-      const targetRad = (b.r || 13) * state.camera.zoom + 3;
-      const dist = Math.hypot(pb.x - pa.x, pb.y - pa.y);
-      if (dist > targetRad + 14) {
-        const ax = pb.x - Math.cos(angle) * targetRad;
-        const ay = pb.y - Math.sin(angle) * targetRad;
-        const aLen = isActiveEdge ? 6.5 : 4.5;
+      // Source port dot
+      if (isActiveEdge || (!activeQid && !hasOverlay)) {
         ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(ax - aLen * Math.cos(angle - 0.45), ay - aLen * Math.sin(angle - 0.45));
-        ctx.lineTo(ax - aLen * Math.cos(angle + 0.45), ay - aLen * Math.sin(angle + 0.45));
-        ctx.closePath();
+        ctx.arc(p0.x, p0.y, isActiveEdge ? 2.5 : 1.6, 0, Math.PI * 2);
         ctx.fillStyle = strokeColor;
         ctx.fill();
+      }
 
-        if (isActiveEdge && state.camera.zoom >= 0.72) {
-          const mx = (pa.x + pb.x) / 2;
-          const my = (pa.y + pb.y) / 2;
-          ctx.font = "600 9.5px Geist Mono, monospace";
-          ctx.textAlign = "center";
-          ctx.fillStyle = isDark ? "#97A9BE" : "#4B5E73";
-          ctx.fillText(e.edgeType, mx, my - 4);
-        }
+      // Tapered directional arrowhead at target perimeter
+      const endAngle = Math.atan2(p3.y - ctrlY, p3.x - ctrlX);
+      const arrowLen = isActiveEdge ? 8.5 : 6.5;
+      ctx.beginPath();
+      ctx.moveTo(p3.x, p3.y);
+      ctx.lineTo(p3.x - arrowLen * Math.cos(endAngle - 0.38), p3.y - arrowLen * Math.sin(endAngle - 0.38));
+      ctx.lineTo(p3.x - arrowLen * 0.74 * Math.cos(endAngle), p3.y - arrowLen * 0.74 * Math.sin(endAngle));
+      ctx.lineTo(p3.x - arrowLen * Math.cos(endAngle + 0.38), p3.y - arrowLen * Math.sin(endAngle + 0.38));
+      ctx.closePath();
+      ctx.fillStyle = strokeColor;
+      ctx.fill();
+
+      // Animated signal pulse along active edges
+      if (isActiveEdge) {
+        const u = ((now * 0.00075) + (eIdx * 0.23)) % 1;
+        const iu = 1 - u;
+        const px = iu * iu * p0.x + 2 * iu * u * ctrlX + u * u * p3.x;
+        const py = iu * iu * p0.y + 2 * iu * u * ctrlY + u * u * p3.y;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = e.edgeType === "SUPERSEDES" ? "#F59E0B" : (e.edgeType === "MENTIONS" ? "#14B8A6" : (isDark ? "#93C5FD" : "#2563EB"));
+        ctx.fill();
       }
       ctx.restore();
+
+      if (isActiveEdge || (e.edgeType === "SUPERSEDES" && !activeQid && !hasOverlay && zoom >= 0.65)) {
+        const midX = 0.25 * p0.x + 0.5 * ctrlX + 0.25 * p3.x;
+        const midY = 0.25 * p0.y + 0.5 * ctrlY + 0.25 * p3.y;
+        pendingEdgeBadges.push({ text: e.edgeType, wx: midX, wy: midY, active: isActiveEdge });
+      }
     });
 
-    // Nodes
+    // 4. Draw Nodes (Architectural 2-Line Memory Cards or Constellation Orbs)
     const nowMs = Date.now();
+    const screenCalloutCandidates = [];
+
     state.graphNodes.forEach((n) => {
       const visibleInTime = nodeVisibleAtCutoff(n);
-      const p = worldToScreen(n.x, n.y, w, h);
-      if (p.x < -80 || p.x > w + 80 || p.y < -80 || p.y > h + 80) return;
+      const sp = worldToScreen(n.x, n.y, w, h);
+      if (sp.x < -220 || sp.x > w + 220 || sp.y < -160 || sp.y > h + 160) return;
 
       const th = themeForGraphNode(n);
-      const rad = (n.r || 13) * state.camera.zoom;
       const isSel = n.qid === state.selectedGraphQid;
       const isHov = n.qid === state.hoveredGraphQid;
       const inOverlay = hasOverlay && state.queryOverlayQids.has(n.qid);
       const pulseUntil = state.livePulseQids.get(n.qid) || 0;
       const isPulsing = pulseUntil > nowMs;
 
+      const titleText = cleanDisplayTitle(n);
+      const subText = cleanDisplaySubtitle(n);
       const matchesSearch = !searchTerm ||
         n.qid.toLowerCase().includes(searchTerm) ||
-        (n.title || "").toLowerCase().includes(searchTerm) ||
+        titleText.toLowerCase().includes(searchTerm) ||
+        subText.toLowerCase().includes(searchTerm) ||
         (n.text || "").toLowerCase().includes(searchTerm);
+
       const dimmed = !visibleInTime ||
         (activeQid && !neighborSet.has(n.qid)) ||
         (hasOverlay && !inOverlay) ||
-        (searchTerm && !matchesSearch);
+        (Boolean(searchTerm) && !matchesSearch);
 
       ctx.save();
-      ctx.globalAlpha = !visibleInTime ? 0.08 : (dimmed ? 0.22 : 1);
+      ctx.globalAlpha = !visibleInTime ? 0.06 : (dimmed ? 0.18 : 1.0);
 
-      if (isSel || isHov || inOverlay || isPulsing) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, rad + (inOverlay || isPulsing ? 6 : 4), 0, Math.PI * 2);
-        ctx.fillStyle = isPulsing
-          ? "rgba(56,178,123,0.34)"
-          : inOverlay
-            ? "rgba(59,130,206,0.30)"
-            : (isDark ? "rgba(92,162,234,0.24)" : "rgba(46,120,199,0.20)");
+      if (isCards) {
+        const x = n.x - GRAPH_CARD_W / 2;
+        const y = n.y - GRAPH_CARD_H / 2;
+
+        // Selection / Q&A Overlay / Live Pulse Outer Halo
+        if (isSel || isHov || inOverlay || isPulsing || (searchTerm && matchesSearch)) {
+          roundRectPath(ctx, x - 4, y - 4, GRAPH_CARD_W + 8, GRAPH_CARD_H + 8, 13);
+          ctx.fillStyle = isPulsing
+            ? "rgba(34, 197, 94, 0.20)"
+            : inOverlay
+              ? "rgba(37, 99, 235, 0.18)"
+              : (isDark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.14)");
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isPulsing ? "#22C55E" : (isSel || inOverlay ? "#2563EB" : th.stroke);
+          ctx.stroke();
+        }
+
+        // Crisp Card Surface + Elevation Shadow
+        ctx.save();
+        if (!dimmed) {
+          ctx.shadowColor = isDark ? "rgba(0, 0, 0, 0.45)" : "rgba(15, 23, 42, 0.09)";
+          ctx.shadowBlur = isSel || isHov ? 18 : 10;
+          ctx.shadowOffsetY = isSel || isHov ? 5 : 2.5;
+        }
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
+        ctx.fillStyle = isDark ? th.darkFill : th.fill;
         ctx.fill();
-      }
+        ctx.restore();
 
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, Math.max(4, rad), 0, Math.PI * 2);
-      ctx.fillStyle = isDark ? th.darkFill : th.fill;
-      ctx.fill();
-      ctx.lineWidth = isSel || inOverlay ? 2.5 : 1.5;
-      ctx.strokeStyle = inOverlay ? "#2563EB" : th.stroke;
-      ctx.stroke();
+        // Card Border
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
+        ctx.lineWidth = isSel || isHov ? 1.9 : 1.15;
+        ctx.strokeStyle = isSel || isHov ? th.stroke : (isDark ? "rgba(148, 163, 184, 0.25)" : "rgba(100, 116, 139, 0.28)");
+        ctx.stroke();
 
-      if ((state.camera.zoom >= 0.62 || isSel || isHov || inOverlay) && visibleInTime) {
-        const lbl = (n.title || n.qid).slice(0, 24);
-        ctx.font = `500 ${Math.max(10, Math.min(12, 11 * state.camera.zoom))}px Geist, -apple-system, sans-serif`;
+        // Left Semantic Accent Stripe
+        ctx.save();
+        roundRectPath(ctx, x, y, GRAPH_CARD_W, GRAPH_CARD_H, 10);
+        ctx.clip();
+        ctx.fillStyle = th.stroke;
+        ctx.fillRect(x, y, 5, GRAPH_CARD_H);
+        ctx.restore();
+
+        if (showFullCardText) {
+          // Header Row: Semantic Type Pill + Right Status/Meta Tag
+          ctx.font = '700 9.5px "Geist Mono", ui-monospace, monospace';
+          const badgeW = ctx.measureText(th.tag).width + 11;
+          roundRectPath(ctx, x + 13, y + 9, badgeW, 16, 4.5);
+          ctx.fillStyle = isDark ? th.darkBadgeBg : th.badgeBg;
+          ctx.fill();
+          ctx.fillStyle = isDark ? th.darkBadgeInk : th.badgeInk;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(th.tag, x + 18.5, y + 17.5);
+
+          const rightTag = inOverlay
+            ? "Q&A HIT"
+            : (n.state === "superseded" ? "SUPERSEDED" : (n.state === "open" ? "OPEN" : `${n.degree || 0} link${(n.degree || 0) === 1 ? "" : "s"}`));
+          ctx.font = '500 9.5px "Geist Mono", ui-monospace, monospace';
+          ctx.fillStyle = inOverlay ? "#2563EB" : (n.state === "superseded" ? "#D97706" : (isDark ? "#94A3B8" : "#64748B"));
+          ctx.textAlign = "right";
+          ctx.fillText(rightTag, x + GRAPH_CARD_W - 11, y + 17.5);
+
+          // Primary 1- or 2-Line Crisp Title
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillStyle = isDark ? "#F1F5F9" : "#0F172A";
+          ctx.font = '600 12.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
+          const lines = wrapCanvasTwoLines(ctx, titleText, GRAPH_CARD_W - 26);
+          if (lines.length === 1) {
+            ctx.font = '650 13.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
+            ctx.fillText(truncateCanvasText(ctx, lines[0], GRAPH_CARD_W - 26), x + 13, y + 48);
+          } else {
+            ctx.fillText(lines[0], x + 13, y + 42);
+            ctx.fillText(lines[1], x + 13, y + 58);
+          }
+
+          // Footer Metadata Line
+          ctx.font = '400 10px "Geist Mono", ui-monospace, monospace';
+          ctx.fillStyle = isDark ? "#94A3B8" : "#64748B";
+          ctx.fillText(truncateCanvasText(ctx, subText, GRAPH_CARD_W - 26), x + 13, y + 75);
+        } else if (visibleInTime && !dimmed) {
+          // Bird's-eye zoom (< 0.54): queue screen-space crisp pill callout for hubs/focus
+          const priority = (isSel ? 1000 : 0) + (isHov ? 900 : 0) + (inOverlay ? 700 : 0) +
+            ((searchTerm && matchesSearch) ? 600 : 0) +
+            (["Core", "CausalRule", "Mechanism", "Entity"].includes(n.label) ? 80 : 0) +
+            (n.degree || 0) * 8;
+          if (priority >= 24 || state.graphNodes.size <= 30) {
+            screenCalloutCandidates.push({
+              sx: sp.x,
+              sy: sp.y + (GRAPH_CARD_H / 2) * zoom + 11,
+              text: titleText,
+              stroke: th.stroke,
+              priority,
+              force: isSel || isHov,
+            });
+          }
+        }
+      } else {
+        // Constellation Orbs Mode
+        const r = orbRadius(n);
+        if (isSel || isHov || inOverlay || isPulsing || (searchTerm && matchesSearch)) {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r + 6, 0, Math.PI * 2);
+          ctx.fillStyle = isDark ? "rgba(96,165,250,0.22)" : "rgba(37,99,235,0.18)";
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isSel || inOverlay ? "#2563EB" : th.stroke;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = th.stroke;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = isDark ? "#0F172A" : "#FFFFFF";
+        ctx.stroke();
+
+        ctx.font = '700 9.5px "Geist Mono", ui-monospace, monospace';
+        ctx.fillStyle = "#FFFFFF";
         ctx.textAlign = "center";
-        ctx.fillStyle = isDark ? "#CBD5E1" : "#1E293B";
-        ctx.fillText(lbl, p.x, p.y + rad + 13);
+        ctx.textBaseline = "middle";
+        ctx.fillText(th.tag.slice(0, 3), n.x, n.y + 0.5);
+
+        if (visibleInTime && !dimmed) {
+          const priority = (isSel ? 1000 : 0) + (isHov ? 900 : 0) + (inOverlay ? 700 : 0) +
+            ((searchTerm && matchesSearch) ? 600 : 0) + (n.degree || 0) * 10;
+          screenCalloutCandidates.push({
+            sx: sp.x,
+            sy: sp.y + r * zoom + 13,
+            text: titleText,
+            stroke: th.stroke,
+            priority,
+            force: isSel || isHov,
+          });
+        }
       }
       ctx.restore();
+    });
+
+    ctx.restore(); // Exit World-Space Camera Transform
+
+    // 5. Screen-Space Collision-Free Pill Labels (Edge Badges & Orb/Bird's-Eye Node Callouts)
+    // Drawn at 1:1 screen DPR AFTER all lines & nodes so every visible word is >= 11px crisp and NEVER overlaps!
+    const placedBoxes = [];
+    if (showFullCardText) {
+      // Reserve visible card screen boxes so edge relationship pills never cover card text!
+      state.graphNodes.forEach((n) => {
+        if (!nodeVisibleAtCutoff(n)) return;
+        const sp = worldToScreen(n.x, n.y, w, h);
+        const cw = GRAPH_CARD_W * zoom;
+        const ch = GRAPH_CARD_H * zoom;
+        placedBoxes.push({ x: sp.x - cw / 2, y: sp.y - ch / 2, w: cw, h: ch });
+      });
+    }
+
+    const overlapsPlaced = (bx, by, bw, bh, pad = 5) => {
+      for (let i = 0; i < placedBoxes.length; i++) {
+        const p = placedBoxes[i];
+        if (bx < p.x + p.w + pad && bx + bw + pad > p.x && by < p.y + p.h + pad && by + bh + pad > p.y) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Node screen-space callout pills (used in Orbs mode & bird's-eye zoom < 0.54)
+    screenCalloutCandidates.sort((a, b) => b.priority - a.priority);
+    ctx.font = '600 11.5px "Geist", -apple-system, BlinkMacSystemFont, sans-serif';
+    screenCalloutCandidates.forEach((c) => {
+      const cap = truncateCanvasText(ctx, c.text, 188);
+      const tw = ctx.measureText(cap).width;
+      const bw = tw + 14;
+      const bh = 21;
+      const bx = c.sx - bw / 2;
+      const by = c.sy - bh / 2;
+      if (bx < 6 || bx + bw > w - 6 || by < 44 || by + bh > h - 54) {
+        if (!c.force) return;
+      }
+      if (!c.force && overlapsPlaced(bx, by, bw, bh, 6)) return;
+      placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
+
+      roundRectPath(ctx, bx, by, bw, bh, 6);
+      ctx.fillStyle = isDark ? "rgba(20, 28, 39, 0.96)" : "rgba(255, 255, 255, 0.97)";
+      ctx.fill();
+      ctx.lineWidth = c.force ? 1.5 : 1;
+      ctx.strokeStyle = c.force ? c.stroke : (isDark ? "rgba(148, 163, 184, 0.34)" : "rgba(100, 116, 139, 0.32)");
+      ctx.stroke();
+
+      ctx.fillStyle = isDark ? "#F1F5F9" : "#0F172A";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(cap, c.sx, c.sy + 0.5);
+    });
+
+    // Edge relationship pill badges
+    ctx.font = '600 9.5px "Geist Mono", ui-monospace, monospace';
+    pendingEdgeBadges.forEach((eb) => {
+      const sp = worldToScreen(eb.wx, eb.wy, w, h);
+      const tw = ctx.measureText(eb.text).width;
+      const bw = tw + 12;
+      const bh = 17;
+      const bx = sp.x - bw / 2;
+      const by = sp.y - bh / 2;
+      if (overlapsPlaced(bx, by, bw, bh, 3)) return;
+      placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
+
+      roundRectPath(ctx, bx, by, bw, bh, 8.5);
+      ctx.fillStyle = isDark ? "rgba(15, 23, 42, 0.94)" : "rgba(255, 255, 255, 0.96)";
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = eb.text === "SUPERSEDES"
+        ? "#D97706"
+        : (eb.active ? (isDark ? "#60A5FA" : "#2563EB") : (isDark ? "rgba(148,163,184,0.3)" : "rgba(100,116,139,0.3)"));
+      ctx.stroke();
+
+      ctx.fillStyle = eb.text === "SUPERSEDES"
+        ? (isDark ? "#FCD34D" : "#B45309")
+        : (eb.active ? (isDark ? "#93C5FD" : "#1D4ED8") : (isDark ? "#CBD5E1" : "#334155"));
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(eb.text, sp.x, sp.y + 0.5);
     });
 
     drawMinimap(w, h, isDark);
@@ -4158,54 +5027,136 @@
     miniCtx.clearRect(0, 0, mw, mh);
     if (!state.graphNodes.size) return;
 
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    state.graphNodes.forEach((n) => {
-      if (n.x < minX) minX = n.x;
-      if (n.x > maxX) maxX = n.x;
-      if (n.y < minY) minY = n.y;
-      if (n.y > maxY) maxY = n.y;
+    const b = getGraphBounds();
+    const spanX = Math.max(300, b.maxX - b.minX + 120);
+    const spanY = Math.max(220, b.maxY - b.minY + 120);
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    const scale = Math.min((mw - 14) / spanX, (mh - 14) / spanY);
+    const toMini = (wx, wy) => ({
+      x: mw / 2 + (wx - cx) * scale,
+      y: mh / 2 + (wy - cy) * scale,
     });
-    const pad = 80;
-    minX -= pad; maxX += pad; minY -= pad; maxY += pad;
-    const scale = Math.min(mw / Math.max(1, maxX - minX), mh / Math.max(1, maxY - minY));
 
+    // Mini edges
+    miniCtx.strokeStyle = isDark ? "rgba(148,163,184,0.22)" : "rgba(100,116,139,0.22)";
+    miniCtx.lineWidth = 0.7;
+    miniCtx.beginPath();
+    state.graphEdges.forEach((e) => {
+      const a = state.graphNodes.get(e.from);
+      const bNode = state.graphNodes.get(e.to);
+      if (!a || !bNode) return;
+      const pa = toMini(a.x, a.y);
+      const pb = toMini(bNode.x, bNode.y);
+      miniCtx.moveTo(pa.x, pa.y);
+      miniCtx.lineTo(pb.x, pb.y);
+    });
+    miniCtx.stroke();
+
+    // Mini nodes
     state.graphNodes.forEach((n) => {
       const th = themeForGraphNode(n);
+      const p = toMini(n.x, n.y);
       miniCtx.fillStyle = th.stroke;
-      miniCtx.fillRect((n.x - minX) * scale - 1.5, (n.y - minY) * scale - 1.5, 3, 3);
+      if (state.graphNodeStyle === "cards") {
+        miniCtx.fillRect(p.x - 3, p.y - 1.6, 6, 3.2);
+      } else {
+        miniCtx.beginPath();
+        miniCtx.arc(p.x, p.y, 2, 0, Math.PI * 2);
+        miniCtx.fill();
+      }
     });
 
+    // Viewport rectangle
     const tl = screenToWorld(0, 0, stageW, stageH);
     const br = screenToWorld(stageW, stageH, stageW, stageH);
-    miniCtx.strokeStyle = isDark ? "#5CA2EA" : "#2E78C7";
-    miniCtx.lineWidth = 1;
-    miniCtx.strokeRect((tl.x - minX) * scale, (tl.y - minY) * scale, (br.x - tl.x) * scale, (br.y - tl.y) * scale);
+    const mtl = toMini(tl.x, tl.y);
+    const mbr = toMini(br.x, br.y);
+    miniCtx.strokeStyle = isDark ? "#60A5FA" : "#2563EB";
+    miniCtx.lineWidth = 1.3;
+    miniCtx.strokeRect(mtl.x, mtl.y, mbr.x - mtl.x, mbr.y - mtl.y);
   }
+
+  miniCanvas.addEventListener("mousedown", (e) => {
+    if (!state.graphNodes.size) return;
+    const mrect = miniCanvas.getBoundingClientRect();
+    const mx = e.clientX - mrect.left;
+    const my = e.clientY - mrect.top;
+    const b = getGraphBounds();
+    const spanX = Math.max(300, b.maxX - b.minX + 120);
+    const spanY = Math.max(220, b.maxY - b.minY + 120);
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    const scale = Math.min((mrect.width - 14) / spanX, (mrect.height - 14) / spanY);
+    state.camera.targetX = cx + (mx - mrect.width / 2) / scale;
+    state.camera.targetY = cy + (my - mrect.height / 2) / scale;
+    state.camera.targetZoom = state.camera.zoom;
+    state.camera.animating = true;
+    scheduleGraphRender();
+  });
 
   function hitTestGraphNode(sx, sy) {
     const rect = $("canvasStage").getBoundingClientRect();
+    const world = screenToWorld(sx, sy, rect.width, rect.height);
     let hit = null;
     state.graphNodes.forEach((n) => {
       if (!nodeVisibleAtCutoff(n)) return;
-      const p = worldToScreen(n.x, n.y, rect.width, rect.height);
-      const rad = Math.max(7, (n.r || 13) * state.camera.zoom + 3);
-      if (Math.hypot(sx - p.x, sy - p.y) <= rad) hit = n;
+      if (state.graphNodeStyle === "cards") {
+        const hw = GRAPH_CARD_W / 2 + 3;
+        const hh = GRAPH_CARD_H / 2 + 3;
+        if (Math.abs(world.x - n.x) <= hw && Math.abs(world.y - n.y) <= hh) hit = n;
+      } else {
+        const r = orbRadius(n) + 4 / state.camera.zoom;
+        if (Math.hypot(world.x - n.x, world.y - n.y) <= r) hit = n;
+      }
     });
     return hit;
+  }
+
+  function updateGraphHoverCard(hit, sx, sy, stageRect) {
+    if (!hit) {
+      hoverCardEl.style.display = "none";
+      return;
+    }
+    const titleText = cleanDisplayTitle(hit);
+    const fullBody = (hit.text || "").trim();
+    const needsTooltip = state.graphNodeStyle === "orbs" || state.camera.zoom < 0.72 || fullBody.length > 72;
+    if (!needsTooltip) {
+      hoverCardEl.style.display = "none";
+      return;
+    }
+    const th = themeForGraphNode(hit);
+    hoverCardEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px">
+        <span class="mono" style="font-size:10px;font-weight:700;padding:1.5px 6px;border-radius:4px;background:${th.badgeBg};color:${th.badgeInk}">${escapeHtml(th.tag)}</span>
+        <span class="mono" style="font-size:10px;color:var(--ink-muted)">${escapeHtml(hit.qid)}</span>
+      </div>
+      <div style="font-weight:650;font-size:12.5px;margin-bottom:4px">${escapeHtml(titleText)}</div>
+      ${fullBody && fullBody !== titleText ? `<div style="font-size:11.5px;color:var(--ink-secondary);margin-bottom:5px">${escapeHtml(fullBody.slice(0, 220))}${fullBody.length > 220 ? "..." : ""}</div>` : ""}
+      <div class="mono" style="font-size:10px;color:var(--ink-muted)">Click to study · Shift+Click +Neighbors · Dbl-Click focus</div>
+    `;
+    hoverCardEl.style.display = "block";
+    const left = Math.min(stageRect.width - 352, Math.max(12, sx + 16));
+    const top = Math.min(stageRect.height - 150, Math.max(54, sy + 14));
+    hoverCardEl.style.left = `${left}px`;
+    hoverCardEl.style.top = `${top}px`;
   }
 
   canvas.addEventListener("mousedown", (e) => {
     const rect = canvas.getBoundingClientRect();
     const hit = hitTestGraphNode(e.clientX - rect.left, e.clientY - rect.top);
+    state.camera.animating = false;
     if (hit) {
       if (e.shiftKey) {
         expandGraphNeighbors(hit.qid);
         return;
       }
       state.draggingNode = hit;
+      state.dragMoved = false;
+      hit.pinned = true;
       state.selectedGraphQid = hit.qid;
       inspectMemoryNode(hit.qid, "graphInspectorBody", "graphNodeActions");
-      requestAnimationFrame(drawGraph);
+      scheduleGraphRender();
     } else {
       state.panning = true;
       state.panStart = { x: e.clientX, y: e.clientY, camX: state.camera.x, camY: state.camera.y };
@@ -4221,19 +5172,28 @@
       const world = screenToWorld(sx, sy, rect.width, rect.height);
       state.draggingNode.x = world.x;
       state.draggingNode.y = world.y;
-      requestAnimationFrame(drawGraph);
+      state.dragMoved = true;
+      hoverCardEl.style.display = "none";
+      if (state.graphLayout === "force") state.graphSimAlpha = Math.max(state.graphSimAlpha, 0.14);
+      scheduleGraphRender();
     } else if (state.panning) {
       state.camera.x = state.panStart.camX - (e.clientX - state.panStart.x) / state.camera.zoom;
       state.camera.y = state.panStart.camY - (e.clientY - state.panStart.y) / state.camera.zoom;
-      requestAnimationFrame(drawGraph);
+      state.camera.targetX = state.camera.x;
+      state.camera.targetY = state.camera.y;
+      hoverCardEl.style.display = "none";
+      scheduleGraphRender();
     } else if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
       const hit = hitTestGraphNode(sx, sy);
       const nextHov = hit ? hit.qid : "";
+      updateGraphHoverCard(hit, sx, sy, rect);
       if (nextHov !== state.hoveredGraphQid) {
         state.hoveredGraphQid = nextHov;
         canvas.style.cursor = nextHov ? "pointer" : "grab";
-        requestAnimationFrame(drawGraph);
+        scheduleGraphRender();
       }
+    } else if (hoverCardEl.style.display !== "none") {
+      hoverCardEl.style.display = "none";
     }
   });
 
@@ -4249,28 +5209,81 @@
     }
   });
 
+  // Cursor-anchored smooth wheel / pinch zoom!
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    state.camera.zoom = Math.min(3.2, Math.max(0.25, state.camera.zoom * (e.deltaY < 0 ? 1.1 : 0.9)));
-    requestAnimationFrame(drawGraph);
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const beforeWorld = screenToWorld(sx, sy, rect.width, rect.height);
+    const factor = Math.exp(-e.deltaY * 0.0014);
+    const nextZoom = Math.min(2.6, Math.max(0.22, state.camera.zoom * factor));
+    state.camera.animating = false;
+    state.camera.zoom = state.camera.targetZoom = nextZoom;
+    state.camera.x = state.camera.targetX = beforeWorld.x - (sx - rect.width / 2) / nextZoom;
+    state.camera.y = state.camera.targetY = beforeWorld.y - (sy - rect.height / 2) / nextZoom;
+    updateZoomReadout();
+    scheduleGraphRender();
   }, { passive: false });
+
+  function zoomByStep(mult) {
+    const nextZoom = Math.min(2.6, Math.max(0.22, state.camera.zoom * mult));
+    state.camera.targetX = state.camera.x;
+    state.camera.targetY = state.camera.y;
+    state.camera.targetZoom = nextZoom;
+    state.camera.animating = true;
+    scheduleGraphRender();
+  }
+
+  $("btnZoomIn").addEventListener("click", () => zoomByStep(1.25));
+  $("btnZoomOut").addEventListener("click", () => zoomByStep(0.8));
+  $("btnFitGraph").addEventListener("click", () => frameGraphCamera({ fitAll: true, animate: true }));
+
+  document.querySelectorAll("[data-gstyle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.graphNodeStyle = btn.dataset.gstyle;
+      document.querySelectorAll("[data-gstyle]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
+    });
+  });
 
   $("graphLayoutSelect").addEventListener("change", (e) => {
     state.graphLayout = e.target.value;
     if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
   });
-  $("graphEdgeFilter").addEventListener("change", (e) => { state.edgeTypeFilter = e.target.value; requestAnimationFrame(drawGraph); });
-  $("graphHopsSelect").addEventListener("change", () => loadGraphSnapshot(true));
+  $("chkGraphRawTurns").addEventListener("change", (e) => {
+    state.graphIncludeRawTurns = e.target.checked;
+    if (state.snapshot) hydrateGraphLayout(state.snapshot.nodes || [], state.snapshot.edges || [], false);
+  });
+  $("graphEdgeFilter").addEventListener("change", (e) => { state.edgeTypeFilter = e.target.value; scheduleGraphRender(); });
+  $("graphHopsSelect").addEventListener("change", () => loadGraphSnapshot(false));
   $("chkGraphDeleted").addEventListener("change", () => loadGraphSnapshot(true));
-  $("graphSearchInput").addEventListener("input", () => requestAnimationFrame(drawGraph));
+  $("graphSearchInput").addEventListener("input", () => scheduleGraphRender());
   $("btnResetGraph").addEventListener("click", () => {
     state.focusQid = "";
     state.activeLabelFilter = "";
     state.edgeTypeFilter = "";
     $("graphEdgeFilter").value = "";
+    $("graphSearchInput").value = "";
     state.queryOverlayQids.clear();
     updateGraphOverlayBadge("");
     loadGraphSnapshot(false);
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (state.activeWorkspace !== "graph") return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      frameGraphCamera({ fitAll: true, animate: true });
+    } else if (e.key === "=" || e.key === "+") {
+      e.preventDefault();
+      zoomByStep(1.22);
+    } else if (e.key === "-") {
+      e.preventDefault();
+      zoomByStep(0.82);
+    }
   });
 
   // ═══════════════════════════════════════════════════════════════
