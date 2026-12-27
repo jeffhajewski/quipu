@@ -473,7 +473,8 @@ class TestCrucibleServerAndArenaUi(unittest.TestCase):
             health = _get_json("/api/health")
             self.assertEqual(health["status"], "ok")
             worlds_meta = _get_json("/api/worlds")
-            self.assertEqual(len(worlds_meta["worlds"]), 4)
+            self.assertEqual(len(worlds_meta["worlds"]), 5)
+            self.assertIn("glyph_archive_maze", [w["id"] for w in worlds_meta["worlds"]])
 
             # POST /api/race/start (B2 vs B4)
             started = _post_json(

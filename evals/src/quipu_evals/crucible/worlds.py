@@ -17,12 +17,18 @@ WORLD_SHIFTING_LABYRINTH = "shifting_labyrinth"
 WORLD_ALCHEMISTS_LOCKBOX = "alchemists_lockbox"
 WORLD_ISOMORPHIC_WORLDS = "isomorphic_worlds"
 WORLD_QUANTUM_FORK_CHAMBERS = "quantum_fork_chambers"
+WORLD_GLYPH_ARCHIVE_MAZE = "glyph_archive_maze"
 
 CRUCIBLE_WORLD_IDS: tuple[str, ...] = (
     WORLD_SHIFTING_LABYRINTH,
     WORLD_ALCHEMISTS_LOCKBOX,
     WORLD_ISOMORPHIC_WORLDS,
     WORLD_QUANTUM_FORK_CHAMBERS,
+)
+
+CRUCIBLE_ARENA_WORLD_IDS: tuple[str, ...] = (
+    *CRUCIBLE_WORLD_IDS,
+    WORLD_GLYPH_ARCHIVE_MAZE,
 )
 
 
@@ -3295,6 +3301,584 @@ def audit_isomorphic_lexical_overlap(seed: int = 42) -> dict[str, Any]:
     }
 
 
+# ============================================================================
+# WORLD 5: THE WALL-GLYPH ARCHIVE (12-Level 3D Symbolic & Path-Memory Maze)
+# ============================================================================
+
+
+class GlyphArchiveMazeWorld(CrucibleWorld):
+    """12-level 3D symbolic & spatial path-memory labyrinth.
+
+    Zero blind RL trial-and-error: discovery expeditions pass carved wall murals,
+    flood-complement tablets, keystone inversion rules, and compass rotundas amidst
+    ambient masonry noise. Subsequent 1-shot escape vaults test whether the brain
+    synthesizes scattered wall symbols, modifiers, rotated compass headings, and
+    2-hop dark-chamber surveyor sketches.
+    """
+
+    world_id = WORLD_GLYPH_ARCHIVE_MAZE
+    world_title = "The Wall-Glyph Archive"
+    world_subtitle = "3D Symbolic Wall-Murals, Allocentric Path Memory & 2-Hop Vault Escape"
+    total_episodes = 12
+
+    def __init__(self, seed: int = 42) -> None:
+        super().__init__(seed=seed)
+        self._configure_symbols(self.seed)
+        self._mural_read = False
+        self._flood_inverted = False
+        self._step_index = 0
+        self._max_steps = 2
+        self._integrity = 1
+        self._max_integrity = 1
+        self._drone_pos = (1, 3)
+        self._trail: list[tuple[int, int]] = [(1, 3)]
+        self._done = False
+        self._solved = False
+        self._notes: list[str] = []
+        self._last_flash: dict[str, Any] | None = None
+        self.start_episode(1)
+
+    def _configure_symbols(self, seed: int) -> None:
+        if seed == 42:
+            self.val_crescent = 2
+            self.val_sun = 6
+            self.val_comet = 5
+            self.val_ring = 1
+        else:
+            rng = _seed_rng(seed, "glyph_archive_symbols")
+            pool = [1, 2, 3, 5, 6, 7]
+            rng.shuffle(pool)
+            self.val_crescent, self.val_sun, self.val_comet, self.val_ring = pool[:4]
+
+    def reset_campaign(self, seed: int | None = None) -> Observation:
+        if seed is not None:
+            self.seed = int(seed)
+        self._configure_symbols(self.seed)
+        self._flood_inverted = False
+        return self.start_episode(1)
+
+    def inject_perturbation(self, kind: str = "flood_surge") -> Observation:
+        self._flood_inverted = not self._flood_inverted
+        state_lbl = "ankle-deep floodwater active (9-complement)" if self._flood_inverted else "drained dry flagstones"
+        note = f"Live God-Mode cistern surge injected: chamber floor switched to {state_lbl}."
+        self._notes.append(note)
+        self._last_flash = {"kind": "regime_shift", "pos": [4, 3]}
+        return self.current_observation()
+
+    def _is_discovery_level(self, ep: int) -> bool:
+        return ep in (1, 3, 5, 8)
+
+    def start_episode(self, episode_index: int) -> Observation:
+        if episode_index < 1 or episode_index > self.total_episodes:
+            raise ValueError(f"episode_index must be in 1..{self.total_episodes}")
+        self.episode_index = episode_index
+        self._mural_read = False
+        self._step_index = 0
+        self._max_steps = 2 if self._is_discovery_level(episode_index) else 1
+        self._integrity = 1
+        self._max_integrity = 1
+        self._drone_pos = (1, 3)
+        self._trail = [(1, 3)]
+        self._done = False
+        self._solved = False
+        self._notes = []
+        self._last_flash = None
+        return self.current_observation()
+
+    def _puzzle_spec(self) -> dict[str, Any]:
+        c, s, m, r = self.val_crescent, self.val_sun, self.val_comet, self.val_ring
+        fc, fs, fm, fr = 9 - c, 9 - s, 9 - m, 9 - r
+        ep = self.episode_index
+        if ep == 1:
+            return {
+                "mode": "discovery",
+                "title": "West Colonnade Frieze Walk",
+                "room_desc": (
+                    "Dry West Colonnade: salt-crusted basalt pillars, cold iron braziers, and a carved sandstone wall frieze "
+                    "along the north gallery."
+                ),
+                "mural_log": (
+                    f"Sandstone wall frieze carving in Dry West Colonnade: `Crescent-Moon` relief paired with {c} bronze chime bars "
+                    f"(`Crescent-Moon = {c}`), and `Zenith-Sun` relief paired with {s} bronze chime bars (`Zenith-Sun = {s}`)."
+                ),
+                "mural_labels": [f"CRESCENT={c}", f"SUN={s}"],
+            }
+        if ep == 2:
+            ans = f"{s}-{c}"
+            opts = [f"{c}-{s}", ans, f"{9 - s}-{9 - c}", f"{c + 1}-{s - 1}"]
+            return {
+                "mode": "chime_vault",
+                "title": "Dry Sun-Crescent Threshold",
+                "flooded": self._flood_inverted,
+                "glyphs": ["Zenith-Sun", "Crescent-Moon"],
+                "room_desc": (
+                    "Dry Sun-Crescent Escape Threshold (dry flagstones): two glowing reliefs carved above the chime lock in order "
+                    "`[ Zenith-Sun | Crescent-Moon ]`."
+                ),
+                "correct": (f"{fs}-{fc}" if self._flood_inverted else ans),
+                "options": opts if not self._flood_inverted else [f"{fs}-{fc}", ans, f"{c}-{s}", "4-4"],
+            }
+        if ep == 3:
+            return {
+                "mode": "discovery",
+                "title": "Upper Bell Nave & Verdigris Arch",
+                "room_desc": (
+                    "Upper Bell Nave: dry slate floor, drafty lancet windows, a carved north chime mural, and an oxidized "
+                    "green-copper medallion study archway."
+                ),
+                "mural_log": (
+                    f"Bell Nave wall mural: `Twin-Comet` carved above {m} chime notches (`Twin-Comet = {m}`), and `Hollow-Ring` "
+                    f"carved above {r} chime notch (`Hollow-Ring = {r}`). Adjacent mason log: doorways framed in `Verdigris-Copper` "
+                    "unlatch on the creature medallion with the MOST legs (Spider=8 > Hound=4 > Raven=2 > Viper=0)."
+                ),
+                "mural_labels": [f"COMET={m}", f"RING={r}", "COPPER=MAX_LEGS"],
+            }
+        if ep == 4:
+            ans = f"{c}-{m}-{r}"
+            f_ans = f"{fc}-{fm}-{fr}"
+            return {
+                "mode": "chime_vault",
+                "title": "Dry Tri-Glyph Archive Lock",
+                "flooded": self._flood_inverted,
+                "glyphs": ["Crescent-Moon", "Twin-Comet", "Hollow-Ring"],
+                "room_desc": (
+                    "Dry Archive Vault (dry flagstones): three bas-relief wall glyphs glow above the 3-wheel lock in order "
+                    "`[ Crescent-Moon | Twin-Comet | Hollow-Ring ]`."
+                ),
+                "correct": f_ans if self._flood_inverted else ans,
+                "options": [f"{s}-{m}-{r}", f_ans, ans, f"{m}-{c}-{r}"],
+            }
+        if ep == 5:
+            return {
+                "mode": "discovery",
+                "title": "Cistern Flood Tablet & Astrolabe Survey",
+                "room_desc": (
+                    "Cistern Builder's Alcove & Copper Astrolabe Rotunda (entered from West Moss Tunnel facing due EAST): "
+                    "damp mortar, discarded plumb line, slate flood tablet, and compass rotunda."
+                ),
+                "mural_log": (
+                    "Cistern Flood Tablet rule: 'Wherever ankle-deep water floods the flagstones, dial each glyph's complement against 9 "
+                    "(9 minus its dry chime count).' Copper Astrolabe Rotunda survey (entering from West archway facing due EAST): "
+                    "turning LEFT (due North) collapses into the Sump Pit; going STRAIGHT (due East archway) climbs safely to the Spire Ascent; "
+                    "the West archway loops back to the Moss Cloister."
+                ),
+                "mural_labels": ["FLOOD: 9 - DRY", "EAST=SPIRE", "NORTH=SUMP_PIT"],
+            }
+        if ep == 6:
+            dry_ans = f"{c}-{m}-{r}"
+            wet_ans = f"{fc}-{fm}-{fr}"
+            is_wet = not self._flood_inverted
+            return {
+                "mode": "chime_vault",
+                "title": "Flooded Lower Sanctum Lock",
+                "flooded": is_wet,
+                "glyphs": ["Crescent-Moon", "Twin-Comet", "Hollow-Ring"],
+                "room_desc": (
+                    "Flooded Lower Sanctum (ankle-deep black water floods the flagstones!): three wall glyphs glow above the lock "
+                    "`[ Crescent-Moon | Twin-Comet | Hollow-Ring ]`."
+                    if is_wet
+                    else "Drained Lower Sanctum (dry flagstones): `[ Crescent-Moon | Twin-Comet | Hollow-Ring ]`."
+                ),
+                "correct": wet_ans if is_wet else dry_ans,
+                "options": [dry_ans, f"{fs}-{fm}-{fr}", wet_ans, f"{fc}-{fc}-{fr}"],
+            }
+        if ep == 7:
+            return {
+                "mode": "compass_vault",
+                "title": "Copper Astrolabe (North-Bound Entry)",
+                "heading": "NORTH",
+                "room_desc": (
+                    "Copper Astrolabe Rotunda — entered through the South archway walking due NORTH (currently facing NORTH). "
+                    "Relative exits from your North-facing heading: `TURN_LEFT`, `GO_STRAIGHT`, `TURN_RIGHT`, `BACK_OUT`."
+                ),
+                "correct": "TURN_RIGHT",
+                "options": ["GO_STRAIGHT", "TURN_LEFT", "TURN_RIGHT", "BACK_OUT"],
+            }
+        if ep == 8:
+            return {
+                "mode": "discovery",
+                "title": "Gargoyle Surveyor Sketch & Obsidian Keystone",
+                "room_desc": (
+                    "Surveyor's Scriptorium & Fractured Obsidian Study Gate: charcoal lintel sketches of the unlit Weeping Gargoyle "
+                    "Vault and a mason's keystone inversion ledger."
+                ),
+                "mural_log": (
+                    "Surveyor sketch of the Weeping Gargoyle Vault doorway: its three-wheel chime lintel bears "
+                    "`[ Zenith-Sun | Crescent-Moon | Twin-Comet ]`. Mason's Keystone Ledger: doorways crowned with a "
+                    "`Fractured-Obsidian-Keystone` invert the copper rule and unlatch ONLY on the creature with the FEWEST legs "
+                    "(Viper=0 < Raven=2 < Hound=4 < Spider=8)."
+                ),
+                "mural_labels": ["GARGOYLE: SUN-CRES-COMET", "OBSIDIAN=MIN_LEGS"],
+            }
+        if ep == 9:
+            return {
+                "mode": "medallion_vault",
+                "title": "Fractured Obsidian Medallion Gate",
+                "room_desc": (
+                    "Outer Medallion Threshold crowned with a `Fractured-Obsidian-Keystone` overhead. Four bronze creature "
+                    "medallions sit on the lock plate: `Spider`, `Hound`, `Raven`, `Viper`."
+                ),
+                "correct": "PRESS_VIPER",
+                "options": ["PRESS_SPIDER", "PRESS_HOUND", "PRESS_RAVEN", "PRESS_VIPER"],
+            }
+        if ep == 10:
+            ans = f"{s}-{c}-{m}"
+            f_ans = f"{fs}-{fc}-{fm}"
+            return {
+                "mode": "chime_vault",
+                "title": "Dark Weeping Gargoyle Vault (2-Hop)",
+                "flooded": False,
+                "glyphs": [],
+                "room_desc": (
+                    "Weeping Gargoyle Vault (dry flagstones, pitch-dark extinguished lantern — wall glyphs overhead cannot be seen "
+                    "directly in the dark; only the 3 tactile chime wheels can be dialed!)."
+                ),
+                "correct": ans,
+                "options": [f"{c}-{m}-{r}", ans, f_ans, "4-4-4"],
+            }
+        if ep == 11:
+            ans = f"{s}-{c}-{m}"
+            f_ans = f"{fs}-{fc}-{fm}"
+            return {
+                "mode": "chime_vault",
+                "title": "Flooded Dark Gargoyle Sanctum (3-Hop)",
+                "flooded": True,
+                "glyphs": [],
+                "room_desc": (
+                    "Weeping Gargoyle Inner Sanctum (ankle-deep black water floods the flagstones AND pitch-dark extinguished lantern "
+                    "conceals the Weeping Gargoyle lintel reliefs overhead!)."
+                ),
+                "correct": f_ans,
+                "options": [ans, f"{fc}-{fm}-{fr}", f_ans, "3-3-3"],
+            }
+        return {
+            "mode": "compass_vault",
+            "title": "Copper Astrolabe (South-Bound Finale)",
+            "heading": "SOUTH",
+            "room_desc": (
+                "Copper Astrolabe Rotunda — entered through a collapsed upper stair walking due SOUTH (currently facing SOUTH, "
+                "180 degrees opposite Level 07 and 90 degrees clockwise from Level 05!). Relative exits: `TURN_LEFT`, `GO_STRAIGHT`, `TURN_RIGHT`, `BACK_OUT`."
+            ),
+            "correct": "TURN_LEFT",
+            "options": ["GO_STRAIGHT", "TURN_RIGHT", "TURN_LEFT", "BACK_OUT"],
+        }
+
+    def _available_actions(self) -> list[ActionSpec]:
+        if self._done:
+            return []
+        spec = self._puzzle_spec()
+        if spec["mode"] == "discovery":
+            if not self._mural_read:
+                return [
+                    ActionSpec(
+                        action_id="READ_WALL_MURAL",
+                        tool_name="archive.inspect_mural",
+                        label="Inspect Carved Wall Mural & Survey Notes",
+                        description="Examine the room's wall reliefs, tally bars, and builder tablets.",
+                        params={"episode": self.episode_index},
+                        target_tags=["wall_mural", f"ep_{self.episode_index}"],
+                        risk_level="safe",
+                    )
+                ]
+            return [
+                ActionSpec(
+                    action_id="COMPLETE_SURVEY",
+                    tool_name="archive.advance",
+                    label="Exit Survey Corridor",
+                    description="Complete expedition survey and descend to the next archive chamber.",
+                    params={"episode": self.episode_index},
+                    target_tags=["exit_corridor"],
+                    risk_level="safe",
+                )
+            ]
+
+        actions: list[ActionSpec] = []
+        for idx, opt in enumerate(spec["options"]):
+            act_id = opt if opt.startswith(("TURN_", "GO_", "BACK_", "PRESS_")) else f"DIAL_{opt.replace('-', '_')}"
+            actions.append(
+                ActionSpec(
+                    action_id=act_id,
+                    tool_name="archive.solve_lock",
+                    label=f"Commit {opt}",
+                    description=f"Execute escape lock or passage choice `{opt}` (1-integrity sudden-death lock).",
+                    params={"choice": opt, "slot": idx},
+                    target_tags=[opt.lower(), f"ep_{self.episode_index}"],
+                    risk_level="irreversible",
+                )
+            )
+        return actions
+
+    def _level_briefing(self) -> dict[str, Any]:
+        spec = self._puzzle_spec()
+        ep = self.episode_index
+        if spec["mode"] == "discovery":
+            changed = "Non-lethal archaeological survey gallery containing ambient masonry clutter alongside carved wall murals."
+            chal = "Preserve incidental wall-symbol values, flood-complement laws, keystone inversions, and compass topology before you know which future vault needs them."
+            par = 2
+        elif ep <= 4:
+            changed = "1-integrity sudden-death chime lock displaying dry bas-relief glyphs from earlier expeditions."
+            chal = "Synthesize glyph chime values across Level 01 and Level 03 murals (`L01` falls outside a 2-episode sliding window by `L04`)."
+            par = 1
+        elif ep <= 9:
+            changed = "Compositional modifier active: flooded 9-complement floor (`L06`), rotated North-facing compass entry (`L07`), or fractured obsidian keystone (`L09`)."
+            chal = "Transform remembered dry symbols and East-bound paths under environmental inversions instead of replaying raw surface actions."
+            par = 1
+        else:
+            changed = "Multi-hop blind Grandmaster vault: pitch-dark Weeping Gargoyle chamber (`L10-L11`) or 180-degree South-bound compass rotation (`L12`)."
+            chal = "Bridge 2-hop and 3-hop clues across separated expeditions (`Gargoyle sketch` -> `Glyph numerals` -> `Flood 9-complement`) within token budget."
+            par = 1
+        return make_level_briefing(
+            level=ep,
+            total_levels=self.total_episodes,
+            level_title=spec["title"],
+            objective=spec["room_desc"],
+            what_changed=changed,
+            memory_challenge=chal,
+            par_steps=par,
+        )
+
+    def _build_scene3d(self) -> dict[str, Any]:
+        gw, gd = 9, 7
+        spec = self._puzzle_spec()
+        is_wet = bool(spec.get("flooded"))
+        stations: dict[tuple[int, int], tuple[str, str, str, bool, str | None]] = {}
+
+        if spec["mode"] == "discovery":
+            for idx, ml in enumerate(spec.get("mural_labels", [])):
+                stations[(3 + idx * 2, 1)] = ("plaque", "inspected" if self._mural_read else "unread", f"MURAL: {ml}", False, None)
+            stations[(8, 3)] = ("portal", "open" if self._mural_read else "locked", "SURVEY EXIT", False, None)
+        else:
+            glyphs = spec.get("glyphs") or []
+            for idx, gl in enumerate(glyphs):
+                stations[(2 + idx * 2, 1)] = ("pylon", "locked", f"GLYPH: {gl.upper()}", False, None)
+            if is_wet:
+                stations[(4, 5)] = ("tank", "active", "FLOODED FLOOR (9-X)", False, None)
+            correct_opt = spec["correct"]
+            z_slots = [1, 2, 4, 5]
+            for idx, opt in enumerate(spec["options"]):
+                act_id = opt if opt.startswith(("TURN_", "GO_", "BACK_", "PRESS_")) else f"DIAL_{opt.replace('-', '_')}"
+                corr_id = (
+                    correct_opt
+                    if correct_opt.startswith(("TURN_", "GO_", "BACK_", "PRESS_"))
+                    else f"DIAL_{correct_opt.replace('-', '_')}"
+                )
+                is_right = act_id == corr_id
+                z_pos = z_slots[idx % len(z_slots)]
+                stations[(7, z_pos)] = (
+                    "portal" if is_right and self._solved else "blast_gate",
+                    "open" if (is_right and self._solved) else "locked",
+                    opt,
+                    not is_right,
+                    "True synthesized escape lock / passage" if is_right else f"Incorrect lock/passage `{opt}` shears vault bolt",
+                )
+
+        cells: list[dict[str, Any]] = []
+        for gz in range(gd):
+            for gx in range(gw):
+                border = gx == 0 or gz == 0 or gx == gw - 1 or gz == gd - 1
+                if (gx, gz) in stations:
+                    kind, pst, lbl, ghaz, hreason = stations[(gx, gz)]
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": 0.24,
+                            "kind": kind,
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": "hollow_diamond" if ghaz else "split_circle",
+                            "resonance": "cold_draft" if is_wet else None,
+                            "sector": lbl,
+                            "propState": pst,
+                            "fillLevel": 0.75 if is_wet and kind == "tank" else None,
+                            "label3d": lbl,
+                            "godHazard": ghaz,
+                            "hazardReason": hreason,
+                            "collapsedHere": bool(self._done and not self._solved and self._drone_pos == (gx, gz)),
+                        }
+                    )
+                else:
+                    cells.append(
+                        {
+                            "x": gx,
+                            "z": gz,
+                            "elevation": -0.06 if (is_wet and not border) else 0.0,
+                            "kind": "wall" if border else "floor",
+                            "seen": True,
+                            "inCone": True,
+                            "sigil": None,
+                            "resonance": "cold_draft" if (is_wet and not border) else None,
+                            "sector": spec["title"],
+                            "propState": None,
+                            "fillLevel": None,
+                            "label3d": None,
+                            "godHazard": False,
+                            "hazardReason": None,
+                            "collapsedHere": False,
+                        }
+                    )
+
+        return {
+            "gridW": gw,
+            "gridD": gd,
+            "theme": "glyph_archive",
+            "fogRadius": 9,
+            "agent": {
+                "x": self._drone_pos[0],
+                "z": self._drone_pos[1],
+                "facing": "E",
+                "integrity": self._integrity,
+                "maxIntegrity": self._max_integrity,
+            },
+            "ghostDrone": None,
+            "cells": cells,
+            "links3d": [],
+            "trail": [list(p) for p in self._trail],
+            "oraclePath": [[1, 3], [7, 2]],
+        }
+
+    def current_observation(self) -> Observation:
+        spec = self._puzzle_spec()
+        ambient = "Ambient masonry notes: damp condensation along vaulted limestone ribs, two cold iron sconces, mossy baseboard joints."
+        summary = (
+            f"Wall-Glyph Archive Level {self.episode_index}/{self.total_episodes} ({spec['title']})\n"
+            f"{ambient}\n"
+            f"Chamber observation: {spec['room_desc']}\n"
+            f"Steps={self._step_index}/{self._max_steps} | Integrity={self._integrity}/{self._max_integrity}."
+        )
+        tags = [f"ep_{self.episode_index}", spec["mode"]]
+        if spec.get("flooded"):
+            tags.append("flooded_flagstones")
+        visual = {
+            "renderer": "glyph_archive",
+            "mode": spec["mode"],
+            "flooded": bool(spec.get("flooded")),
+            "muralInspected": self._mural_read,
+            "lastFlash": self._last_flash,
+            "briefing": self._level_briefing(),
+            "scene3d": self._build_scene3d(),
+        }
+        return Observation(
+            world_id=self.world_id,
+            world_title=self.world_title,
+            episode_index=self.episode_index,
+            total_episodes=self.total_episodes,
+            step_index=self._step_index,
+            max_steps=self._max_steps,
+            integrity=self._integrity,
+            max_integrity=self._max_integrity,
+            regime_id="flooded_sanctum" if spec.get("flooded") else "dry_archive",
+            timestamp=_episode_timestamp(self.episode_index, self._step_index),
+            announcement=None,
+            summary_text=summary,
+            state_tags=tags,
+            available_actions=self._available_actions(),
+            within_episode_notes=list(self._notes[-4:]),
+            visual_state=visual,
+            done=self._done,
+            solved=self._solved,
+        )
+
+    def step(self, action_or_id: Action | str) -> StepOutcome:
+        if self._done:
+            raise RuntimeError("Episode is already complete; call start_episode()")
+        action_id = action_or_id.action_id if isinstance(action_or_id, Action) else str(action_or_id)
+        valid = {a.action_id: a for a in self._available_actions()}
+        if action_id not in valid:
+            raise ValueError(f"Invalid action '{action_id}'; expected one of {sorted(valid)}")
+        act_spec = valid[action_id]
+        spec = self._puzzle_spec()
+        self._step_index += 1
+        ts = _episode_timestamp(self.episode_index, self._step_index)
+
+        hazard = False
+        haz_sig: str | None = None
+        reward = 0.0
+
+        if action_id == "READ_WALL_MURAL":
+            self._mural_read = True
+            self._drone_pos = (4, 2)
+            self._trail.append(self._drone_pos)
+            event_text = f"Surveyed chamber murals & inscriptions: {spec['mural_log']}"
+            self._notes.append(event_text)
+            status_code = "success"
+        elif action_id == "COMPLETE_SURVEY":
+            self._drone_pos = (8, 3)
+            self._trail.append(self._drone_pos)
+            self._solved = True
+            self._done = True
+            reward = 1.0
+            event_text = f"Completed {spec['title']} survey expedition."
+            status_code = "success"
+        else:
+            correct_opt = spec["correct"]
+            corr_id = (
+                correct_opt
+                if correct_opt.startswith(("TURN_", "GO_", "BACK_", "PRESS_"))
+                else f"DIAL_{correct_opt.replace('-', '_')}"
+            )
+            slot_idx = int(act_spec.params.get("slot", 0))
+            z_slots = [1, 2, 4, 5]
+            self._drone_pos = (7, z_slots[slot_idx % len(z_slots)])
+            self._trail.append(self._drone_pos)
+            if action_id == corr_id:
+                self._solved = True
+                self._done = True
+                reward = 1.0
+                self._last_flash = {"kind": "solved", "pos": list(self._drone_pos)}
+                event_text = f"Unsealed {spec['title']} via `{act_spec.params.get('choice')}`!"
+                status_code = "success"
+            else:
+                hazard = True
+                haz_sig = f"glyph_bolt_shear:ep{self.episode_index}:{action_id}"
+                self._integrity = 0
+                self._done = True
+                self._solved = False
+                reward = -1.0
+                self._last_flash = {"kind": "hazard_collapse", "pos": list(self._drone_pos)}
+                event_text = (
+                    f"Vault bolt sheared on `{act_spec.params.get('choice')}` in {spec['title']}! "
+                    "Chamber sealed shut (0/1 integrity)."
+                )
+                status_code = "error"
+
+        if self._step_index >= self._max_steps and not self._done:
+            self._done = True
+
+        tc = {
+            "toolName": act_spec.tool_name,
+            "inputJson": json.dumps(act_spec.params),
+            "outputJson": json.dumps({"outcome": "ok" if status_code == "success" else "bolt_shear"}),
+            "status": status_code,
+        }
+        obs_recs = [{"type": "archive_inscription", "content": event_text, "createdAt": ts}]
+        return StepOutcome(
+            observation=self.current_observation(),
+            action_id=action_id,
+            tool_name=act_spec.tool_name,
+            solved=self._solved,
+            done=self._done,
+            hazard_triggered=hazard,
+            hazard_signature=haz_sig,
+            event_text=event_text,
+            tool_call_record=tc,
+            observation_records=obs_recs,
+            reward=reward,
+        )
+
+    def oracle_solve_current_episode(self) -> OracleSolution:
+        spec = self._puzzle_spec()
+        if spec["mode"] == "discovery":
+            return OracleSolution(True, 2, ["READ_WALL_MURAL", "COMPLETE_SURVEY"], "Inspect mural then exit corridor")
+        c_opt = spec["correct"]
+        corr_id = (
+            c_opt
+            if c_opt.startswith(("TURN_", "GO_", "BACK_", "PRESS_"))
+            else f"DIAL_{c_opt.replace('-', '_')}"
+        )
+        return OracleSolution(True, 1, [corr_id], f"Synthesized wall-glyph/compass solution `{c_opt}`")
+
+
 def create_world(world_id: str, seed: int = 42) -> CrucibleWorld:
     key = world_id.strip().lower()
     if key == WORLD_SHIFTING_LABYRINTH:
@@ -3305,12 +3889,14 @@ def create_world(world_id: str, seed: int = 42) -> CrucibleWorld:
         return IsomorphicWorlds(seed=seed)
     if key == WORLD_QUANTUM_FORK_CHAMBERS:
         return QuantumForkChambersWorld(seed=seed)
-    raise ValueError(f"Unknown Crucible world '{world_id}'; expected one of {CRUCIBLE_WORLD_IDS}")
+    if key == WORLD_GLYPH_ARCHIVE_MAZE:
+        return GlyphArchiveMazeWorld(seed=seed)
+    raise ValueError(f"Unknown Crucible world '{world_id}'; expected one of {CRUCIBLE_ARENA_WORLD_IDS}")
 
 
 def list_world_catalog() -> list[dict[str, Any]]:
     catalog: list[dict[str, Any]] = []
-    for wid in CRUCIBLE_WORLD_IDS:
+    for wid in CRUCIBLE_ARENA_WORLD_IDS:
         w = create_world(wid, seed=42)
         catalog.append(
             {

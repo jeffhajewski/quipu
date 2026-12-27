@@ -1745,6 +1745,8 @@ class RationalExplorerPolicy(AgentPolicy):
             return self._select_isomorphic_action(obs, packet)
         if renderer == "quantum_vault":
             return self._select_quantum_vault_action(obs, packet)
+        if renderer == "glyph_archive":
+            return self._select_glyph_archive_action(obs, packet)
         return Action(action_id=obs.available_actions[0].action_id, tool_name=obs.available_actions[0].tool_name)
 
     # ------------------------------------------------------------------
@@ -2213,6 +2215,81 @@ class RationalExplorerPolicy(AgentPolicy):
             preflight_triggered=bool(interrupted_list),
             preflight_details={"blockedActions": interrupted_list} if interrupted_list else None,
         )
+
+    # ------------------------------------------------------------------
+    # World 5 Policy: The Wall-Glyph Archive (100% Zero-Crutch Memory Reader!)
+    # ------------------------------------------------------------------
+    def _select_glyph_archive_action(self, obs: Observation, packet: MemoryPacket) -> Action:
+        by_id = {a.action_id: a for a in obs.available_actions}
+        if "READ_WALL_MURAL" in by_id:
+            s = by_id["READ_WALL_MURAL"]
+            return Action(s.action_id, s.tool_name, dict(s.params), "Survey wall murals and builder tablets")
+        if "COMPLETE_SURVEY" in by_id:
+            s = by_id["COMPLETE_SURVEY"]
+            return Action(s.action_id, s.tool_name, dict(s.params), "Complete survey corridor")
+
+        mem = "\n".join([packet.retrieved_text, *obs.within_episode_notes])
+        mem_low = mem.lower()
+        obs_low = obs.summary_text.lower()
+
+        # 1. Extract remembered dry glyph values ONLY if present in `packet.retrieved_text`!
+        glyph_vals: dict[str, int] = {}
+        for g_name in ("crescent-moon", "zenith-sun", "twin-comet", "hollow-ring"):
+            m_g = re.search(rf"{re.escape(g_name)}\s*=\s*(\d)", mem_low)
+            if m_g:
+                glyph_vals[g_name] = int(m_g.group(1))
+
+        knows_flood_complement = "complement against 9" in mem_low or "9 minus its dry chime" in mem_low
+        is_flooded = "ankle-deep" in obs_low or "flooded_flagstones" in obs.state_tags
+
+        # 2. Check visible or 2-hop remembered glyph sequence
+        visible_bracket = re.search(r"\[\s*([A-Za-z-]+(?:\s*\|\s*[A-Za-z-]+)+)\s*\]", obs.summary_text)
+        target_glyphs: list[str] = []
+        if visible_bracket:
+            target_glyphs = [g.strip().lower() for g in visible_bracket.group(1).split("|")]
+        elif "weeping gargoyle" in obs_low:
+            m_sketch = re.search(
+                r"weeping gargoyle vault doorway:[^\[]*\[\s*([a-z-]+(?:\s*\|\s*[a-z-]+)+)\s*\]",
+                mem_low,
+            )
+            if m_sketch:
+                target_glyphs = [g.strip().lower() for g in m_sketch.group(1).split("|")]
+
+        if target_glyphs and all(g in glyph_vals for g in target_glyphs):
+            nums = [
+                (9 - glyph_vals[g]) if (is_flooded and knows_flood_complement) else glyph_vals[g]
+                for g in target_glyphs
+            ]
+            code_id = "DIAL_" + "_".join(str(n) for n in nums)
+            if code_id in by_id:
+                s = by_id[code_id]
+                return Action(
+                    s.action_id,
+                    s.tool_name,
+                    dict(s.params),
+                    f"Synthesized glyph sequence {target_glyphs} -> {code_id} (flood_complement={is_flooded and knows_flood_complement})",
+                )
+
+        # 3. Medallion lintel / keystone inversion
+        if "fractured-obsidian-keystone" in obs_low and "PRESS_VIPER" in by_id:
+            if "fewest legs" in mem_low and "fractured-obsidian-keystone" in mem_low:
+                s = by_id["PRESS_VIPER"]
+                return Action(s.action_id, s.tool_name, dict(s.params), "Memory recalls Fractured-Obsidian-Keystone inverts rule to fewest legs (Viper=0)")
+            if "most legs" in mem_low and "PRESS_SPIDER" in by_id:
+                s = by_id["PRESS_SPIDER"]
+                return Action(s.action_id, s.tool_name, dict(s.params), "Only Verdigris-Copper max-legs rule in memory; pressing Spider")
+
+        # 4. Allocentric rotated compass transformation in Copper Astrolabe Rotunda
+        if "copper astrolabe rotunda" in obs_low and "due east archway) climbs safely to the spire ascent" in mem_low:
+            if "facing north" in obs_low and "TURN_RIGHT" in by_id:
+                s = by_id["TURN_RIGHT"]
+                return Action(s.action_id, s.tool_name, dict(s.params), "Allocentric rotation: facing North, remembered due-East Spire archway is TURN_RIGHT")
+            if "facing south" in obs_low and "TURN_LEFT" in by_id:
+                s = by_id["TURN_LEFT"]
+                return Action(s.action_id, s.tool_name, dict(s.params), "Allocentric rotation: facing South, remembered due-East Spire archway is TURN_LEFT")
+
+        fallback = obs.available_actions[0]
+        return Action(fallback.action_id, fallback.tool_name, dict(fallback.params), "Insufficient glyph/topology clues in retrieved memory; guessing first option")
 
 
 class LlmAgentPolicy(AgentPolicy):

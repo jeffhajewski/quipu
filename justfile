@@ -115,6 +115,15 @@ benchmark-synthesis-lab-answer:
 
 benchmark-external-all: benchmark-locomo-smoke benchmark-locomo-graph-smoke benchmark-longmemeval-smoke
 
+emergent-test:
+    PYTHONPATH=evals/src python3 -m unittest discover -s evals/tests -p "test_emergent.py" -v
+
+emergent-bench *flags:
+    PYTHONPATH=evals/src python3 -m quipu_evals.emergent.cli {{flags}}
+
+crucible-arena *flags:
+    PYTHONPATH=evals/src python3 -m quipu_evals.crucible.server {{flags}}
+
 ci:
     python3 scripts/check_format.py --check
     python3 scripts/run_tests.py

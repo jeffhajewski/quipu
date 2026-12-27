@@ -1479,6 +1479,7 @@
       <button class="world-tab" data-world="alchemists_lockbox">02 // Signal Foundry</button>
       <button class="world-tab" data-world="isomorphic_worlds">03 // Tri-Realm Isomorphism</button>
       <button class="world-tab" data-world="quantum_fork_chambers">04 // Schrodinger's Vaults</button>
+      <button class="world-tab" data-world="glyph_archive_maze">05 // Wall-Glyph Archive</button>
     </nav>
 
     <div class="masthead-right">
@@ -2487,6 +2488,10 @@
     quantum_vault: {
       dark:  { bg: [0.036, 0.058, 0.086], floor: [0.088, 0.134, 0.186], bevel: [0.055, 0.086, 0.125], wall: [0.138, 0.208, 0.285], wallCap: [0.195, 0.285, 0.375], rim: [0.08, 0.70, 0.52], sky: [0.24, 0.35, 0.42], ground: [0.07, 0.12, 0.14] },
       light: { bg: [0.908, 0.940, 0.960], floor: [0.955, 0.978, 0.988], bevel: [0.800, 0.860, 0.898], wall: [0.605, 0.695, 0.762], wallCap: [0.708, 0.788, 0.842], rim: [0.05, 0.60, 0.44], sky: [0.60, 0.69, 0.74], ground: [0.35, 0.42, 0.45] }
+    },
+    glyph_archive: {
+      dark:  { bg: [0.052, 0.048, 0.068], floor: [0.128, 0.118, 0.156], bevel: [0.082, 0.076, 0.105], wall: [0.205, 0.188, 0.242], wallCap: [0.285, 0.260, 0.330], rim: [0.86, 0.62, 0.18], sky: [0.32, 0.28, 0.38], ground: [0.10, 0.09, 0.13] },
+      light: { bg: [0.935, 0.926, 0.948], floor: [0.972, 0.966, 0.980], bevel: [0.842, 0.828, 0.868], wall: [0.675, 0.652, 0.718], wallCap: [0.768, 0.748, 0.808], rim: [0.78, 0.52, 0.10], sky: [0.66, 0.63, 0.72], ground: [0.42, 0.39, 0.45] }
     }
   };
 
@@ -2594,6 +2599,7 @@
       return "hydraulic_cavern";
     }
     if (vs && vs.renderer === "quantum_vault" || worldId === "quantum_fork_chambers") return "quantum_vault";
+    if (vs && vs.renderer === "glyph_archive" || worldId === "glyph_archive_maze") return "glyph_archive";
     return "obsidian_citadel";
   }
 
@@ -3633,7 +3639,8 @@
       shifting_labyrinth: "Guide the 3D explorer drone through the obsidian corridors, vent relief valves when sealed, and reach the emerald Portal Spire.",
       alchemists_lockbox: "Align Resonator Alpha, couple Phase Beta, vent the Surge Coil, unlock Gamma Gate, and ignite the Catalyst Vault in exact sequence.",
       isomorphic_worlds: "Transfer abstract causal operator topology ([BufferRelief] -> [TwoPhaseLeaseGate] -> [GatedCommit]) across zero-lexical physical domains.",
-      quantum_fork_chambers: "Audit beacon calibration seals, probe uncertain vault bolts inside Copy-on-Write branches, and pull only the verified safe lever."
+      quantum_fork_chambers: "Audit beacon calibration seals, probe uncertain vault bolts inside Copy-on-Write branches, and pull only the verified safe lever.",
+      glyph_archive_maze: "Remember carved wall-glyph murals, flood-complement tablets, keystone inversions, and rotated compass paths across expeditions to unseal 1-shot escape vaults."
     };
 
     const whatChangedFallback = ep === 1
