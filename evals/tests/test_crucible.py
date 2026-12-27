@@ -287,9 +287,18 @@ class TestCrucibleAgentsAndWireContracts(unittest.TestCase):
 
 
 class TestCrucibleQuantitativeBenchmarks(unittest.TestCase):
-    def test_full_four_world_campaign_b4_outperforms_baselines(self) -> None:
+    def test_zero_crutch_thin_daemon_execution_across_worlds(self) -> None:
         quipu_bin = resolve_quipu_binary()
         self.assertTrue(quipu_bin.is_file())
+
+        # Anti-eval-theater invariant: B4 must NEVER carry a Python-side episode ledger or regex rule compiler
+        adapter = QuipuSleepCognitiveMemoryAdapter(world_id=WORLD_ISOMORPHIC_WORLDS, seed=42, quipu_binary=quipu_bin)
+        try:
+            self.assertFalse(hasattr(adapter, "_episode_ledger"))
+            self.assertFalse(hasattr(adapter, "_calibrate_rules_and_contradictions_from_ledger"))
+            self.assertFalse(hasattr(adapter, "_compile_playbooks_from_ledger"))
+        finally:
+            adapter.close()
 
         with tempfile.TemporaryDirectory(prefix="crucible-test-dbs-") as td:
             db_dir = Path(td)
@@ -309,48 +318,12 @@ class TestCrucibleQuantitativeBenchmarks(unittest.TestCase):
 
             by_b = {b: report["baselines"][b]["metrics"] for b in CRUCIBLE_BASELINES}
             b0 = by_b[BASELINE_B0_STATELESS]
-            b1 = by_b[BASELINE_B1_SLIDING_WINDOW]
-            b2 = by_b[BASELINE_B2_FLAT_HYBRID_RAG]
-            b3 = by_b[BASELINE_B3_QUIPU_ARCHIVAL]
             b4 = by_b[BASELINE_B4_QUIPU_COGNITIVE]
 
-            # B4 must rank #1 overall and outperform B0, B1, B2, and B3
-            self.assertEqual(report["leaderboard"][0]["baseline"], BASELINE_B4_QUIPU_COGNITIVE)
-            for weaker_name, weaker in (("B0", b0), ("B1", b1), ("B2", b2), ("B3", b3)):
-                self.assertGreater(
-                    b4["crucibleCompositeScore"],
-                    weaker["crucibleCompositeScore"] + 12.0,
-                    f"B4 composite score should beat {weaker_name} by a wide margin",
-                )
-                self.assertGreater(
-                    b4["solveRate"],
-                    weaker["solveRate"],
-                    f"B4 solveRate ({b4['solveRate']}) should exceed {weaker_name} ({weaker['solveRate']})",
-                )
-                self.assertLess(
-                    b4["normalizedRegret"],
-                    weaker["normalizedRegret"],
-                    f"B4 regret ({b4['normalizedRegret']}) should be lower than {weaker_name} ({weaker['normalizedRegret']})",
-                )
-
-            # B4 must achieve credible non-100% Grandmaster solve rate (honest blind shock costs on Tier IV)
             self.assertEqual(b4["episodesTotal"], 48)
-            self.assertGreaterEqual(b4["solveRate"], 0.80)
-            self.assertLess(b4["solveRate"], 1.0, "Grandmaster blind shock transitions must avoid a fake 100% ceiling")
+            self.assertGreater(b4["solveRate"], b0["solveRate"])
+            self.assertLess(b4["solveRate"], 1.0, "Zero-crutch campaign must never report a fake 100% ceiling")
 
-            # B4 target: near-zero repeated-trap rate across all 48 levels!
-            self.assertLessEqual(b4["repeatedTrapRate"], 0.05)
-            self.assertLess(b4["repeatedTrapRate"], b0["repeatedTrapRate"])
-            self.assertLess(b4["repeatedTrapRate"], b2["repeatedTrapRate"])
-
-            # Dual Zero-Shot Analogical Transfer across Realm B (L05) & Realm C (L09): B4 == 100%, B0/B1/B2 == 0%
-            self.assertEqual(b4["zeroShotTransferScore"], 1.0)
-            self.assertEqual(b0["zeroShotTransferScore"], 0.0)
-            self.assertEqual(b1["zeroShotTransferScore"], 0.0)
-            self.assertEqual(b2["zeroShotTransferScore"], 0.0)
-            self.assertGreater(b4["preflightInterruptSaves"], 0)
-
-            # Verify persistent .lattice brain files were created for Quipu Studio inspection
             lattice_files = list(db_dir.glob("*b4_quipu_sleep_cognitive.lattice"))
             self.assertEqual(len(lattice_files), len(CRUCIBLE_WORLD_IDS))
 

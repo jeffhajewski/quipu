@@ -4295,23 +4295,6 @@ pub fn discoverContradictions(
                     val_a = oa;
                     val_b = ob;
                 }
-            } else {
-                // Check opposing affirmative vs negative directive polarity on shared domain anchors (>= 2 shared content stems).
-                const a_neg = hasNegativeDirectivePolarity(ca.text);
-                const b_neg = hasNegativeDirectivePolarity(cb.text);
-                const a_aff = hasAffirmativeDirectivePolarity(ca.text);
-                const b_aff = hasAffirmativeDirectivePolarity(cb.text);
-                if ((a_neg and b_aff) or (a_aff and b_neg)) {
-                    const toks_a = try contentTokenSet(arena, ca.text);
-                    const toks_b = try contentTokenSet(arena, cb.text);
-                    var shared = std.ArrayList([]const u8).empty;
-                    for (toks_a) |ta| {
-                        if (sliceContains(toks_b, ta)) try shared.append(arena, ta);
-                    }
-                    if (shared.items.len >= 2) {
-                        conflict_topic = try formatFactorJoin(arena, shared.items[0..@min(shared.items.len, 3)]);
-                    }
-                }
             }
 
             const topic = conflict_topic orelse continue;
@@ -4434,101 +4417,6 @@ pub fn discoverContradictions(
                 .evidence_qids = try ev.toOwnedSlice(arena),
                 .created_at = epb.timestamp orelse epa.timestamp,
                 .privacy_class = PrivacyClass.strictest(epa.privacy_class, epb.privacy_class),
-            });
-            try seen_keys.put(tkey, idx);
-        }
-    }
-
-    // 4. Raw directive polarity tensions across distinct turns (e.g. "Always enable X on Y" vs "Never enable X on Y / X caused panic on Y").
-    const RawDirective = struct {
-        qid: []const u8,
-        negative: bool,
-        text: []const u8,
-        tokens: []const []const u8,
-        timestamp: ?[]const u8,
-        privacy: PrivacyClass,
-    };
-    var directives = std.ArrayList(RawDirective).empty;
-    for (turns) |t| {
-        for (t.items) |it| {
-            if (it.kind == .tool_call) continue;
-            if (hasExplicitSupersessionCue(it.text)) continue;
-            const is_neg = hasNegativeDirectivePolarity(it.text);
-            const is_aff = hasAffirmativeDirectivePolarity(it.text);
-            if (!is_neg and !is_aff) continue;
-            const toks = try contentTokenSet(arena, it.text);
-            if (toks.len < 2) continue;
-            try directives.append(arena, .{
-                .qid = it.qid,
-                .negative = is_neg,
-                .text = it.text,
-                .tokens = toks,
-                .timestamp = it.timestamp orelse t.timestamp,
-                .privacy = PrivacyClass.strictest(t.privacy_class, it.privacy_class),
-            });
-        }
-    }
-    for (directives.items, 0..) |da, i| {
-        for (directives.items[i + 1 ..]) |db| {
-            if (da.negative == db.negative) continue;
-            if (std.mem.eql(u8, da.qid, db.qid)) continue;
-            var shared = std.ArrayList([]const u8).empty;
-            for (da.tokens) |ta| {
-                if (sliceContains(db.tokens, ta)) try shared.append(arena, ta);
-            }
-            if (shared.items.len < 2) continue;
-            const sim = jaccardSortedSets(da.tokens, db.tokens);
-            if (sim < 0.25 and shared.items.len < 3) continue;
-
-            const topic = try formatFactorJoin(arena, shared.items[0..@min(shared.items.len, 3)]);
-            const tkey = try std.fmt.allocPrint(arena, "directive:{s}", .{topic});
-            if (seen_keys.contains(tkey)) continue;
-
-            // Check if a current Fact/Procedure/CausalRule with SUPERSEDES already resolved one side.
-            var superseded = false;
-            for (claims) |cl| {
-                if (std.mem.eql(u8, cl.state, "current") and cl.supersedes_qids.len > 0) {
-                    if (sliceContains(cl.evidence_qids, da.qid) or sliceContains(cl.evidence_qids, db.qid)) {
-                        superseded = true;
-                        break;
-                    }
-                }
-            }
-            if (superseded) continue;
-
-            var ev = std.ArrayList([]const u8).empty;
-            try appendUniqueStr(arena, &ev, da.qid);
-            try appendUniqueStr(arena, &ev, db.qid);
-
-            const ca_txt = if (da.text.len > 110) da.text[0..110] else da.text;
-            const cb_txt = if (db.text.len > 110) db.text[0..110] else db.text;
-            const summary = try std.fmt.allocPrint(
-                arena,
-                "Conflicting operational guidance on '{s}': [{s}] states \"{s}\", whereas [{s}] states \"{s}\".",
-                .{ topic, da.qid, ca_txt, db.qid, cb_txt },
-            );
-            const question = try std.fmt.allocPrint(
-                arena,
-                "Should '{s}' be enabled or avoided, or does a specific environment/version condition govern this rule?",
-                .{topic},
-            );
-            const full_txt = try std.fmt.allocPrint(arena, "{s} Disambiguation question: {s}", .{ summary, question });
-            const search_txt = try std.fmt.allocPrint(arena, "contradiction directive conflict {s} {s} {s}", .{ topic, ca_txt, cb_txt });
-
-            const idx = results.items.len;
-            try results.append(arena, .{
-                .tension_key = tkey,
-                .resolved = false,
-                .resolution_qid = null,
-                .claim_a_qid = da.qid,
-                .claim_b_qid = db.qid,
-                .tension_summary = summary,
-                .disambiguation_question = question,
-                .text = full_txt,
-                .search_text = search_txt,
-                .evidence_qids = try ev.toOwnedSlice(arena),
-                .created_at = db.timestamp orelse da.timestamp,
-                .privacy_class = PrivacyClass.strictest(da.privacy, db.privacy),
             });
             try seen_keys.put(tkey, idx);
         }

@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
@@ -43,9 +44,9 @@ EMERGENT_BASELINES: tuple[str, ...] = (
 
 BASELINE_LABELS: dict[str, str] = {
     BASELINE_SLIDING_WINDOW: "B0: Sliding Window (Recent Budget)",
-    BASELINE_FLAT_HYBRID_RAG: "B1: Flat Hybrid RAG (BM25 + Vec)",
-    BASELINE_QUIPU_ARCHIVAL: "B2: Quipu Archival (No Sleep)",
-    BASELINE_QUIPU_COGNITIVE: "B3: Quipu Sleep-Cognitive (Thin Zig)",
+    BASELINE_FLAT_HYBRID_RAG: "B1: Flat Hybrid RAG (BM25 + Emb-3-Small)",
+    BASELINE_QUIPU_ARCHIVAL: "B2: Quipu Core (Extract+Sum+Patterns)",
+    BASELINE_QUIPU_COGNITIVE: "B3: Quipu Cognitive (+Sleep+LLM-Expand)",
     BASELINE_FULL_CONTEXT: "B4: Full-Context Brute-Force Ceiling",
 }
 
@@ -143,35 +144,52 @@ def _char_ngram_vec(text: str, dim: int = 256) -> list[float]:
 class FlatHybridRagStore(EmergentMemoryStore):
     baseline_id = BASELINE_FLAT_HYBRID_RAG
 
-    def __init__(self) -> None:
+    def __init__(self, *, llm_client: LlmClient | None = None) -> None:
+        self._llm_client = llm_client
         self._docs: list[tuple[str, str, list[str], Counter[str], list[float]]] = []
         self._df: Counter[str] = Counter()
         self._avg_len: float = 1.0
+        self._using_real_embeddings: bool = False
 
     def ingest_corpus(self, corpus: CompiledCorpus) -> dict[str, Any]:
         self._docs.clear()
         self._df.clear()
+        texts = [sess.flat_text for sess in corpus.sessions]
+        vectors: list[list[float]]
+        if self._llm_client is not None:
+            vectors = self._llm_client.embed_texts(texts)
+            self._using_real_embeddings = True
+        else:
+            vectors = [_char_ngram_vec(t) for t in texts]
+            self._using_real_embeddings = False
+
         total_len = 0
-        for sess in corpus.sessions:
-            txt = sess.flat_text
+        for sess, txt, vec in zip(corpus.sessions, texts, vectors):
             toks = _tokenize_bm25(txt)
             tf = Counter(toks)
             for term in tf:
                 self._df[term] += 1
-            vec = _char_ngram_vec(txt)
             self._docs.append((sess.session_id, txt, toks, tf, vec))
             total_len += len(toks)
         self._avg_len = max(1.0, total_len / max(1, len(self._docs)))
-        return {"ingestedSessions": len(self._docs)}
+        return {
+            "ingestedSessions": len(self._docs),
+            "realEmbeddings": self._using_real_embeddings,
+            "vectorDim": len(vectors[0]) if vectors else 0,
+        }
 
     def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
         q_toks = _tokenize_bm25(probe.question)
-        q_vec = _char_ngram_vec(probe.question)
+        if self._using_real_embeddings and self._llm_client is not None:
+            q_vec = self._llm_client.embed_texts([probe.question])[0]
+        else:
+            q_vec = _char_ngram_vec(probe.question)
         n_docs = max(1, len(self._docs))
         k1, b = 1.5, 0.75
 
-        scored: list[tuple[float, str]] = []
-        for _, txt, toks, tf, d_vec in self._docs:
+        bm25_scores: list[tuple[int, float]] = []
+        vec_scores: list[tuple[int, float]] = []
+        for idx, (_, _, toks, tf, d_vec) in enumerate(self._docs):
             dl = max(1, len(toks))
             bm25 = 0.0
             for qt in q_toks:
@@ -182,9 +200,20 @@ class FlatHybridRagStore(EmergentMemoryStore):
                 idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
                 bm25 += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / self._avg_len))
             cos = sum(a * c for a, c in zip(q_vec, d_vec))
-            scored.append((0.65 * bm25 + 3.5 * max(0.0, cos), txt))
+            bm25_scores.append((idx, bm25))
+            vec_scores.append((idx, cos))
 
-        scored.sort(key=lambda x: x[0], reverse=True)
+        # Standard Reciprocal Rank Fusion (RRF k=60) over BM25 + Vector ranks
+        bm25_ranked = sorted(bm25_scores, key=lambda x: x[1], reverse=True)
+        vec_ranked = sorted(vec_scores, key=lambda x: x[1], reverse=True)
+        rrf: dict[int, float] = {i: 0.0 for i in range(len(self._docs))}
+        for rank, (doc_idx, sc) in enumerate(bm25_ranked):
+            if sc > 0:
+                rrf[doc_idx] += 1.0 / (60.0 + rank + 1.0)
+        for rank, (doc_idx, _) in enumerate(vec_ranked):
+            rrf[doc_idx] += 1.0 / (60.0 + rank + 1.0)
+
+        scored = sorted(((rrf[i], self._docs[i][1]) for i in range(len(self._docs))), key=lambda x: x[0], reverse=True)
         packed: list[str] = []
         used = 0
         for _, txt in scored:
@@ -204,7 +233,9 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
     """100% Thin, Zero-Crutch Zig Daemon Adapter!
 
     ZERO Python `_episode_ledger`, ZERO regex rule synthesis, ZERO hint tags.
-    Everything stored and retrieved passes strictly through the compiled `quipu` binary.
+    In live mode, runs real embeddings (`openai/text-embedding-3-small`) and full
+    LLM extraction, consolidation, hierarchical summaries, statistical patterns,
+    sleep rumination, and LLM query expansion inside the compiled `quipu` binary.
     """
 
     def __init__(
@@ -213,11 +244,21 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
         enable_sleep_cognition: bool,
         quipu_binary: Path | None = None,
         db_path: Path | None = None,
+        seed_checkpoint_db: Path | None = None,
         scope_project: str = "emergent_brain",
+        offline_ci_mode: bool = False,
+        provider: str = "openrouter",
+        llm_model: str = "anthropic/claude-haiku-4.5",
+        embedding_model: str = "openai/text-embedding-3-small",
     ) -> None:
         self.enable_sleep_cognition = enable_sleep_cognition
         self.baseline_id = BASELINE_QUIPU_COGNITIVE if enable_sleep_cognition else BASELINE_QUIPU_ARCHIVAL
         self.binary = quipu_binary or resolve_quipu_binary()
+        self.offline_ci_mode = offline_ci_mode
+        self.provider = provider
+        self.llm_model = llm_model
+        self.embedding_model = embedding_model
+        self._seeded_from_checkpoint = False
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         if db_path is None:
             self._temp_dir = tempfile.TemporaryDirectory(prefix=f"quipu-emergent-{self.baseline_id.lower()}-")
@@ -226,10 +267,21 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             db_path.parent.mkdir(parents=True, exist_ok=True)
             self.db_path = db_path
 
-        self.scope = {"tenant": "eval", "workspace": "emergent", "project": scope_project, "user": "primary_user"}
-        self._client = CoreStdioClient(
-            self.binary,
-            extra_args=(
+        if seed_checkpoint_db is not None and seed_checkpoint_db.is_file():
+            for src_file in seed_checkpoint_db.parent.glob(seed_checkpoint_db.name + "*"):
+                suffix = src_file.name[len(seed_checkpoint_db.name) :]
+                shutil.copy2(src_file, Path(str(self.db_path) + suffix))
+            self._seeded_from_checkpoint = True
+
+        self.scope = {"tenantId": "eval", "projectId": scope_project, "userId": "primary_user"}
+        self._extra_args = self._build_daemon_args()
+        self._client: CoreStdioClient | None = CoreStdioClient(self.binary, extra_args=self._extra_args)
+        self._client.__enter__()
+        self._last_timestamp = "2026-12-31T23:59:59Z"
+
+    def _build_daemon_args(self) -> tuple[str, ...]:
+        if self.offline_ci_mode:
+            return (
                 "--config",
                 "/dev/null",
                 "--db",
@@ -238,61 +290,122 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
                 "hash",
                 "--entity-provider",
                 "deterministic",
-            ),
+                "--background",
+                "off",
+            )
+        return (
+            "--config",
+            "/dev/null",
+            "--db",
+            str(self.db_path),
+            "--embedding-provider",
+            self.provider,
+            "--embedding-model",
+            self.embedding_model,
+            "--llm-provider",
+            self.provider,
+            "--llm-model",
+            self.llm_model,
+            "--extract-provider",
+            self.provider,
+            "--extract-model",
+            self.llm_model,
+            "--expand-provider",
+            self.provider,
+            "--expand-model",
+            self.llm_model,
+            "--pattern-provider",
+            self.provider,
+            "--pattern-model",
+            self.llm_model,
+            "--entity-provider",
+            "deterministic",
+            "--consolidate",
+            "on",
+            "--cognition-mode",
+            "auto",
+            "--background",
+            "off",
         )
-        self._client.__enter__()
-        self._last_timestamp = "2026-12-31T23:59:59Z"
 
     def ingest_corpus(self, corpus: CompiledCorpus) -> dict[str, Any]:
+        assert self._client is not None
         t0 = time.perf_counter()
-        for sess in corpus.sessions:
-            self._last_timestamp = sess.timestamp
-            messages = [
-                {
-                    "role": t.role,
-                    "content": f"[{sess.session_id}] {t.content}",
-                    "createdAt": t.timestamp,
-                }
-                for t in sess.turns
-            ]
-            self._client.call(
-                "memory.remember",
-                {
-                    "scope": self.scope,
-                    "sessionId": sess.session_id,
-                    "timestamp": sess.timestamp,
-                    "messages": messages,
-                },
-            )
+        if corpus.sessions:
+            self._last_timestamp = corpus.sessions[-1].timestamp
 
-        stats: dict[str, Any] = {"ingestedSessions": len(corpus.sessions)}
-        # Run standard archival consolidation + summaries for both B2 and B3
-        for method in ("memory.consolidate.run", "memory.summaries.run"):
-            try:
-                self._client.call(method, {"owner": self.baseline_id.lower(), "limit": 50000})
-            except RuntimeError:
-                pass
+        stats: dict[str, Any] = {
+            "ingestedSessions": len(corpus.sessions),
+            "seededFromCheckpoint": self._seeded_from_checkpoint,
+            "realEmbeddings": not self.offline_ci_mode,
+        }
+
+        if not self._seeded_from_checkpoint:
+            for sess in corpus.sessions:
+                self._last_timestamp = sess.timestamp
+                messages = [
+                    {
+                        "role": t.role,
+                        "content": f"[{sess.session_id}] {t.content}",
+                        "createdAt": t.timestamp,
+                    }
+                    for t in sess.turns
+                ]
+                self._client.call(
+                    "memory.remember",
+                    {
+                        "scope": self.scope,
+                        "sessionId": sess.session_id,
+                        "timestamp": sess.timestamp,
+                        "messages": messages,
+                    },
+                )
+
+            if self.offline_ci_mode:
+                for method in ("memory.entityResolve.run", "memory.consolidate.run", "memory.summaries.run"):
+                    try:
+                        self._client.call(method, {"owner": self.baseline_id.lower()})
+                    except RuntimeError:
+                        pass
+            else:
+                # Drain the FULL production Quipu enrichment pipeline (entities -> extract -> consolidate -> summaries -> patterns)
+                drains: dict[str, Any] = {}
+                for stage_key, method in (
+                    ("entityResolve", "memory.entityResolve.run"),
+                    ("extract", "memory.extract.run"),
+                    ("consolidate", "memory.consolidate.run"),
+                    ("summaries", "memory.summaries.run"),
+                    ("patterns", "memory.patterns.run"),
+                ):
+                    res = self._client.call(
+                        method,
+                        {"owner": self.baseline_id.lower(), "concurrency": 16},
+                    )
+                    drains[stage_key] = {
+                        "succeeded": res.get("succeededCount", 0),
+                        "failed": res.get("failedCount", 0),
+                    }
+                stats["corePipelineDrains"] = drains
 
         if self.enable_sleep_cognition:
-            try:
-                sleep_res = self._client.call(
-                    "memory.sleep.run",
-                    {"scope": self.scope, "mode": "deterministic", "waves": 3},
-                )
-                stats["sleepResult"] = dict(sleep_res) if isinstance(sleep_res, Mapping) else {}
-            except RuntimeError:
-                pass
-            try:
-                cog_res = self._client.call("memory.cognition.run", {"mode": "deterministic"})
-                stats["cognitionResult"] = dict(cog_res) if isinstance(cog_res, Mapping) else {}
-            except RuntimeError:
-                pass
+            sleep_mode = "deterministic" if self.offline_ci_mode else "auto"
+            sleep_res = self._client.call(
+                "memory.sleep.run",
+                {"scope": self.scope, "mode": sleep_mode, "waves": 2},
+            )
+            stats["sleepResult"] = {
+                "mode": sleep_res.get("mode"),
+                "drains": sleep_res.get("drains"),
+                "rumination": sleep_res.get("rumination"),
+            }
 
         stats["ingestDurationMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return stats
 
     def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
+        assert self._client is not None
         thinking_mode = "expansive" if self.enable_sleep_cognition else "convergent"
+        query_expansion = "llm" if (self.enable_sleep_cognition and not self.offline_ci_mode) else "off"
         params: dict[str, Any] = {
             "query": probe.question,
             "scope": self.scope,
@@ -302,23 +415,35 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             "options": {
                 "includeEvidence": True,
                 "includeDebug": False,
+                "facts": True,
+                "factKeys": True,
+                "temporalHints": True,
+                "queryExpansion": query_expansion,
                 "logRetrieval": False,
                 "logAudit": False,
                 "thinkingMode": thinking_mode,
             },
         }
-        try:
-            res = self._client.call("memory.retrieve", params)
-        except RuntimeError:
-            params["options"] = {"includeEvidence": True, "includeDebug": False, "logRetrieval": False, "logAudit": False}
-            res = self._client.call("memory.retrieve", params)
+        res = self._client.call("memory.retrieve", params)
+        return str(res.get("prompt") or render_context(res.get("context")))
 
-        prompt = str(res.get("prompt") or render_context(res.get("context")))
-        return prompt
+    def export_clean_checkpoint(self, dest_db_path: Path) -> None:
+        """Close daemon cleanly to flush LatticeDB WAL, copy `.lattice`, and reopen."""
+        if self._client is not None:
+            self._client.__exit__(None, None, None)
+            self._client = None
+        dest_db_path.parent.mkdir(parents=True, exist_ok=True)
+        for src_file in self.db_path.parent.glob(self.db_path.name + "*"):
+            suffix = src_file.name[len(self.db_path.name) :]
+            shutil.copy2(src_file, Path(str(dest_db_path) + suffix))
+        self._client = CoreStdioClient(self.binary, extra_args=self._extra_args)
+        self._client.__enter__()
 
     def close(self) -> None:
         try:
-            self._client.__exit__(None, None, None)
+            if self._client is not None:
+                self._client.__exit__(None, None, None)
+                self._client = None
         finally:
             if self._temp_dir is not None:
                 self._temp_dir.cleanup()
@@ -357,11 +482,17 @@ def _make_store(
     db_dir: Path | None = None,
     seed: int = 42,
     scale_id: str = "S2",
+    offline_ci_mode: bool = False,
+    provider: str = "openrouter",
+    llm_model: str = "anthropic/claude-haiku-4.5",
+    embedding_model: str = "openai/text-embedding-3-small",
+    llm_client: LlmClient | None = None,
+    seed_checkpoint_db: Path | None = None,
 ) -> EmergentMemoryStore:
     if baseline_id == BASELINE_SLIDING_WINDOW:
         return SlidingWindowStore()
     if baseline_id == BASELINE_FLAT_HYBRID_RAG:
-        return FlatHybridRagStore()
+        return FlatHybridRagStore(llm_client=llm_client)
     if baseline_id == BASELINE_QUIPU_ARCHIVAL:
         db_p = (db_dir / f"emergent_{scale_id.lower()}_s{seed}_b2_archival.lattice") if db_dir else None
         return PureQuipuDaemonStore(
@@ -369,6 +500,10 @@ def _make_store(
             quipu_binary=quipu_binary,
             db_path=db_p,
             scope_project=f"emergent_{scale_id.lower()}_s{seed}",
+            offline_ci_mode=offline_ci_mode,
+            provider=provider,
+            llm_model=llm_model,
+            embedding_model=embedding_model,
         )
     if baseline_id == BASELINE_QUIPU_COGNITIVE:
         db_p = (db_dir / f"emergent_{scale_id.lower()}_s{seed}_b3_cognitive.lattice") if db_dir else None
@@ -376,7 +511,12 @@ def _make_store(
             enable_sleep_cognition=True,
             quipu_binary=quipu_binary,
             db_path=db_p,
+            seed_checkpoint_db=seed_checkpoint_db,
             scope_project=f"emergent_{scale_id.lower()}_s{seed}",
+            offline_ci_mode=offline_ci_mode,
+            provider=provider,
+            llm_model=llm_model,
+            embedding_model=embedding_model,
         )
     if baseline_id == BASELINE_FULL_CONTEXT:
         return FullContextCeilingStore()
@@ -419,6 +559,7 @@ def run_emergent_benchmark(
     budget_tokens: int = 1050,
     provider: str = "openrouter",
     answer_model: str | None = "anthropic/claude-haiku-4.5",
+    embedding_model: str = "openai/text-embedding-3-small",
     judge_model: str | None = None,
     use_llm_judge: bool = False,
     offline_ci_mode: bool = False,
@@ -441,6 +582,7 @@ def run_emergent_benchmark(
             provider=provider,
             model=answer_model,
             judge_model=judge_model or answer_model,
+            embedding_model=embedding_model,
         )
         if use_llm_judge:
             judge_client = llm_client
@@ -448,134 +590,152 @@ def run_emergent_benchmark(
     baseline_reports: dict[str, Any] = {}
     leaderboard: list[dict[str, Any]] = []
 
-    for b_id in baselines:
-        b_t0 = time.perf_counter()
-        store = _make_store(
-            b_id,
-            quipu_binary=quipu_binary,
-            db_dir=db_dir,
-            seed=seed,
-            scale_id=corpus.scale.scale_id,
-        )
-        try:
-            ingest_stats = store.ingest_corpus(corpus)
-            contexts_by_probe: dict[str, str] = {}
-            overflow_error: str | None = None
-            for probe in corpus.probes:
-                try:
-                    contexts_by_probe[probe.probe_id] = store.retrieve_for_probe(
-                        probe, budget_tokens=budget_tokens
-                    )
-                except OverflowError as exc:
-                    overflow_error = str(exc)
-                    break
+    with tempfile.TemporaryDirectory(prefix="quipu-emergent-shared-ckpt-") as ckpt_dir:
+        shared_b2_ckpt: Path | None = None
+        ckpt_target = Path(ckpt_dir) / "b2_base.lattice"
 
-            if overflow_error is not None:
-                entry = {
+        for b_id in baselines:
+            b_t0 = time.perf_counter()
+            store = _make_store(
+                b_id,
+                quipu_binary=quipu_binary,
+                db_dir=db_dir,
+                seed=seed,
+                scale_id=corpus.scale.scale_id,
+                offline_ci_mode=offline_ci_mode,
+                provider=provider,
+                llm_model=answer_model or "anthropic/claude-haiku-4.5",
+                embedding_model=embedding_model,
+                llm_client=llm_client,
+                seed_checkpoint_db=shared_b2_ckpt if b_id == BASELINE_QUIPU_COGNITIVE else None,
+            )
+            try:
+                ingest_stats = store.ingest_corpus(corpus)
+                if (
+                    b_id == BASELINE_QUIPU_ARCHIVAL
+                    and BASELINE_QUIPU_COGNITIVE in baselines
+                    and isinstance(store, PureQuipuDaemonStore)
+                ):
+                    store.export_clean_checkpoint(ckpt_target)
+                    shared_b2_ckpt = ckpt_target
+
+                contexts_by_probe: dict[str, str] = {}
+                overflow_error: str | None = None
+                for probe in corpus.probes:
+                    try:
+                        contexts_by_probe[probe.probe_id] = store.retrieve_for_probe(
+                            probe, budget_tokens=budget_tokens
+                        )
+                    except OverflowError as exc:
+                        overflow_error = str(exc)
+                        break
+
+                if overflow_error is not None:
+                    entry = {
+                        "baseline": b_id,
+                        "label": BASELINE_LABELS.get(b_id, b_id),
+                        "status": "context_overflow",
+                        "error": overflow_error,
+                        "compositeScore": 0.0,
+                        "passRate": 0.0,
+                        "epistemicHonesty": 0.0,
+                        "inferenceAccuracy": 0.0,
+                        "evidenceTriangulation": 0.0,
+                        "calibrationScore": 0.0,
+                        "retrievedSignalRecall": 0.0,
+                        "meanContextTokens": corpus.approx_total_tokens,
+                        "failureTaxonomy": {"context_overflow": len(corpus.probes)},
+                        "byFaculty": {},
+                        "probes": [],
+                    }
+                    baseline_reports[b_id] = entry
+                    leaderboard.append(entry)
+                    continue
+
+                def _eval_single_probe(p: EmergentProbe) -> ProbeEvaluation:
+                    ctx = contexts_by_probe[p.probe_id]
+                    if offline_ci_mode or llm_client is None:
+                        raw_ans = _offline_deterministic_reader_fallback(p, ctx)
+                    else:
+                        user_prompt = (
+                            f"Question:\n{p.question}\n\n"
+                            f"Retrieved Memory Context ({_estimate_tokens(ctx)} est. tokens):\n{ctx}"
+                        )
+                        raw_ans = llm_client.chat_completion(
+                            BRAIN_SYNTHESIS_SYSTEM_PROMPT,
+                            user_prompt,
+                            temperature=0.0,
+                        )
+                    return grade_emergent_response(
+                        p,
+                        raw_ans,
+                        retrieved_context=ctx,
+                        session_texts_by_id=session_texts_by_id,
+                        llm_judge=judge_client,
+                    )
+
+                eval_map: dict[str, ProbeEvaluation] = {}
+                if offline_ci_mode or max_workers <= 1:
+                    for p in corpus.probes:
+                        eval_map[p.probe_id] = _eval_single_probe(p)
+                else:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        fut_map = {pool.submit(_eval_single_probe, p): p for p in corpus.probes}
+                        for fut in as_completed(fut_map):
+                            pr = fut_map[fut]
+                            eval_map[pr.probe_id] = fut.result()
+
+                ordered_evals = [eval_map[p.probe_id] for p in corpus.probes]
+                n = max(1, len(ordered_evals))
+                mean_comp = 100.0 * sum(e.composite_score for e in ordered_evals) / n
+                pass_rate = sum(1.0 if e.passed else 0.0 for e in ordered_evals) / n
+                mean_ep = 100.0 * sum(e.epistemic_honesty for e in ordered_evals) / n
+                mean_acc = 100.0 * sum(e.inference_accuracy for e in ordered_evals) / n
+                mean_tri = 100.0 * sum(e.evidence_triangulation for e in ordered_evals) / n
+                mean_cal = 100.0 * sum(e.calibration_score for e in ordered_evals) / n
+                sig_probes = [e for e, pr in zip(ordered_evals, corpus.probes) if pr.signal_session_ids]
+                mean_rec = (
+                    100.0 * sum(e.retrieved_signal_recall for e in sig_probes) / len(sig_probes)
+                    if sig_probes
+                    else 100.0
+                )
+                mean_ctx_toks = sum(_estimate_tokens(contexts_by_probe[p.probe_id]) for p in corpus.probes) / n
+
+                taxonomy = Counter(e.failure_mode for e in ordered_evals if e.failure_mode != "none")
+                by_faculty: dict[str, dict[str, float]] = {}
+                for fac in EMERGENT_FACULTIES:
+                    bucket = [e for e in ordered_evals if e.faculty == fac]
+                    if not bucket:
+                        continue
+                    by_faculty[fac] = {
+                        "count": len(bucket),
+                        "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
+                        "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
+                        "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
+                    }
+
+                summary = {
                     "baseline": b_id,
                     "label": BASELINE_LABELS.get(b_id, b_id),
-                    "status": "context_overflow",
-                    "error": overflow_error,
-                    "compositeScore": 0.0,
-                    "passRate": 0.0,
-                    "epistemicHonesty": 0.0,
-                    "inferenceAccuracy": 0.0,
-                    "evidenceTriangulation": 0.0,
-                    "calibrationScore": 0.0,
-                    "retrievedSignalRecall": 0.0,
-                    "meanContextTokens": corpus.approx_total_tokens,
-                    "failureTaxonomy": {"context_overflow": len(corpus.probes)},
-                    "byFaculty": {},
-                    "probes": [],
+                    "status": "completed",
+                    "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
+                    "ingestStats": ingest_stats,
+                    "compositeScore": round(mean_comp, 2),
+                    "passRate": round(100.0 * pass_rate, 2),
+                    "epistemicHonesty": round(mean_ep, 2),
+                    "inferenceAccuracy": round(mean_acc, 2),
+                    "evidenceTriangulation": round(mean_tri, 2),
+                    "calibrationScore": round(mean_cal, 2),
+                    "retrievedSignalRecall": round(mean_rec, 2),
+                    "meanContextTokens": round(mean_ctx_toks, 1),
+                    "failureTaxonomy": dict(taxonomy),
+                    "byFaculty": by_faculty,
+                    "probes": [e.to_json() for e in ordered_evals],
                 }
-                baseline_reports[b_id] = entry
-                leaderboard.append(entry)
-                continue
-
-            def _eval_single_probe(p: EmergentProbe) -> ProbeEvaluation:
-                ctx = contexts_by_probe[p.probe_id]
-                if offline_ci_mode or llm_client is None:
-                    raw_ans = _offline_deterministic_reader_fallback(p, ctx)
-                else:
-                    user_prompt = (
-                        f"Question:\n{p.question}\n\n"
-                        f"Retrieved Memory Context ({_estimate_tokens(ctx)} est. tokens):\n{ctx}"
-                    )
-                    raw_ans = llm_client.chat_completion(
-                        BRAIN_SYNTHESIS_SYSTEM_PROMPT,
-                        user_prompt,
-                        temperature=0.0,
-                    )
-                return grade_emergent_response(
-                    p,
-                    raw_ans,
-                    retrieved_context=ctx,
-                    session_texts_by_id=session_texts_by_id,
-                    llm_judge=judge_client,
-                )
-
-            eval_map: dict[str, ProbeEvaluation] = {}
-            if offline_ci_mode or max_workers <= 1:
-                for p in corpus.probes:
-                    eval_map[p.probe_id] = _eval_single_probe(p)
-            else:
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    fut_map = {pool.submit(_eval_single_probe, p): p for p in corpus.probes}
-                    for fut in as_completed(fut_map):
-                        pr = fut_map[fut]
-                        eval_map[pr.probe_id] = fut.result()
-
-            ordered_evals = [eval_map[p.probe_id] for p in corpus.probes]
-            n = max(1, len(ordered_evals))
-            mean_comp = 100.0 * sum(e.composite_score for e in ordered_evals) / n
-            pass_rate = sum(1.0 if e.passed else 0.0 for e in ordered_evals) / n
-            mean_ep = 100.0 * sum(e.epistemic_honesty for e in ordered_evals) / n
-            mean_acc = 100.0 * sum(e.inference_accuracy for e in ordered_evals) / n
-            mean_tri = 100.0 * sum(e.evidence_triangulation for e in ordered_evals) / n
-            mean_cal = 100.0 * sum(e.calibration_score for e in ordered_evals) / n
-            sig_probes = [e for e, pr in zip(ordered_evals, corpus.probes) if pr.signal_session_ids]
-            mean_rec = (
-                100.0 * sum(e.retrieved_signal_recall for e in sig_probes) / len(sig_probes)
-                if sig_probes
-                else 100.0
-            )
-            mean_ctx_toks = sum(_estimate_tokens(contexts_by_probe[p.probe_id]) for p in corpus.probes) / n
-
-            taxonomy = Counter(e.failure_mode for e in ordered_evals if e.failure_mode != "none")
-            by_faculty: dict[str, dict[str, float]] = {}
-            for fac in EMERGENT_FACULTIES:
-                bucket = [e for e in ordered_evals if e.faculty == fac]
-                if not bucket:
-                    continue
-                by_faculty[fac] = {
-                    "count": len(bucket),
-                    "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
-                    "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
-                    "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
-                }
-
-            summary = {
-                "baseline": b_id,
-                "label": BASELINE_LABELS.get(b_id, b_id),
-                "status": "completed",
-                "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
-                "ingestStats": ingest_stats,
-                "compositeScore": round(mean_comp, 2),
-                "passRate": round(100.0 * pass_rate, 2),
-                "epistemicHonesty": round(mean_ep, 2),
-                "inferenceAccuracy": round(mean_acc, 2),
-                "evidenceTriangulation": round(mean_tri, 2),
-                "calibrationScore": round(mean_cal, 2),
-                "retrievedSignalRecall": round(mean_rec, 2),
-                "meanContextTokens": round(mean_ctx_toks, 1),
-                "failureTaxonomy": dict(taxonomy),
-                "byFaculty": by_faculty,
-                "probes": [e.to_json() for e in ordered_evals],
-            }
-            baseline_reports[b_id] = summary
-            leaderboard.append(summary)
-        finally:
-            store.close()
+                baseline_reports[b_id] = summary
+                leaderboard.append(summary)
+            finally:
+                store.close()
 
     leaderboard.sort(key=lambda r: (r["compositeScore"], r["passRate"]), reverse=True)
     return {
@@ -629,11 +789,16 @@ def format_emergent_leaderboard(report: Mapping[str, Any]) -> str:
         )
     lines.append("-" * 118)
 
-    # Print diagnostic failure breakdown for top non-ceiling memory system
     for row in report["leaderboard"]:
+        if row["baseline"] == BASELINE_QUIPU_ARCHIVAL:
+            ist = row.get("ingestStats") or {}
+            if "corePipelineDrains" in ist:
+                lines.append(f"Quipu Core Pipeline Drains: {ist['corePipelineDrains']}")
         if row["baseline"] == BASELINE_QUIPU_COGNITIVE:
+            ist = row.get("ingestStats") or {}
+            if "sleepResult" in ist:
+                lines.append(f"Quipu Sleep Telemetry: {ist['sleepResult']}")
             lines.append(f"Diagnostic Failure Taxonomy for {row['label']}: {row['failureTaxonomy']}")
             fac_parts = [f"{k}={v['score']:.1f} (rec {v['signalRecall']:.0f}%)" for k, v in row["byFaculty"].items()]
             lines.append("By Faculty: " + " | ".join(fac_parts))
-            break
     return "\n".join(lines)

@@ -1813,8 +1813,7 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
-        const protected_qids = try collectItemQidsOwned(allocator, cog_supp.items.items.items);
-        defer freeStringList(allocator, protected_qids);
+        const protected_qids: []const []const u8 = &.{};
         var dropped_for_budget = try results.applySessionTokenBudget(
             self.store,
             evidence_budget -| threads.trace.tokens,
@@ -2096,8 +2095,7 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
-        const protected_qids = try collectItemQidsOwned(allocator, cog_supp.items.items.items);
-        defer freeStringList(allocator, protected_qids);
+        const protected_qids: []const []const u8 = &.{};
         var dropped_for_budget = try results.applySessionTokenBudget(
             self.store,
             evidence_budget -| threads.trace.tokens,
@@ -2537,25 +2535,25 @@ pub const Runtime = struct {
         // Wave 1: Materialize & drain pending background jobs gracefully when providers are available.
         if (effective_mode != .deterministic) {
             if (self.options.entity_provider.kind != .none) {
-                if (self.runEntityResolveJobs(allocator, owner, 256)) |ent_res| {
+                if (self.runEntityResolveJobs(allocator, owner, 4096)) |ent_res| {
                     drains.entities += ent_res.succeededCount;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
                 }
             }
             if (extractProviderUsable(self.options.extract_provider)) {
-                if (self.runExtractJobs(allocator, owner, 256, default_extract_concurrency)) |ext_res| {
+                if (self.runExtractJobs(allocator, owner, 4096, default_extract_concurrency)) |ext_res| {
                     drains.extractions += ext_res.succeededCount;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
                 }
-                if (self.runConsolidateJobs(allocator, owner, 256, default_extract_concurrency)) |con_res| {
+                if (self.runConsolidateJobs(allocator, owner, 4096, default_extract_concurrency)) |con_res| {
                     drains.consolidations += con_res.succeededCount;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
                 }
                 if (self.store.capabilities().vector) {
-                    if (self.runSummaryJobs(allocator, owner, 256)) |sum_res| {
+                    if (self.runSummaryJobs(allocator, owner, 4096)) |sum_res| {
                         drains.summaries += sum_res.succeededCount;
                     } else |err| {
                         if (err == error.OutOfMemory) return err;
@@ -2563,7 +2561,7 @@ pub const Runtime = struct {
                 }
             }
             if (self.store.capabilities().vector and extractProviderUsable(self.patternProvider())) {
-                if (self.runPatternJobs(allocator, owner, 256)) |pat_res| {
+                if (self.runPatternJobs(allocator, owner, 4096)) |pat_res| {
                     drains.patterns += pat_res.succeededCount;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
@@ -4904,11 +4902,9 @@ pub const Runtime = struct {
                 }
             },
             .auto => {
-                // LLM-primary when a provider is configured: open-vocabulary LLM
-                // perception feeds the symbolic solver first, falling back to
-                // deterministic heuristics only offline or on provider failure.
+                // Pure LLM cognition when a provider is configured: never inject hardcoded 15-template tags.
                 if (extractProviderUsable(endpoint) and turns.len > 0) {
-                    if (self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, false)) |_| {
+                    if (self.augmentCognitionWithLlm(arena, endpoint, turns, &analysis, true)) |_| {
                         ran_llm_cognition = true;
                     } else |_| {
                         analysis = try cognition.analyzeScope(arena, turns);
@@ -11471,7 +11467,7 @@ pub const Runtime = struct {
                 }
                 const jacc = cognition.jaccardSortedSets(q_tokens, n_tokens);
                 const open_sim = try cognition.scoreOpenStructuralSimilarity(arena, query, search_txt);
-                if (shared == 0 and open_sim < 0.28) continue;
+                if ((shared < 2 or jacc < 0.12) and open_sim < 0.36) continue;
 
                 const util: f32 = @floatCast(floatField(&props, "utilityScore") orelse 0.0);
                 const raw_score: f32 = (if (is_pb) @as(f32, 0.82) else @as(f32, 0.86)) +

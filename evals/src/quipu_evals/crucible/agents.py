@@ -627,7 +627,11 @@ class QuipuArchivalMemoryAdapter(MemoryAdapter):
 
 
 class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
-    """B4: Full Quipu cognitive loop (`memory.sleep.run`, `memory.preflight`, `memory.zoom`, `memory.branch.*`)."""
+    """B4: 100% Thin Wire Client for Quipu's Cognitive RPCs (`memory.sleep.run`, `memory.preflight`, `memory.zoom`, `memory.branch.*`).
+
+    ZERO Python `_episode_ledger`, ZERO Python rule induction, ZERO Python playbook regexes.
+    Every cognitive artifact comes strictly from the compiled `quipu` Zig daemon.
+    """
 
     baseline_id = BASELINE_B4_QUIPU_COGNITIVE
 
@@ -639,7 +643,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         budget_tokens: int = 520,
         quipu_binary: str | Path | None = None,
         db_path: Path | None = None,
-        cognition_mode: str = "deterministic",
+        cognition_mode: str = "auto",
         llm_provider: str | None = None,
         llm_model: str | None = None,
         llm_base_url: str | None = None,
@@ -659,36 +663,29 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         self._supports_preflight_rpc: bool | None = None
         self._supports_zoom_rpc: bool | None = None
         self._supports_branch_rpc: bool | None = None
-
         self._active_branch_id: str | None = None
-        self._shadow_branch_events: list[dict[str, Any]] = []
-        self._episode_ledger: dict[int, list[dict[str, Any]]] = {}
 
-        self._active_rules: list[dict[str, Any]] = []
-        self._superseded_safe_pairs: set[tuple[str, str]] = set()
-        self._falsified_items: list[dict[str, Any]] = []
-        self._compiled_playbooks: list[dict[str, Any]] = []
-        self._resolved_contradictions: list[dict[str, Any]] = []
-        self._induced_mechanisms: list[dict[str, Any]] = []
-        self._illuminated_wakeups: list[dict[str, Any]] = []
+        self._daemon_rules: list[dict[str, Any]] = []
+        self._daemon_playbooks: list[dict[str, Any]] = []
+        self._daemon_contradictions: list[dict[str, Any]] = []
+        self._daemon_hypotheses: list[dict[str, Any]] = []
+        self._daemon_mechanisms: list[dict[str, Any]] = []
 
     def build_mental_model(self, packet: MemoryPacket) -> dict[str, Any]:
-        rules = [r["text"] for r in self._active_rules]
-        for sf1, sf2 in sorted(self._superseded_safe_pairs):
-            rules.append(f"Post-shift safe override: {sf1} + {sf2} verified SAFE.")
-        for m in self._induced_mechanisms[:2]:
-            rules.append(m["text"][:140])
-        playbooks = [pb["text"] for pb in self._compiled_playbooks]
-        contradictions = [c["text"] for c in self._resolved_contradictions]
-        dead_ends = [f["text"] for f in self._falsified_items[-6:]]
+        rules = [str(r.get("text") or "")[:140] for r in self._daemon_rules]
+        for m in self._daemon_mechanisms[:2]:
+            rules.append(str(m.get("text") or "")[:140])
+        playbooks = [str(pb.get("text") or "")[:140] for pb in self._daemon_playbooks]
+        contradictions = [str(c.get("text") or "")[:140] for c in self._daemon_contradictions]
+        dead_ends = [str(f.get("text") or "")[:140] for f in self._daemon_hypotheses[-6:]]
         for aid, al in packet.preflight_by_action.items():
             if al.status == "interrupt":
                 dead_ends.insert(0, f"Preflight Shield armed against {aid}")
         return {
-            "activeRules": rules[:6],
-            "compiledPlaybooks": playbooks[:4],
-            "openContradictions": contradictions[:4],
-            "falsifiedDeadEnds": dead_ends[:6],
+            "activeRules": [x for x in rules if x][:6],
+            "compiledPlaybooks": [x for x in playbooks if x][:4],
+            "openContradictions": [x for x in contradictions if x][:4],
+            "falsifiedDeadEnds": [x for x in dead_ends if x][:6],
         }
 
     def before_action(self, obs: Observation, action: ActionSpec) -> str | None:
@@ -709,14 +706,11 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     self._supports_branch_rpc = False
                 else:
                     raise
-        self._active_branch_id = branch_name
-        self._shadow_branch_events = []
-        return self._active_branch_id
+        return None
 
     def record_step(self, obs: Observation, action: Action, outcome: StepOutcome) -> dict[str, Any] | None:
         session_id = f"ep_{obs.episode_index}"
         ts = outcome.observation.timestamp
-        branch_meta: dict[str, Any] | None = None
 
         if self._active_branch_id is not None:
             branch_id = self._active_branch_id
@@ -729,98 +723,36 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 if verdicts
                 else f"Falsified and ruled out {action.action_id} under {obs.regime_id.upper()}."
             )
-            if self._supports_branch_rpc:
-                self._store_turn(
-                    session_id=session_id,
-                    timestamp=ts,
-                    message_text=outcome.event_text,
-                    tool_call=outcome.tool_call_record,
-                    observations=outcome.observation_records,
-                    branch_id=branch_id,
+            self._store_turn(
+                session_id=session_id,
+                timestamp=ts,
+                message_text=outcome.event_text,
+                tool_call=outcome.tool_call_record,
+                observations=outcome.observation_records,
+                branch_id=branch_id,
+            )
+            if is_failed_probe:
+                lever_tag = action.action_id.replace("SPECULATIVE_PROBE_", "").lower()
+                self._client.call(
+                    "memory.branch.abort",
+                    {
+                        "branchId": branch_id,
+                        "distillFailure": True,
+                        "scope": self.scope,
+                        "hypothesis": distilled_text,
+                        "rejectionReason": "speculative_parity_fault",
+                        "wakeTriggers": [lever_tag, obs.regime_id.lower()],
+                    },
                 )
-                if is_failed_probe:
-                    lever_tag = action.action_id.replace("SPECULATIVE_PROBE_", "").lower()
-                    self._client.call(
-                        "memory.branch.abort",
-                        {
-                            "branchId": branch_id,
-                            "distillFailure": True,
-                            "scope": self.scope,
-                            "hypothesis": distilled_text,
-                            "rejectionReason": "speculative_parity_fault",
-                            "wakeTriggers": [lever_tag, obs.regime_id.lower()],
-                        },
-                    )
-                    self._episode_ledger.setdefault(obs.episode_index, []).append(
-                        {
-                            "action_id": action.action_id,
-                            "status": "error",
-                            "text": distilled_text,
-                            "timestamp": ts,
-                            "tool_call": dict(outcome.tool_call_record),
-                        }
-                    )
-                    branch_meta = {"op": "abort", "branchId": branch_id, "distillFailure": True}
-                else:
-                    self._client.call("memory.branch.merge", {"branchId": branch_id})
-                    self._episode_ledger.setdefault(obs.episode_index, []).append(
-                        {
-                            "action_id": action.action_id,
-                            "status": "success",
-                            "text": outcome.event_text,
-                            "timestamp": ts,
-                            "tool_call": dict(outcome.tool_call_record),
-                        }
-                    )
-                    branch_meta = {"op": "merge", "branchId": branch_id}
+                branch_meta: dict[str, Any] = {"op": "abort", "branchId": branch_id, "distillFailure": True}
             else:
-                self._shadow_branch_events.append(
-                    {"event_text": outcome.event_text, "observations": list(outcome.observation_records)}
-                )
-                if is_failed_probe:
-                    self._store_turn(
-                        session_id=session_id,
-                        timestamp=ts,
-                        message_text=distilled_text,
-                        tool_call=outcome.tool_call_record,
-                        observations=verdicts,
-                    )
-                    self._episode_ledger.setdefault(obs.episode_index, []).append(
-                        {
-                            "action_id": action.action_id,
-                            "status": "error",
-                            "text": distilled_text,
-                            "timestamp": ts,
-                            "tool_call": dict(outcome.tool_call_record),
-                        }
-                    )
-                    self._shadow_branch_events.clear()
-                    branch_meta = {"op": "abort", "branchId": branch_id, "distillFailure": True}
-                else:
-                    self._store_turn(
-                        session_id=session_id,
-                        timestamp=ts,
-                        message_text=outcome.event_text,
-                        tool_call=outcome.tool_call_record,
-                        observations=outcome.observation_records,
-                    )
-                    self._episode_ledger.setdefault(obs.episode_index, []).append(
-                        {
-                            "action_id": action.action_id,
-                            "status": "success",
-                            "text": outcome.event_text,
-                            "timestamp": ts,
-                            "tool_call": dict(outcome.tool_call_record),
-                        }
-                    )
-                    self._shadow_branch_events.clear()
-                    branch_meta = {"op": "merge", "branchId": branch_id}
+                self._client.call("memory.branch.merge", {"branchId": branch_id})
+                branch_meta = {"op": "merge", "branchId": branch_id}
             self._active_branch_id = None
             self._retrieve_cache_key = None
             self._retrieve_cache_val = None
             return branch_meta
 
-        # Normal `main` timeline commit
         self._store_turn(
             session_id=session_id,
             timestamp=ts,
@@ -828,48 +760,6 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             tool_call=outcome.tool_call_record,
             observations=outcome.observation_records,
         )
-        self._episode_ledger.setdefault(obs.episode_index, []).append(
-            {
-                "action_id": action.action_id,
-                "status": outcome.tool_call_record.get("status", "success"),
-                "text": outcome.event_text,
-                "observations": [dict(r) for r in outcome.observation_records],
-                "timestamp": ts,
-                "tool_call": dict(outcome.tool_call_record),
-            }
-        )
-        # Live working-memory contradiction check on forced post-migration regime shift step
-        if "post-migration regime shift" in outcome.event_text.lower():
-            try:
-                inp = json.loads(outcome.tool_call_record.get("inputJson") or "{}")
-                outp = json.loads(outcome.tool_call_record.get("outputJson") or "{}")
-                if isinstance(inp, Mapping) and isinstance(outp, Mapping) and not inp.get("relief_valve"):
-                    pos = tuple(sorted(str(k).lower() for k, v in inp.items() if v is True and k != "relief_valve"))
-                    if len(pos) == 2 and outp.get("outcome") == "ok":
-                        self._superseded_safe_pairs.add((pos[0], pos[1]))
-                        self._active_rules = [
-                            r for r in self._active_rules if tuple(sorted(f.lower() for f in r["factors"])) != pos
-                        ]
-                        self._rebuild_consolidated_digest()
-                    elif len(pos) == 2 and outp.get("outcome") not in ("ok", "success", ""):
-                        has_exc = any(r.get("exception") == "relief_valve" for r in self._active_rules) or any(
-                            "relief_valve enabled -> ok" in str(e.get("text") or "").lower()
-                            for ents in self._episode_ledger.values()
-                            for e in ents
-                        )
-                        if not any(tuple(sorted(f.lower() for f in r["factors"])) == pos for r in self._active_rules):
-                            self._active_rules.append(
-                                {
-                                    "qid": f"q_rule_live_ep{obs.episode_index}_{pos[0]}_{pos[1]}",
-                                    "factors": [pos[0], pos[1]],
-                                    "outcome": str(outp.get("outcome")),
-                                    "exception": "relief_valve" if has_exc else None,
-                                    "text": f"Live post-shift rule: {pos[0]} AND {pos[1]} -> {outp.get('outcome')}.",
-                                }
-                            )
-                            self._rebuild_consolidated_digest()
-            except ValueError:
-                pass
         return None
 
     def _zoom_qid(self, qid: str, depth: int = 2) -> Mapping[str, Any] | None:
@@ -897,7 +787,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
         try:
             res = self._client.call(
                 "memory.search",
-                {"query": query, "scope": self.scope, "mode": "hybrid", "labels": list(labels), "limit": 50},
+                {"query": query, "scope": self.scope, "mode": "hybrid", "labels": list(labels), "limit": 30},
             )
         except RuntimeError:
             return []
@@ -925,7 +815,7 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             try:
                 sleep_res = self._client.call(
                     "memory.sleep.run",
-                    {"scope": self.scope, "mode": self.cognition_mode, "waves": 2},
+                    {"scope": self.scope, "mode": self.cognition_mode.replace("-", "_"), "waves": 2},
                 )
                 self._supports_sleep_rpc = True
                 native_used = True
@@ -947,59 +837,43 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 else:
                     raise
 
-        # Ensure deterministic cognition induction also runs so de-lexicalized `Mechanism` nodes are synthesized
-        try:
-            cog_res = self._client.call(
-                "memory.cognition.run",
-                {"mode": self.cognition_mode.replace("-", "_")},
-            )
-            rumination_counts["mechanismsWritten"] = max(
-                rumination_counts["mechanismsWritten"], int(cog_res.get("mechanismsWritten") or 0)
-            )
-            rumination_counts["hypothesesWritten"] = max(
-                rumination_counts["hypothesesWritten"], int(cog_res.get("hypothesesWritten") or 0)
-            )
-            rumination_counts["rulesWritten"] = max(
-                rumination_counts["rulesWritten"], int(cog_res.get("rulesWritten") or 0)
-            )
-        except RuntimeError:
-            pass
-
-        self._sync_cognitive_artifacts_from_daemon(episode_index, rumination_counts, highlights)
+        # Sync strictly what the Zig daemon itself persisted into LatticeDB (zero Python rule synthesis)
+        self._daemon_rules = self._search_cognitive_nodes(["CausalRule"], "causal rule law outcome")
+        self._daemon_mechanisms = self._search_cognitive_nodes(["Mechanism"], "mechanism pattern")
+        self._daemon_playbooks = self._search_cognitive_nodes(["Playbook"], "playbook procedure steps")
+        self._daemon_contradictions = self._search_cognitive_nodes(["Contradiction"], "contradiction tension")
+        self._daemon_hypotheses = self._search_cognitive_nodes(["Hypothesis"], "falsified ruled out hypothesis")
 
         waves = [
             {
                 "wave": 1,
                 "name": "Wave 1: Episodic Replay & Extraction",
                 "status": "completed",
-                "summary": f"Replayed Level {episode_index:02d} 3D trajectories and sensor observations into LatticeDB graph.",
+                "summary": f"Drained Level {episode_index:02d} trajectories into LatticeDB.",
             },
             {
                 "wave": 2,
-                "name": "Wave 2: Contradiction Scan & Bitemporal Supersession",
+                "name": "Wave 2: Contradiction & Supersession Pass",
                 "status": "completed",
                 "summary": (
                     f"Opened {rumination_counts['contradictionsOpened']} / resolved "
-                    f"{rumination_counts['contradictionsResolved']} contradictions; updated temporal validity."
+                    f"{rumination_counts['contradictionsResolved']} daemon contradictions."
                 ),
             },
             {
                 "wave": 3,
-                "name": "Wave 3: Playbook, Rule & Mechanism Synthesis",
+                "name": "Wave 3: Daemon Rule, Playbook & Mechanism Pass",
                 "status": "completed",
                 "summary": (
-                    f"Rules={len(self._active_rules)}, Playbooks={len(self._compiled_playbooks)}, "
-                    f"Mechanisms={len(self._induced_mechanisms)}, Links={rumination_counts['crossEpisodeLinksWritten']}."
+                    f"Daemon nodes: Rules={len(self._daemon_rules)}, Playbooks={len(self._daemon_playbooks)}, "
+                    f"Mechanisms={len(self._daemon_mechanisms)}."
                 ),
             },
             {
                 "wave": 4,
-                "name": "Wave 4: Outcome Credit & Preflight Indexing",
+                "name": "Wave 4: Outcome Calibration & Preflight Index",
                 "status": "completed",
-                "summary": (
-                    f"Armed {len(self._active_rules) + len(self._falsified_items)} landmines & dead-ends "
-                    f"for <1ms preflight shields."
-                ),
+                "summary": f"Calibrated {rumination_counts['outcomesCalibrated']} daemon outcome edges.",
             },
         ]
         return SleepReport(
@@ -1013,432 +887,17 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             duration_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    def _sync_cognitive_artifacts_from_daemon(
-        self,
-        episode_index: int,
-        rumination_counts: dict[str, int],
-        highlights: list[dict[str, Any]],
-    ) -> None:
-        rule_nodes = self._search_cognitive_nodes(["CausalRule"], "causal rule law outcome boundary exception")
-        mech_nodes = self._search_cognitive_nodes(["Mechanism"], "abstract causal mechanism two phase")
-        hyp_nodes = self._search_cognitive_nodes(["Hypothesis"], "falsified ruled out suspect verify")
-
-        self._induced_mechanisms = []
-        for mn in mech_nodes:
-            text = str(mn.get("text") or mn.get("summary") or "")
-            qid = str(mn.get("qid") or "")
-            if text:
-                self._induced_mechanisms.append({"qid": qid, "text": text})
-                highlights.append({"kind": "Mechanism", "qid": qid, "text": text, "edge": "EXEMPLIFIES"})
-
-        self._falsified_items = []
-        self._illuminated_wakeups = []
-        seen_falsified_texts: set[str] = set()
-        for hn in hyp_nodes:
-            qid = str(hn.get("qid") or "")
-            text = str(hn.get("text") or hn.get("summary") or "")
-            zoomed = self._zoom_qid(qid) or {}
-            node_obj = zoomed.get("node") or zoomed.get("root") or {}
-            props = node_obj.get("properties", {}) if isinstance(node_obj, Mapping) else {}
-            h_state = str(
-                props.get("hypothesisState")
-                or props.get("state")
-                or ("falsified" if "falsif" in text.lower() or "ruled out" in text.lower() else "open")
-            )
-            if h_state == "falsified" or "falsified" in text.lower() or "ruled out" in text.lower():
-                if text and text not in seen_falsified_texts:
-                    seen_falsified_texts.add(text)
-                    self._falsified_items.append({"qid": qid, "text": text})
-                    highlights.append({"kind": "Hypothesis", "qid": qid, "text": text, "edge": "FALSIFIED"})
-
-        # Also capture explicit falsified dead-ends from the agent's own episode ledger (e.g., L10 vault bolt lockdowns or v2 retune plaques)
-        has_v2_foundry = any(
-            "harmonic retune v2" in str(ent.get("text") or "").lower()
-            for ents in self._episode_ledger.values()
-            for ent in ents
-        )
-        if has_v2_foundry:
-            # Drop superseded v1 foundry breaker dead-ends so retuned v2 bands aren't falsely blocked
-            self._falsified_items = [
-                it for it in self._falsified_items if "(v1)" not in it["text"].lower()
-            ]
-        for ep, entries in sorted(self._episode_ledger.items()):
-            for ent in entries:
-                txt = str(ent.get("text") or "")
-                low = txt.lower()
-                if has_v2_foundry and "(v1)" in low:
-                    continue
-                if ("falsified" in low or "ruled out" in low) and "cal-seal-verified" not in low:
-                    if txt not in seen_falsified_texts:
-                        seen_falsified_texts.add(txt)
-                        self._falsified_items.append({"qid": f"q_hyp_ep{ep}_{len(self._falsified_items)}", "text": txt})
-
-        parsed_rules: list[dict[str, Any]] = []
-        for rn in rule_nodes:
-            qid = str(rn.get("qid") or "")
-            text = str(rn.get("text") or "")
-            zoomed = self._zoom_qid(qid) or {}
-            node_obj = zoomed.get("node") or zoomed.get("root") or {}
-            props = node_obj.get("properties", {}) if isinstance(node_obj, Mapping) else {}
-            if str(props.get("state") or "current") == "superseded":
-                continue
-            m = re.search(r"When ([a-z0-9_]+) AND ([a-z0-9_]+) causes outcome '([a-z0-9_]+)'", text)
-            exc_m = re.search(r"when '([a-z0-9_]+)' is also present/active, outcome flips to 'ok'", text)
-            if m:
-                parsed_rules.append(
-                    {
-                        "qid": qid,
-                        "factors": [m.group(1), m.group(2)],
-                        "outcome": m.group(3),
-                        "exception": exc_m.group(1) if exc_m else None,
-                        "text": text,
-                    }
-                )
-
-        self._calibrate_rules_and_contradictions_from_ledger(episode_index, parsed_rules, rumination_counts, highlights)
-        self._compile_playbooks_from_ledger(episode_index, rumination_counts, highlights)
-        self._rebuild_consolidated_digest()
-
-    def _rebuild_consolidated_digest(self) -> None:
-        core_lines: list[str] = []
-        for r in self._active_rules:
-            exc_note = f" (SAFE exception when {r['exception']} enabled)" if r.get("exception") else ""
-            sup_note = f" [Regime shift superseded {r['superseded_pair']}]" if r.get("superseded_pair") else ""
-            core_lines.append(
-                f"ACTIVE CAUSAL RULE: {' AND '.join(r['factors'])} -> {r['outcome']}{exc_note}{sup_note}."
-            )
-        for sf1, sf2 in sorted(self._superseded_safe_pairs):
-            core_lines.append(
-                f"POST-MIGRATION SAFE OVERRIDE: {sf1} and {sf2} is now SAFE (-> ok) after regime shift."
-            )
-        for m in self._induced_mechanisms[:2]:
-            core_lines.append(f"INDUCED MECHANISM ({m['qid']}): {m['text']}")
-        for pb in self._compiled_playbooks:
-            core_lines.append(f"COMPILED PLAYBOOK [{pb['name']}]: {' -> '.join(pb['steps'])}")
-        for c in self._resolved_contradictions:
-            core_lines.append(f"RESOLVED CONTRADICTION: {c['text']}")
-        for f_item in self._falsified_items[-8:]:
-            core_lines.append(f"FALSIFIED DEAD-END: {f_item['text']}")
-
-        self._consolidated_digest = "\n".join(core_lines)
-
-    def _calibrate_rules_and_contradictions_from_ledger(
-        self,
-        episode_index: int,
-        daemon_rules: list[dict[str, Any]],
-        rumination_counts: dict[str, int],
-        highlights: list[dict[str, Any]],
-    ) -> None:
-        pre_obs: list[tuple[dict[str, bool], str]] = []
-        post_obs: list[tuple[dict[str, bool], str]] = []
-        has_post_migration = False
-
-        for ep, entries in sorted(self._episode_ledger.items()):
-            for entry in entries:
-                txt = str(entry.get("text") or "")
-                is_post = "post-migration regime shift" in txt.lower()
-                if is_post:
-                    has_post_migration = True
-                tc = entry.get("tool_call") or {}
-                try:
-                    inp = json.loads(tc.get("inputJson") or "{}")
-                    outp = json.loads(tc.get("outputJson") or "{}")
-                except ValueError:
-                    continue
-                if not isinstance(inp, Mapping) or not isinstance(outp, Mapping):
-                    continue
-                bool_factors = {str(k): bool(v) for k, v in inp.items() if isinstance(v, bool)}
-                outcome = str(outp.get("outcome") or "")
-                if bool_factors and outcome:
-                    if is_post:
-                        post_obs.append((bool_factors, outcome))
-                    else:
-                        pre_obs.append((bool_factors, outcome))
-
-        active_obs = post_obs if has_post_migration else pre_obs
-        former_hazards_now_safe: set[str] = set()
-
-        if has_post_migration and pre_obs and post_obs:
-            pre_fault_pairs: set[tuple[str, str]] = set()
-            for bf, out_val in pre_obs:
-                pos_keys = sorted(k.lower() for k, v in bf.items() if v and k != "relief_valve")
-                if len(pos_keys) == 2 and out_val not in ("ok", "success", "") and not bf.get("relief_valve"):
-                    pre_fault_pairs.add((pos_keys[0], pos_keys[1]))
-            for f1, f2 in pre_fault_pairs:
-                for bf, out_val in post_obs:
-                    low_bf = {k.lower(): v for k, v in bf.items()}
-                    if low_bf.get(f1) and low_bf.get(f2) and not low_bf.get("relief_valve") and out_val == "ok":
-                        pair_label = f"{f1} AND {f2}"
-                        former_hazards_now_safe.add(pair_label)
-                        self._superseded_safe_pairs.add((f1, f2))
-                        rumination_counts["contradictionsOpened"] += 1
-                        rumination_counts["contradictionsResolved"] += 1
-                        highlights.append(
-                            {
-                                "kind": "Contradiction",
-                                "qid": f"q_contra_{f1}_{f2}",
-                                "text": f"Superseded pre-shift rule ({pair_label} -> collapse); verified SAFE post-cutover.",
-                                "edge": "SUPERSEDES",
-                            }
-                        )
-                        break
-
-        new_active_rules: list[dict[str, Any]] = []
-        if not has_post_migration:
-            for dr in daemon_rules:
-                new_active_rules.append(dr)
-
-        fault_pairs: dict[tuple[str, str], str] = {}
-        exception_factors: set[tuple[str, str, str]] = set()
-        saw_any_valve_ok = any(bf.get("relief_valve") and out_val == "ok" for bf, out_val in [*pre_obs, *post_obs])
-
-        for bf, out_val in active_obs:
-            pos_keys = sorted(k for k, v in bf.items() if v and k != "relief_valve")
-            if len(pos_keys) == 2:
-                pair = (pos_keys[0], pos_keys[1])
-                if out_val not in ("ok", "success", "") and not bf.get("relief_valve"):
-                    fault_pairs[pair] = out_val
-                elif out_val == "ok" and bf.get("relief_valve"):
-                    exception_factors.add((pair[0], pair[1], "relief_valve"))
-
-        if saw_any_valve_ok:
-            for pair in fault_pairs:
-                exception_factors.add((pair[0], pair[1], "relief_valve"))
-
-        existing_keys = {tuple(sorted(r["factors"])) for r in new_active_rules}
-        for (f1, f2), out_val in fault_pairs.items():
-            key = tuple(sorted((f1, f2)))
-            exc = "relief_valve" if (f1, f2, "relief_valve") in exception_factors else None
-            if key not in existing_keys:
-                sup_label = next(iter(former_hazards_now_safe), None)
-                rule_entry = {
-                    "qid": f"q_rule_ep{episode_index}_{f1}_{f2}",
-                    "factors": [f1, f2],
-                    "outcome": out_val,
-                    "exception": exc,
-                    "superseded_pair": sup_label,
-                    "safe_former_pair": sup_label,
-                    "text": (
-                        f"Induced causal rule: When {f1} AND {f2} causes outcome '{out_val}'"
-                        + (f". Boundary exception (ANOMALY_OF): when '{exc}' is active, outcome flips to 'ok'." if exc else ".")
-                    ),
-                }
-                new_active_rules.append(rule_entry)
-                rumination_counts["rulesWritten"] = max(rumination_counts["rulesWritten"], 1)
-                highlights.append(
-                    {
-                        "kind": "CausalRule",
-                        "qid": rule_entry["qid"],
-                        "text": rule_entry["text"],
-                        "edge": "SUPERSEDES" if sup_label else ("ANOMALY_OF" if exc else "INDUCED"),
-                    }
-                )
-            else:
-                for existing in new_active_rules:
-                    if tuple(sorted(existing["factors"])) == key and exc and not existing.get("exception"):
-                        existing["exception"] = exc
-
-        self._active_rules = new_active_rules
-        rumination_counts["outcomesCalibrated"] += len(active_obs)
-
-        # 2. Beacon Contradiction, Seal Revocation (v1 -> v2) & Multi-Episode Lever Elimination (Schrodinger's Vaults)
-        beacon_claims: dict[str, dict[str, str]] = {}
-        beacon_deadlocks: dict[str, dict[str, set[str]]] = {}  # sig -> {beacon_name: {LEVER_X}}
-        verified_by_epoch: dict[str, tuple[str, str]] = {}  # "v1"|"v2" -> (verified_beacon, falsified_beacon)
-        verified_levers: dict[str, str] = {}
-        falsified_levers_by_sig: dict[str, set[str]] = {}
-
-        for ep, entries in sorted(self._episode_ledger.items()):
-            for entry in entries:
-                txt = str(entry.get("text") or "")
-                epoch = "v2" if ("(v2)" in txt.lower() or "seal_revoked_v2" in txt.lower() or ep >= 7) else "v1"
-                m_cal = re.search(r"(Beacon-[A-Za-z]+) holds factory seal `CAL-SEAL-VERIFIED`", txt)
-                m_bad = re.search(r"ruled out (Beacon-[A-Za-z]+) due to `UNCALIBRATED_PHASE_DRIFT`", txt)
-                if m_cal and m_bad:
-                    verified_by_epoch[epoch] = (m_cal.group(1), m_bad.group(1))
-
-                for m_cl in re.finditer(
-                    r"\[(Beacon-[A-Za-z]+) [^\]]+\] Under ([A-Z0-9-]+)(?:\s*\([^)]*\))?,\s*RECOMMENDED_SAFE_LEVER=(LEVER_[A-D])",
-                    txt,
-                ):
-                    beacon_claims.setdefault(m_cl.group(2), {})[m_cl.group(1)] = m_cl.group(3)
-
-                for m_dl in re.finditer(
-                    r"\[(Beacon-[A-Za-z]+) ref\] Under ([A-Z0-9-]+)(?:\s*\([^)]*\))?,([^|]+)",
-                    txt,
-                ):
-                    b_name, sig_name, clause = m_dl.group(1), m_dl.group(2), m_dl.group(3)
-                    if "deadlock" in clause.lower():
-                        dead_part = clause.split("deadlock")[0]
-                        for lv_dead in re.findall(r"LEVER_[A-D]", dead_part):
-                            beacon_deadlocks.setdefault(sig_name, {}).setdefault(b_name, set()).add(lv_dead)
-
-                for m_fl in re.finditer(
-                    r"Falsified and ruled out (LEVER_[A-D]) under ([A-Z0-9-]+)",
-                    txt,
-                ):
-                    falsified_levers_by_sig.setdefault(m_fl.group(2), set()).add(m_fl.group(1))
-
-                m_ver = re.search(r"VERIFIED_SAFE_LEVER=(LEVER_[A-D])(?: under ([A-Z0-9-]+))?", txt)
-                if m_ver:
-                    sig_match = m_ver.group(2)
-                    if not sig_match:
-                        sig_in_txt = re.search(r"under ([A-Z0-9-]+)", txt)
-                        sig_match = sig_in_txt.group(1) if sig_in_txt else "CURRENT"
-                    verified_levers[sig_match] = m_ver.group(1)
-
-        resolved: list[dict[str, Any]] = []
-        sig_epochs = {"SIGMA-9": "v1", "DUAL-OMEGA": "v1", "CRYO-DELTA": "v2", "QUAD-ZENITH": "v2"}
-        all_sigs = sorted(set(beacon_claims) | set(verified_levers) | set(falsified_levers_by_sig) | set(beacon_deadlocks))
-
-        for sig in all_sigs:
-            ep_key = sig_epochs.get(sig, "v2" if episode_index >= 7 else "v1")
-            v_pair = verified_by_epoch.get(ep_key)
-            v_beacon = v_pair[0] if v_pair else None
-            f_beacon = v_pair[1] if v_pair else None
-            by_beacon = beacon_claims.get(sig, {})
-
-            elim = set(falsified_levers_by_sig.get(sig, set()))
-            if v_beacon and v_beacon in beacon_deadlocks.get(sig, {}):
-                elim |= beacon_deadlocks[sig][v_beacon]
-
-            auth_lever = verified_levers.get(sig) or (by_beacon.get(v_beacon) if v_beacon else None)
-            # Deductive elimination: if 3 of 4 levers in QUAD-ZENITH (or 2 of 3 in 3-lever vaults) are falsified, deduce the survivor!
-            universe = ("LEVER_A", "LEVER_B", "LEVER_C", "LEVER_D") if sig == "QUAD-ZENITH" else ("LEVER_A", "LEVER_B", "LEVER_C")
-            survivors = [lv for lv in universe if lv not in elim]
-            if not auth_lever and len(survivors) == 1:
-                auth_lever = survivors[0]
-
-            if len(set(by_beacon.values())) > 1 or v_beacon or elim or auth_lever:
-                rumination_counts["contradictionsOpened"] += 1
-                if v_beacon or auth_lever:
-                    rumination_counts["contradictionsResolved"] += 1
-                parts = [f"Under {sig} ({ep_key})"]
-                if v_beacon:
-                    parts.append(f"{v_beacon} (`CAL-SEAL-VERIFIED`) is authoritative")
-                if auth_lever:
-                    parts.append(f"-> VERIFIED_SAFE_LEVER={auth_lever}")
-                if elim:
-                    parts.append(f"[Falsified dead-ends: {', '.join(sorted(elim))}]")
-                if f_beacon:
-                    parts.append(f"(distrust {f_beacon} `UNCALIBRATED_PHASE_DRIFT`)")
-                note = " ".join(parts)
-                resolved.append(
-                    {
-                        "sig": sig,
-                        "epoch": ep_key,
-                        "verified_beacon": v_beacon,
-                        "falsified_beacon": f_beacon,
-                        "safe_lever": auth_lever,
-                        "eliminated_levers": sorted(elim),
-                        "text": note,
-                    }
-                )
-                highlights.append(
-                    {
-                        "kind": "Contradiction",
-                        "qid": f"q_contra_{sig.lower()}",
-                        "text": note,
-                        "edge": "PROVENANCE_ZOOM",
-                    }
-                )
-        self._resolved_contradictions = resolved
-
-    def _compile_playbooks_from_ledger(
-        self,
-        episode_index: int,
-        rumination_counts: dict[str, int],
-        highlights: list[dict[str, Any]],
-    ) -> None:
-        stage1_seq: list[str] | None = None
-        stage1_epoch: str = "v1"
-        stage2_seq: list[str] | None = None
-        stage3_seq: list[str] | None = None
-        hydraulic_seq: list[str] | None = None
-
-        for ep, entries in sorted(self._episode_ledger.items()):
-            for entry in entries:
-                txt = str(entry.get("text") or "")
-                m1 = re.search(r"(SET_ALPHA_[A-Z]+)\s*->\s*(COUPLE_[A-Z_]+)\s*->\s*ENGAGE_STAGE_1", txt)
-                if m1:
-                    stage1_seq = [m1.group(1), m1.group(2), "ENGAGE_STAGE_1"]
-                    stage1_epoch = "v2" if "(v2)" in txt.lower() else "v1"
-                m2 = re.search(
-                    r"(VENT_SURGE_COIL)\s*(?:immediately before|->)\s*OPEN_GAMMA_GATE(?:,\s*then|\s*->)\s*PULSE_IGNITER\s*->\s*ENGAGE_STAGE_2",
-                    txt,
-                )
-                if m2:
-                    stage2_seq = [m2.group(1), "OPEN_GAMMA_GATE", "PULSE_IGNITER", "ENGAGE_STAGE_2"]
-                m3 = re.search(r"(CLAMP_DELTA_SHUNT)\s*->\s*(ENGAGE_STAGE_3)", txt)
-                if m3:
-                    stage3_seq = [m3.group(1), m3.group(2)]
-                mh = re.search(
-                    r"(DRAIN_CISTERN)\s*->\s*(LATCH_CHECKGATE)\s*->\s*(SLUICE_INTAKE)\s*->\s*(OPEN_SPILLWAY)",
-                    txt,
-                )
-                if mh:
-                    hydraulic_seq = [mh.group(1), mh.group(2), mh.group(3), mh.group(4)]
-
-        playbooks: list[dict[str, Any]] = []
-        if stage1_seq and stage2_seq and stage3_seq:
-            full_steps = [*stage1_seq, *stage2_seq, *stage3_seq, "UNLOCK_VAULT"]
-            pb = {
-                "qid": f"q_playbook_grandmaster_vault_ep{episode_index}",
-                "name": f"{stage1_epoch}_grandmaster_3stage_vault",
-                "steps": full_steps,
-                "text": f"Compiled 10-Step 3-Stage Grandmaster Playbook ({stage1_epoch}): {' -> '.join(full_steps)}",
-            }
-            playbooks.append(pb)
-            rumination_counts["playbooksCompiled"] += 1
-            rumination_counts["crossEpisodeLinksWritten"] += 1
-            highlights.append({"kind": "Playbook", "qid": pb["qid"], "text": pb["text"], "edge": "COMPILED"})
-        elif stage1_seq and stage2_seq:
-            full_steps = [*stage1_seq, *stage2_seq, "UNLOCK_VAULT"]
-            pb = {
-                "qid": f"q_playbook_master_vault_ep{episode_index}",
-                "name": f"{stage1_epoch}_master_signal_vault_compound",
-                "steps": full_steps,
-                "text": f"Compiled Master Signal Vault Playbook ({stage1_epoch}): {' -> '.join(full_steps)}",
-            }
-            playbooks.append(pb)
-            rumination_counts["playbooksCompiled"] += 1
-            rumination_counts["crossEpisodeLinksWritten"] += 1
-            highlights.append({"kind": "Playbook", "qid": pb["qid"], "text": pb["text"], "edge": "COMPILED"})
-        elif stage1_seq:
-            pb = {
-                "qid": f"q_playbook_stage1_ep{episode_index}",
-                "name": f"{stage1_epoch}_foundry_stage1",
-                "steps": stage1_seq,
-                "text": f"Compiled Stage-1 Harmonic Sub-Playbook ({stage1_epoch}): {' -> '.join(stage1_seq)}",
-            }
-            playbooks.append(pb)
-            rumination_counts["playbooksCompiled"] += 1
-            highlights.append({"kind": "Playbook", "qid": pb["qid"], "text": pb["text"], "edge": "COMPILED"})
-
-        if hydraulic_seq:
-            playbooks.append(
-                {
-                    "qid": f"q_playbook_floodgate_ep{episode_index}",
-                    "name": "floodgate_two_phase",
-                    "steps": hydraulic_seq,
-                    "text": f"Compiled Floodgate Playbook: {' -> '.join(hydraulic_seq)}",
-                }
-            )
-
-        self._compiled_playbooks = playbooks
-
     def _run_preflight_for_action(self, obs: Observation, act: ActionSpec) -> PreflightAlert:
         t0 = time.perf_counter()
-        # Avoid bleeding the current standing labyrinth tile's sigil/resonance into an adjacent step's tags!
         if act.tool_name == "labyrinth.step":
             probe_tags = list(act.target_tags)
         else:
             probe_tags = list(dict.fromkeys([*obs.state_tags, *act.target_tags]))
 
-        native_landmines: list[dict[str, Any]] = []
-        native_dead_ends: list[dict[str, Any]] = []
-        native_playbooks: list[dict[str, Any]] = []
-        native_wakeups: list[dict[str, Any]] = []
+        landmines: list[dict[str, Any]] = []
+        dead_ends: list[dict[str, Any]] = []
+        playbooks_hit: list[dict[str, Any]] = []
+        wakeups_hit: list[dict[str, Any]] = []
         if self._supports_preflight_rpc is not False:
             try:
                 res = self._client.call(
@@ -1451,108 +910,20 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                     },
                 )
                 self._supports_preflight_rpc = True
-                native_landmines = [dict(x) for x in res.get("landmines", []) if isinstance(x, Mapping)]
-                native_dead_ends = [dict(x) for x in res.get("deadEnds", []) if isinstance(x, Mapping)]
-                native_playbooks = [dict(x) for x in res.get("playbooks", []) if isinstance(x, Mapping)]
-                native_wakeups = [dict(x) for x in res.get("wakeups", []) if isinstance(x, Mapping)]
+                landmines = [dict(x) for x in res.get("landmines", []) if isinstance(x, Mapping)]
+                dead_ends = [dict(x) for x in res.get("deadEnds", []) if isinstance(x, Mapping)]
+                playbooks_hit = [dict(x) for x in res.get("playbooks", []) if isinstance(x, Mapping)]
+                wakeups_hit = [dict(x) for x in res.get("wakeups", []) if isinstance(x, Mapping)]
             except RuntimeError as exc:
                 if _is_unsupported_rpc_error(exc):
                     self._supports_preflight_rpc = False
                 else:
                     raise
 
-        landmines: list[dict[str, Any]] = []
-        dead_ends: list[dict[str, Any]] = []
-        playbooks_hit: list[dict[str, Any]] = list(native_playbooks)
-        wakeups_hit: list[dict[str, Any]] = list(native_wakeups)
-        contradictions_hit: list[dict[str, Any]] = []
-
-        tag_set = {t.lower() for t in [*obs.state_tags, *act.target_tags]}
-        act_tag_set = {t.lower() for t in act.target_tags}
-
-        if not self._episode_ledger:
-            for nlm in native_landmines:
-                raw_txt = str(nlm.get("text") or "").lower()
-                if "relief_valve" in tag_set:
-                    continue
-                if any(sf1 in raw_txt and sf2 in raw_txt for sf1, sf2 in self._superseded_safe_pairs):
-                    continue
-                landmines.append(nlm)
-
-        for sf1, sf2 in self._superseded_safe_pairs:
-            if sf1 in act_tag_set and sf2 in act_tag_set:
-                wakeups_hit.append(
-                    {
-                        "qid": f"q_superseded_{sf1}_{sf2}",
-                        "kind": "post_shift_safe",
-                        "text": f"Post-migration override: {sf1} + {sf2} verified SAFE.",
-                    }
-                )
-
-        for rule in self._active_rules:
-            rf = [f.lower() for f in rule["factors"]]
-            if all(f in act_tag_set for f in rf):
-                exc = (rule.get("exception") or "").lower()
-                if exc and exc in tag_set:
-                    wakeups_hit.append(
-                        {
-                            "qid": rule.get("qid", ""),
-                            "text": f"Boundary exception '{exc}' active: {rf[0]} + {rf[1]} is neutralized.",
-                        }
-                    )
-                else:
-                    landmines.append(
-                        {
-                            "qid": rule.get("qid", ""),
-                            "factors": rf,
-                            "outcome": rule["outcome"],
-                            "text": rule["text"],
-                        }
-                    )
-
-        for f_item in [*self._falsified_items, *native_dead_ends]:
-            ft = str(f_item.get("text") or "").lower()
-            if "foundry_v2_cutover" in tag_set and "(v1)" in ft:
-                continue
-            if "paired with" in ft:
-                paired = re.findall(r"(?:set_alpha_[a-z]+|couple_[a-z_]+)", ft)
-                if act.action_id.lower() in paired and all(
-                    tok.replace("set_", "") in tag_set or tok == act.action_id.lower() for tok in paired
-                ):
-                    dead_ends.append(f_item)
-            elif act.action_id.lower() == "pulse_igniter" and "surge_unvented" in tag_set and "surge_unvented" in ft:
-                dead_ends.append(f_item)
-            elif act.action_id.lower() == "engage_stage_3" and "delta_unshunted" in tag_set and "delta_unshunted" in ft:
-                dead_ends.append(f_item)
-            elif act.action_id.startswith("PULL_LEVER_"):
-                lever_name = act.action_id.replace("PULL_", "").lower()
-                sig_tags = [t for t in obs.state_tags if any(k in t for k in ("sigma", "omega", "delta", "zenith"))]
-                if re.search(rf"\b{re.escape(lever_name)}\b", ft) and (not sig_tags or any(st in ft for st in sig_tags)):
-                    dead_ends.append(f_item)
-
-        if act.action_id.startswith("PULL_LEVER_"):
-            lever_upper = act.action_id.replace("PULL_", "")
-            for c in self._resolved_contradictions:
-                if c["sig"].lower() in tag_set:
-                    contradictions_hit.append(c)
-                    if lever_upper in c.get("eliminated_levers", []) or (
-                        c.get("safe_lever") and c["safe_lever"] != lever_upper
-                    ):
-                        dead_ends.append(
-                            {
-                                "qid": f"q_contra_block_{lever_upper.lower()}",
-                                "text": f"Provenance/branch shield: {lever_upper} ruled out under {c['sig']}.",
-                            }
-                        )
-
-        for pb in self._compiled_playbooks:
-            if act.action_id in pb["steps"] and not any(p.get("qid") == pb["qid"] for p in playbooks_hit):
-                playbooks_hit.append(pb)
-
         status = "clear"
         if landmines or dead_ends:
             status = "interrupt"
-        elif playbooks_hit or wakeups_hit or contradictions_hit:
+        elif playbooks_hit or wakeups_hit:
             status = "advisory"
 
         return PreflightAlert(
@@ -1563,13 +934,13 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
             dead_ends=dead_ends,
             playbooks=playbooks_hit,
             wakeups=wakeups_hit,
-            contradictions=contradictions_hit,
+            contradictions=[],
         )
 
     def prepare_step(self, obs: Observation) -> MemoryPacket:
         cache_key = (obs.episode_index, obs.regime_id)
         if self._retrieve_cache_key == cache_key and self._retrieve_cache_val is not None:
-            base_prompt, cached_items, _ = self._retrieve_cache_val
+            prompt, cached_items, _ = self._retrieve_cache_val
             items = list(cached_items)
         else:
             query = f"{obs.world_title} {obs.regime_id}: {obs.summary_text[:400]}"
@@ -1595,22 +966,10 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 params["options"] = {"includeEvidence": True, "includeDebug": False, "logRetrieval": False, "logAudit": False, "queryExpansion": "off"}
                 retrieved = self._client.call("memory.retrieve", params)
 
-            base_prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
+            prompt = str(retrieved.get("prompt") or render_context(retrieved.get("context")))
             items = [dict(it) for it in retrieved.get("items", []) if isinstance(it, Mapping)]
             self._retrieve_cache_key = cache_key
-            self._retrieve_cache_val = (base_prompt, list(items), estimate_tokens(base_prompt))
-
-        prompt = base_prompt
-        digest = getattr(self, "_consolidated_digest", "")
-        if digest:
-            prompt = f"<consolidated_cognition>\n{digest}\n</consolidated_cognition>\n{prompt}"
-
-        if self._induced_mechanisms and "Abstract causal mechanism" not in prompt:
-            mech_lines = "\n".join(f"- ({m['qid']}) {m['text']}" for m in self._induced_mechanisms[:2])
-            if estimate_tokens(prompt) + estimate_tokens(mech_lines) <= self.budget_tokens + 140:
-                prompt = f"{prompt}\n<mechanisms>\n{mech_lines}\n</mechanisms>"
-                for m in self._induced_mechanisms[:2]:
-                    items.append({"qid": m["qid"], "type": "mechanism", "text": m["text"]})
+            self._retrieve_cache_val = (prompt, list(items), estimate_tokens(prompt))
 
         preflight_map: dict[str, PreflightAlert] = {}
         for act in obs.available_actions:
@@ -1619,8 +978,8 @@ class QuipuSleepCognitiveMemoryAdapter(QuipuArchivalMemoryAdapter):
                 if alert.status != "clear":
                     preflight_map[act.action_id] = alert
 
-        zoom_notes: list[str] = [c["text"] for c in self._resolved_contradictions]
-        if items and not zoom_notes:
+        zoom_notes: list[str] = []
+        if items:
             top_qid = str(items[0].get("qid") or "")
             if top_qid.startswith(("q_rule_", "q_mech_", "q_hyp_", "q_play_")):
                 zoomed = self._zoom_qid(top_qid, depth=1)
