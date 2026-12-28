@@ -339,6 +339,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             "ConnectionReset",
             "EndOfStream",
             "TimedOut",
+            "Timeout",
             "TemporaryNameServerFailure",
             "NetworkUnreachable",
             "ProviderRequestFailed",

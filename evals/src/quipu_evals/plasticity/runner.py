@@ -356,7 +356,14 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
 
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert self._client is not None
-        transient = ("TlsInitializationFailed", "ConnectionReset", "EndOfStream", "TimedOut", "ProviderRequestFailed")
+        transient = (
+            "TlsInitializationFailed",
+            "ConnectionReset",
+            "EndOfStream",
+            "TimedOut",
+            "Timeout",
+            "ProviderRequestFailed",
+        )
         for attempt in range(4):
             try:
                 return self._client.call(method, params)
