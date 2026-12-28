@@ -328,6 +328,28 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             "off",
         )
 
+    def _rpc_call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert self._client is not None
+        transient = (
+            "TlsInitializationFailed",
+            "ConnectionReset",
+            "EndOfStream",
+            "TimedOut",
+            "TemporaryNameServerFailure",
+            "NetworkUnreachable",
+            "ProviderRequestFailed",
+        )
+        for attempt in range(4):
+            try:
+                return self._client.call(method, params)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if attempt < 3 and any(tok in msg for tok in transient):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError(f"Unreachable retry exhaustion calling {method}")
+
     def ingest_corpus(self, corpus: CompiledCorpus) -> dict[str, Any]:
         assert self._client is not None
         t0 = time.perf_counter()
@@ -351,7 +373,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
                     }
                     for t in sess.turns
                 ]
-                self._client.call(
+                self._rpc_call(
                     "memory.remember",
                     {
                         "scope": self.scope,
@@ -364,7 +386,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             if self.offline_ci_mode:
                 for method in ("memory.entityResolve.run", "memory.consolidate.run", "memory.summaries.run"):
                     try:
-                        self._client.call(method, {"owner": self.baseline_id.lower()})
+                        self._rpc_call(method, {"owner": self.baseline_id.lower()})
                     except RuntimeError:
                         pass
             else:
@@ -377,7 +399,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
                     ("summaries", "memory.summaries.run"),
                     ("patterns", "memory.patterns.run"),
                 ):
-                    res = self._client.call(
+                    res = self._rpc_call(
                         method,
                         {"owner": self.baseline_id.lower(), "concurrency": 16},
                     )
@@ -389,7 +411,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
 
         if self.enable_sleep_cognition:
             sleep_mode = "deterministic" if self.offline_ci_mode else "auto"
-            sleep_res = self._client.call(
+            sleep_res = self._rpc_call(
                 "memory.sleep.run",
                 {"scope": self.scope, "mode": sleep_mode, "waves": 2},
             )
@@ -424,7 +446,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
                 "thinkingMode": thinking_mode,
             },
         }
-        res = self._client.call("memory.retrieve", params)
+        res = self._rpc_call("memory.retrieve", params)
         return str(res.get("prompt") or render_context(res.get("context")))
 
     def export_clean_checkpoint(self, dest_db_path: Path) -> None:

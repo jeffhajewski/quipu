@@ -180,6 +180,18 @@ def _endorses_confounder(ans_low: str, forbidden: Sequence[str]) -> bool:
         "instead of",
         "unlike",
         "discounting",
+        "violate",
+        "violates",
+        "violating",
+        "reject",
+        "rejected",
+        "rejecting",
+        "against",
+        "fails",
+        "avoid",
+        "ruled out",
+        "over proposal",
+        "not proposal",
     )
     sentences = re.split(r"[.!?\n]+", ans_low)
     for sent in sentences:
@@ -336,7 +348,43 @@ def grade_emergent_response(
             judge_note = f"deterministic_only ({exc})"
 
     # 4. Axis 3: Evidence Triangulation & Confounder Discrimination (25%)
+    # Build a system-agnostic QID -> session_id map from `retrieved_context` so
+    # structured memory systems that label items with native record IDs (`[q_msg_81]`)
+    # are graded identically to flat systems that label items with `[ses_0024]`.
+    qid_to_sids: dict[str, set[str]] = {}
+    qid_to_ref_qids: dict[str, list[str]] = {}
+    active_header_sid: str | None = None
+    for raw_line in (retrieved_context or "").splitlines():
+        line_low = raw_line.lower()
+        hdr = re.search(r"##\s+session\s+(ses_\d{4})\b", line_low)
+        if hdr:
+            active_header_sid = hdr.group(1)
+            continue
+        if line_low.strip().startswith("</sessions>"):
+            active_header_sid = None
+            continue
+        line_qids = re.findall(r"\bq_[a-z0-9_]+\b", line_low)
+        if not line_qids:
+            continue
+        lead_qid = line_qids[0]
+        line_sids = set(re.findall(r"\bses_\d{4}\b", line_low))
+        if not line_sids and active_header_sid is not None:
+            line_sids.add(active_header_sid)
+        if line_sids:
+            qid_to_sids.setdefault(lead_qid, set()).update(line_sids)
+        if len(line_qids) > 1:
+            qid_to_ref_qids.setdefault(lead_qid, []).extend(line_qids[1:])
+    for lead_qid, refs in qid_to_ref_qids.items():
+        for ref_qid in refs:
+            if ref_qid in qid_to_sids:
+                qid_to_sids.setdefault(lead_qid, set()).update(qid_to_sids[ref_qid])
+
     cited_text = " ".join([parsed.answer, *parsed.cited_evidence, *parsed.excluded_confounders]).lower()
+    resolved_cited_sids: set[str] = set(re.findall(r"\bses_\d{4}\b", cited_text))
+    for c_qid in re.findall(r"\bq_[a-z0-9_]+\b", cited_text):
+        if c_qid in qid_to_sids:
+            resolved_cited_sids.update(qid_to_sids[c_qid])
+
     if probe.faculty == "apophenia_control":
         # Full credit if it either cites confounder sessions while discounting them or cleanly abstains without false citations
         if det_accuracy >= 0.8:
@@ -346,17 +394,18 @@ def grade_emergent_response(
             evidence_triangulation = 0.0
     else:
         matched_signals = 0
+        boilerplate = {"logged", "session", "assistant", "recorded", "updated", "committed"}
         for sid in probe.signal_session_ids:
-            if sid.lower() in cited_text:
+            if sid.lower() in resolved_cited_sids:
                 matched_signals += 1
             elif session_texts_by_id and sid in session_texts_by_id:
                 stext = session_texts_by_id[sid].lower()
                 distinctive = [
                     w
-                    for w in re.findall(r"[#a-z0-9_-]{6,}", stext)
-                    if w not in ("logged", "session", "assistant", "recorded", "updated", "committed")
+                    for w in dict.fromkeys(re.findall(r"[#a-z0-9_-]{6,}", stext))
+                    if w not in boilerplate and not w.startswith("ses_") and not w.startswith("2025-")
                 ]
-                if distinctive and sum(1 for w in distinctive[:10] if w in ans_low) >= 2:
+                if distinctive and sum(1 for w in distinctive if w in ans_low) >= 2:
                     matched_signals += 1
 
         req = max(1, probe.min_triangulated_Clues)

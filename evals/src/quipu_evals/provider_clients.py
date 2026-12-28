@@ -7,11 +7,13 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Mapping, Sequence
 import urllib.error
 import urllib.request
@@ -477,20 +479,31 @@ class LlmClient:
             headers["X-Title"] = self.settings.app_title
             if self.settings.app_url:
                 headers["HTTP-Referer"] = self.settings.app_url
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise ProviderError(f"{self.profile.provider} request failed with HTTP {exc.code}: {body}") from exc
-        except urllib.error.URLError as exc:
-            raise ProviderError(f"{self.profile.provider} request failed: {exc.reason}") from exc
+        body_bytes = json.dumps(payload).encode("utf-8")
+        retryable_http = {408, 429, 500, 502, 503, 504}
+        for attempt in range(4):
+            request = urllib.request.Request(
+                url,
+                data=body_bytes,
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                if attempt < 3 and exc.code in retryable_http:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise ProviderError(f"{self.profile.provider} request failed with HTTP {exc.code}: {body}") from exc
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                reason = getattr(exc, "reason", exc)
+                raise ProviderError(f"{self.profile.provider} request failed: {reason}") from exc
+        raise ProviderError(f"{self.profile.provider} request exhausted retries")
 
 
 class OpenRouterClient(LlmClient):

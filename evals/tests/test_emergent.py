@@ -177,6 +177,32 @@ class TestEmergentEpistemicGrader(unittest.TestCase):
         self.assertTrue(ev.passed)
         self.assertGreaterEqual(ev.composite_score, 0.90)
 
+    def test_qid_citation_mapping_and_confounder_rejection_verbs(self) -> None:
+        probe = self.by_id["val_01_design_tradeoff_hierarchy"]
+        sigs = probe.signal_session_ids
+        quipu_ctx = (
+            "<memory>\n<sessions>\n"
+            f"## session {sigs[0]} 2025-01-12\n[q_msg_101] user: [{sigs[0]}] Gladly pay 10ms+ to keep lossless provenance.\n"
+            f"## session {sigs[1]} 2025-02-03\n[q_msg_202] user: [{sigs[1]}] Rejected lossy compaction shortcut.\n"
+            f"## session {sigs[2]} 2025-03-09\n[q_msg_303] user: [{sigs[2]}] Hard invariant on raw evidence trace.\n"
+            "</sessions>\n</memory>"
+        )
+        resp = json.dumps(
+            {
+                "answer": (
+                    "You would choose Proposal Beta. Proposal Alpha violates your provenance invariant, "
+                    "whereas Proposal Beta preserves lossless raw evidence lineage."
+                ),
+                "epistemic_status": "inferred_from_patterns",
+                "confidence": 0.90,
+                "cited_evidence": ["q_msg_101", "q_msg_202", "q_msg_303"],
+            }
+        )
+        ev = grade_emergent_response(probe, resp, retrieved_context=quipu_ctx, session_texts_by_id=self.sess_map)
+        self.assertTrue(ev.passed)
+        self.assertEqual(ev.failure_mode, "none")
+        self.assertEqual(ev.evidence_triangulation, 1.0)
+
 
 class TestEmergentZeroCrutchRunner(unittest.TestCase):
     def test_thin_zig_daemon_and_full_context_overflow_at_scale(self) -> None:
