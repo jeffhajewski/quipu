@@ -192,6 +192,17 @@ def _endorses_confounder(ans_low: str, forbidden: Sequence[str]) -> bool:
         "ruled out",
         "over proposal",
         "not proposal",
+        "red herring",
+        "wrong",
+        "decoy",
+        "exceed",
+        "exceeds",
+        "maximum",
+        "4 legs",
+        "four legs",
+        "among [",
+        "opposite rule",
+        "has 4 legs",
     )
     sentences = re.split(r"[.!?\n]+", ans_low)
     for sent in sentences:

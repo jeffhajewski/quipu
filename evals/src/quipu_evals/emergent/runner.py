@@ -267,7 +267,9 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             db_path.parent.mkdir(parents=True, exist_ok=True)
             self.db_path = db_path
 
-        if seed_checkpoint_db is not None and seed_checkpoint_db.is_file():
+        if db_path is not None and db_path.is_file() and db_path.stat().st_size > 65536:
+            self._seeded_from_checkpoint = True
+        elif seed_checkpoint_db is not None and seed_checkpoint_db.is_file():
             for src_file in seed_checkpoint_db.parent.glob(seed_checkpoint_db.name + "*"):
                 suffix = src_file.name[len(seed_checkpoint_db.name) :]
                 shutil.copy2(src_file, Path(str(self.db_path) + suffix))
@@ -306,6 +308,8 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             self.provider,
             "--llm-model",
             self.llm_model,
+            "--llm-max-tokens",
+            "1200",
             "--extract-provider",
             self.provider,
             "--extract-model",
@@ -399,13 +403,22 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
                     ("summaries", "memory.summaries.run"),
                     ("patterns", "memory.patterns.run"),
                 ):
-                    res = self._rpc_call(
-                        method,
-                        {"owner": self.baseline_id.lower(), "concurrency": 16},
-                    )
+                    total_succ = 0
+                    last_fail = 0
+                    for drain_pass in range(2):
+                        res = self._rpc_call(
+                            method,
+                            {"owner": self.baseline_id.lower(), "concurrency": 8},
+                        )
+                        succ = int(res.get("succeededCount", 0) or 0)
+                        last_fail = int(res.get("failedCount", 0) or 0)
+                        total_succ += succ
+                        if last_fail == 0 or succ == 0:
+                            break
+                        time.sleep(1.0)
                     drains[stage_key] = {
-                        "succeeded": res.get("succeededCount", 0),
-                        "failed": res.get("failedCount", 0),
+                        "succeeded": total_succ,
+                        "failed": last_fail,
                     }
                 stats["corePipelineDrains"] = drains
 
@@ -426,7 +439,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
 
     def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
         assert self._client is not None
-        thinking_mode = "expansive" if self.enable_sleep_cognition else "convergent"
+        thinking_mode = "auto" if self.enable_sleep_cognition else "convergent"
         query_expansion = "llm" if (self.enable_sleep_cognition and not self.offline_ci_mode) else "off"
         params: dict[str, Any] = {
             "query": probe.question,

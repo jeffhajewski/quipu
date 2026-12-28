@@ -30,6 +30,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--include-full-context", action="store_true", help="Include brute-force full-context ceiling baseline")
     parser.add_argument("--llm-judge", action="store_true", help="Blend cached LLM semantic judge into synthesis accuracy")
     parser.add_argument("--offline-ci", action="store_true", help="Run offline retrieval & structure check without network LLM calls")
+    parser.add_argument("--db-dir", type=Path, default=None, help="Optional directory to persist Quipu .lattice stores")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report output path")
     args = parser.parse_args(argv)
 
@@ -53,6 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         answer_model=args.model,
         use_llm_judge=args.llm_judge,
         offline_ci_mode=args.offline_ci,
+        db_dir=args.db_dir,
     )
     print(format_emergent_leaderboard(report))
     if args.output is not None:

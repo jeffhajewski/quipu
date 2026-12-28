@@ -3128,14 +3128,15 @@ pub const Runtime = struct {
             "\"searchQueries\":\"natural questions and keywords this insight answers (e.g. favorite color, architecture approach, delegation style, shelved feature, vault chime code)\"," ++
             "\"evidenceQids\":[\"q_...\",\"q_...\"]}]}";
 
-        // Process across bounded chronological windows (<= 26 KB per window) so large histories never truncate early sessions.
+        // Process across bounded chronological windows (<= 72 KB / 360 episodes per window)
+        // so longitudinal cross-month episodes stay visible together while huge histories remain bounded.
         var win_start: usize = 0;
         while (win_start < turns.len) {
             var prompt_buf = std.ArrayList(u8).empty;
             try prompt_buf.appendSlice(arena, "Chronological user memory records:\n");
             var win_end = win_start;
             var records_in_win: usize = 0;
-            while (win_end < turns.len and prompt_buf.items.len < 26 * 1024 and (win_end - win_start) < 64) : (win_end += 1) {
+            while (win_end < turns.len and prompt_buf.items.len < 72 * 1024 and (win_end - win_start) < 360) : (win_end += 1) {
                 const t = turns[win_end];
                 for (t.items) |it| {
                     if (it.kind == .message and !isSpeakerRole(it.role)) continue;
@@ -8065,7 +8066,10 @@ pub const Runtime = struct {
             try self.augmentWithTwoHopAssociativeBridge(allocator, queries[0].text, filter, fact_keys, limit, &single);
             return single;
         }
-        var fused = try fuseQueryItems(allocator, lists, limit);
+        var fused = if (expansion.mode == .llm)
+            try fuseLlmExpandedQueryItems(allocator, lists, limit)
+        else
+            try fuseQueryItems(allocator, lists, limit);
         errdefer fused.deinit();
         if (fact_keys) {
             // Counters sum over the expanded queries; kept items are recounted
@@ -8213,8 +8217,7 @@ pub const Runtime = struct {
     ) !OwnedItems {
         const exclude_assertions = !fact_keys and !labelRequestedExplicitly("Assertion", filter.labels_value);
         const candidate_cap = limit +| @min(@max(limit * 3, 16), 120);
-        const hits = try self.collectSearchHits(allocator, query, mode, @max(limit * 4, candidate_cap), exclude_assertions);
-        defer freeHits(allocator, hits);
+        const search_cap = @max(limit * 4, candidate_cap);
 
         var filter_with_store = filter;
         if (filter_with_store.store == null) filter_with_store.store = self.store;
@@ -8222,22 +8225,58 @@ pub const Runtime = struct {
         var owned = OwnedItems{ .allocator = allocator };
         errdefer owned.deinit();
         if (fact_keys) owned.fact_keys = .{};
+
+        // Monotonic Layer-1 Backbone (`B1 ⊆ B2 ⊆ B3`): in unfiltered hybrid mode,
+        // compute the query embedding ONCE and run a pure `Message`-only BM25+Vector
+        // RRF pass first so derived nodes (`Summary`, `Assertion`, `Hypothesis`, `Playbook`,
+        // `CausalRule`) never crowd raw episodic turns out of the candidate window.
+        var shared_qvec: ?[]f32 = null;
+        defer if (shared_qvec) |v| allocator.free(v);
+        if (mode == .hybrid and filter.labels_value == null) {
+            if (self.store.capabilities().vector) {
+                shared_qvec = self.store.embedText(allocator, query) catch |err| switch (err) {
+                    error.Unsupported => null,
+                    else => |e| return e,
+                };
+            }
+            const raw_hits = try self.hybridSearchWithSharedVector(allocator, query, shared_qvec, search_cap, true, "Message");
+            defer freeHits(allocator, raw_hits);
+            for (raw_hits, 0..) |rhit, r_idx| {
+                const rnode = (try self.store.getNode(allocator, rhit.qid)) orelse continue;
+                defer self.store.freeNode(allocator, rnode);
+                const anchor_bonus: f32 = if (r_idx < 10) 0.015 else 0.0;
+                _ = try appendNodeItem(allocator, &owned, rnode, rhit.score + anchor_bonus, filter_with_store);
+                if (owned.items.items.len >= candidate_cap) break;
+            }
+        }
+
+        const hits = if (mode == .hybrid and filter.labels_value == null)
+            try self.hybridSearchWithSharedVector(allocator, query, shared_qvec, search_cap, exclude_assertions, null)
+        else
+            try self.collectSearchHits(allocator, query, mode, search_cap, exclude_assertions);
+        defer freeHits(allocator, hits);
+
+        const top_hit_score: f32 = if (hits.len > 0) hits[0].score else 0.0;
         var emergent_insights_kept: usize = 0;
-        for (hits) |hit| {
+        for (hits, 0..) |hit, hit_rank| {
             const node = (try self.store.getNode(allocator, hit.qid)) orelse continue;
             defer self.store.freeNode(allocator, node);
             if (fact_keys and std.mem.eql(u8, node.label, "Assertion")) {
-                try self.appendAssertionEvidence(allocator, &owned, node, hit.score, filter_with_store, candidate_cap);
-            } else if (!fact_keys or !owned.containsQid(node.qid)) {
+                const asrt_score = if (mode == .hybrid and filter.labels_value == null) hit.score * 0.94 else hit.score;
+                try self.appendAssertionEvidence(allocator, &owned, node, asrt_score, filter_with_store, candidate_cap);
+            } else if (!owned.containsQid(node.qid)) {
                 const is_emergent_insight = (std.mem.eql(u8, node.label, "Preference") or std.mem.eql(u8, node.label, "Fact")) and
                     std.mem.startsWith(u8, node.qid, "q_ins_");
                 if (is_emergent_insight) {
-                    // Always pull supporting verbatim raw turns at boosted priority so derived
-                    // insights enrich rather than displace primary episodic evidence.
-                    try self.appendEmergentInsightEvidence(allocator, &owned, node, hit.score * 1.04, filter_with_store, candidate_cap);
-                    if (emergent_insights_kept < 2) {
-                        if (try appendNodeItem(allocator, &owned, node, hit.score, filter_with_store)) {
-                            emergent_insights_kept += 1;
+                    // Strict relevance floor (`Δ_B3 = 0` when no sleep insight strongly matches):
+                    // only inject sleep insights ranking near the top of the query's hit distribution.
+                    const strong_insight = hit_rank < 6 and (top_hit_score <= 0.0 or hit.score >= top_hit_score * 0.72);
+                    if (strong_insight) {
+                        try self.appendEmergentInsightEvidence(allocator, &owned, node, hit.score + 0.014, filter_with_store, candidate_cap);
+                        if (emergent_insights_kept < 2) {
+                            if (try appendNodeItem(allocator, &owned, node, hit.score + 0.010, filter_with_store)) {
+                                emergent_insights_kept += 1;
+                            }
                         }
                     }
                 } else {
@@ -8436,7 +8475,7 @@ pub const Runtime = struct {
 
         var questions = std.ArrayList(ThreadQuestion).empty;
         if (expansion_queries.len > 0) {
-            for (expansion_queries) |eq| {
+            for (expansion_queries[0..@min(expansion_queries.len, 3)]) |eq| {
                 const qvec = self.store.embedText(allocator, eq.text) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     continue;
@@ -8822,14 +8861,26 @@ pub const Runtime = struct {
             results.items.items.len = write_index;
         }
 
-        // In turn, a message search found and a message behind a fact, each
-        // once: a message is not shown beside one of its own chunks. Search
-        // goes first: its best hit may be a reply, which no fact leads to.
+        // In hybrid/associative modes, anchor the top-6 direct raw search hits FIRST
+        // (`B1 ⊆ B2`) so assertion-mediated `from_facts` enrich remaining tail slots
+        // rather than interleaving ahead of `from_search`'s #2-#5 hybrid RRF winners.
         try results.items.ensureUnusedCapacity(allocator, from_facts.items.items.len + from_search.items.len);
         const raw_start = results.items.items.len;
-        const longest = @max(from_facts.items.items.len, from_search.items.len);
+        const anchor_search_prefix: usize = if (broad_raw_priority) @min(from_search.items.len, 6) else 0;
+        for (from_search.items[0..anchor_search_prefix]) |item| {
+            const repeated = for (results.items.items[raw_start..]) |taken| {
+                if (sameRawEvidence(taken, item)) break true;
+            } else false;
+            if (repeated) {
+                results.freeItem(item);
+            } else {
+                results.items.appendAssumeCapacity(item);
+            }
+        }
+        const rem_search = from_search.items[anchor_search_prefix..];
+        const longest = @max(from_facts.items.items.len, rem_search.len);
         for (0..longest) |index| {
-            for ([_][]const MessageResult{ from_search.items, from_facts.items.items }) |list| {
+            for ([_][]const MessageResult{ rem_search, from_facts.items.items }) |list| {
                 if (index >= list.len) continue;
                 const item = list[index];
                 const repeated = for (results.items.items[raw_start..]) |taken| {
@@ -8874,10 +8925,32 @@ pub const Runtime = struct {
 
         const hits = try self.collectSearchHitsScoped(allocator, query, mode, fact_search_limit, false, "Assertion");
         defer freeHits(allocator, hits);
+        var tok_arena = std.heap.ArenaAllocator.init(allocator);
+        defer tok_arena.deinit();
+        const q_toks = if (mode == .hybrid) try cognition.contentTokenSet(tok_arena.allocator(), query) else &.{};
         const limit = (budget *| facts_budget_percent) / 100;
         var used = estimatePromptTokens(facts_legend) + 8;
-        for (hits) |hit| {
+        for (hits, 0..) |hit, hit_rank| {
             if (!std.mem.startsWith(u8, hit.qid, assertion_qid_prefix)) continue;
+            if (mode == .hybrid) {
+                if (hit_rank >= 8) break;
+                if (hit.score < 0.026) {
+                    const anode = (try self.store.getNode(tok_arena.allocator(), hit.qid)) orelse continue;
+                    const atxt = (try readOptionalPropertyString(tok_arena.allocator(), anode.properties_json, "text")) orelse "";
+                    const a_toks = try cognition.contentTokenSet(tok_arena.allocator(), atxt);
+                    var shared_tok = false;
+                    for (q_toks) |qt| {
+                        for (a_toks) |at| {
+                            if (std.mem.eql(u8, qt, at)) {
+                                shared_tok = true;
+                                break;
+                            }
+                        }
+                        if (shared_tok) break;
+                    }
+                    if (!shared_tok) continue;
+                }
+            }
             facts.trace.candidates += 1;
             if (facts.items.containsQid(hit.qid)) continue;
 
@@ -9276,6 +9349,35 @@ pub const Runtime = struct {
         };
         defer freeHits(allocator, vector_hits);
         return fuseRankedHits(allocator, &.{ fts_hits, vector_hits }, limit);
+    }
+
+    fn hybridSearchWithSharedVector(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        shared_vector: ?[]const f32,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+    ) ![]storage.SearchHit {
+        const fts_hits = try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label);
+        defer freeHits(allocator, fts_hits);
+        const vector_hits = if (shared_vector) |vec|
+            (self.store.vectorSearch(allocator, .{
+                .vector = vec,
+                .limit = limit,
+                .only_label = only_label,
+                .exclude_assertions = exclude_assertions,
+            }) catch |err| switch (err) {
+                error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
+                else => |e| return e,
+            })
+        else
+            try allocator.alloc(storage.SearchHit, 0);
+        defer freeHits(allocator, vector_hits);
+        const fused = try fuseRankedHits(allocator, &.{ fts_hits, vector_hits }, limit);
+        sortHitsByScore(fused);
+        return fused;
     }
 
     fn graphSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
@@ -18415,6 +18517,113 @@ fn fuseQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, limit: usiz
     return fused;
 }
 
+fn fuseLlmExpandedQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, limit: usize) !OwnedItems {
+    var fused = OwnedItems{ .allocator = allocator };
+    errdefer fused.deinit();
+    var index_by_qid: std.StringHashMapUnmanaged(usize) = .empty;
+    defer index_by_qid.deinit(allocator);
+    var leaders = std.ArrayList([]const u8).empty;
+    defer leaders.deinit(allocator);
+
+    // Monotonic residual query fusion (`B2 ⊆ B3`):
+    // - `list 0` (the original user query) carries 2.4x RRF weight and anchors its
+    //   top `orig_anchor_count` hits ahead of speculative sub-queries so direct
+    //   retrieval winners are never pushed past the budget cutoff.
+    // - Expanded sub-queries (`lists 1..k`) each promote at most their #1 (`rank 0`)
+    //   episodic or sleep-insight discovery and boost corroborated candidates.
+    const orig_anchor_count: usize = if (lists.len <= 3) 2 else 4;
+    const orig_leaders = try allocator.alloc(?[]const u8, orig_anchor_count);
+    defer allocator.free(orig_leaders);
+    @memset(orig_leaders, null);
+    const sub_leaders = try allocator.alloc(?[]const u8, lists.len);
+    defer allocator.free(sub_leaders);
+    @memset(sub_leaders, null);
+
+    for (lists, 0..) |*list, list_index| {
+        const incoming = list.items.items;
+        const list_weight: f32 = if (list_index == 0) 2.4 else 1.0;
+        // Reserve first so that moving items out of `list` cannot fail midway.
+        try fused.items.ensureUnusedCapacity(allocator, incoming.len);
+        try index_by_qid.ensureUnusedCapacity(allocator, @intCast(incoming.len));
+        for (incoming, 0..) |item, rank| {
+            const score = list_weight * reciprocalRank(rank);
+            const is_harmful = item.harmful_feedback;
+            const eligible_sub_leader = isEpisodeContextItem(item) or std.mem.startsWith(u8, item.qid, "q_ins_");
+            const qid = if (index_by_qid.get(item.qid)) |at| blk: {
+                fused.items.items[at].score += score;
+                if (item.harmful_feedback) fused.items.items[at].harmful_feedback = true;
+                if (item.utility_score != 0) fused.items.items[at].utility_score = item.utility_score;
+                list.freeItem(item);
+                break :blk fused.items.items[at].qid;
+            } else blk: {
+                var moved = item;
+                moved.score = score;
+                fused.items.appendAssumeCapacity(moved);
+                index_by_qid.putAssumeCapacity(moved.qid, fused.items.items.len - 1);
+                break :blk moved.qid;
+            };
+            if (!is_harmful) {
+                if (list_index == 0 and rank < orig_anchor_count) {
+                    orig_leaders[rank] = qid;
+                } else if (list_index > 0 and rank == 0 and eligible_sub_leader) {
+                    sub_leaders[list_index] = qid;
+                }
+            }
+        }
+        list.items.items.len = 0;
+    }
+
+    for (fused.items.items) |*item| {
+        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback);
+    }
+    sortItemsByScore(&fused);
+    for (orig_leaders) |slot| {
+        const qid = slot orelse continue;
+        if (!stringListContains(leaders.items, qid)) try leaders.append(allocator, qid);
+    }
+    for (sub_leaders) |slot| {
+        const qid = slot orelse continue;
+        if (!stringListContains(leaders.items, qid)) try leaders.append(allocator, qid);
+    }
+    var ordered = try std.ArrayList(MessageResult).initCapacity(allocator, fused.items.items.len);
+    defer ordered.deinit(allocator);
+    var insights_packed: usize = 0;
+    for (leaders.items) |qid| {
+        for (fused.items.items) |item| {
+            if (std.mem.eql(u8, item.qid, qid)) {
+                if (std.mem.startsWith(u8, item.qid, "q_ins_")) {
+                    if (insights_packed >= 2) {
+                        fused.freeItem(item);
+                        break;
+                    }
+                    insights_packed += 1;
+                }
+                ordered.appendAssumeCapacity(item);
+                break;
+            }
+        }
+    }
+    for (fused.items.items) |item| {
+        if (!stringListContains(leaders.items, item.qid)) {
+            if (std.mem.startsWith(u8, item.qid, "q_ins_")) {
+                if (insights_packed >= 2) {
+                    fused.freeItem(item);
+                    continue;
+                }
+                insights_packed += 1;
+            }
+            ordered.appendAssumeCapacity(item);
+        }
+    }
+    fused.items.clearRetainingCapacity();
+    try fused.items.appendSlice(allocator, ordered.items);
+    if (fused.items.items.len > limit) {
+        for (fused.items.items[limit..]) |item| fused.freeItem(item);
+        fused.items.shrinkRetainingCapacity(limit);
+    }
+    return fused;
+}
+
 const OwnedItems = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayList(MessageResult) = .empty,
@@ -22967,6 +23176,27 @@ test "query fusion leads with each query's top items, then fused rank" {
     const kept = [_][]const u8{ "n1", "a1", "n2" };
     try std.testing.expectEqual(kept.len, limited.items.items.len);
     for (kept, limited.items.items) |qid, item| try std.testing.expectEqualStrings(qid, item.qid);
+}
+
+test "llm query fusion anchors top original hits ahead of speculative sub-queries" {
+    var lists = [_]OwnedItems{
+        try testCandidates(&.{ "orig1", "orig2", "orig3", "orig4", "orig5" }),
+        try testCandidates(&.{ "sub1_top", "sub1_tail" }),
+        try testCandidates(&.{ "sub2_top", "sub2_tail" }),
+        try testCandidates(&.{ "sub3_top", "sub3_tail" }),
+        try testCandidates(&.{ "sub4_top", "sub4_tail" }),
+    };
+    defer for (&lists) |*list| list.deinit();
+
+    var fused = try fuseLlmExpandedQueryItems(std.testing.allocator, &lists, 8);
+    defer fused.deinit();
+    try std.testing.expectEqual(@as(usize, 8), fused.items.items.len);
+    // Original query's top 4 hits remain anchored in positions 0..3, followed by sub-query rank-0 discoveries.
+    try std.testing.expectEqualStrings("orig1", fused.items.items[0].qid);
+    try std.testing.expectEqualStrings("orig2", fused.items.items[1].qid);
+    try std.testing.expectEqualStrings("orig3", fused.items.items[2].qid);
+    try std.testing.expectEqualStrings("orig4", fused.items.items[3].qid);
+    try std.testing.expectEqualStrings("sub1_top", fused.items.items[4].qid);
 }
 
 const gift_question = "Which gift did I buy first, the necklace for my sister or the photo album for my mom?";

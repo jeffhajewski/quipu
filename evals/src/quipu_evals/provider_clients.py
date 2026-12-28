@@ -453,6 +453,7 @@ class LlmClient:
             "model": model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": temperature,
+            "max_tokens": 1200,
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -493,8 +494,8 @@ class LlmClient:
                     return json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
-                if attempt < 3 and exc.code in retryable_http:
-                    time.sleep(1.5 * (attempt + 1))
+                if attempt < 3 and (exc.code in retryable_http or (exc.code == 402 and "in_flight_budget_exhausted" in body)):
+                    time.sleep(3.5 * (attempt + 1))
                     continue
                 raise ProviderError(f"{self.profile.provider} request failed with HTTP {exc.code}: {body}") from exc
             except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
