@@ -5,7 +5,13 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from .runner import PLASTICITY_ARMS, format_plasticity_leaderboard, run_plasticity_benchmark
+from ..competitors import COMPETITOR_IDS
+from .runner import (
+    ARM_FULL_CONTEXT,
+    PLASTICITY_ARMS,
+    format_plasticity_leaderboard,
+    run_plasticity_benchmark,
+)
 from .stream import PLASTICITY_SCALES, resolve_plasticity_scale
 
 
@@ -20,6 +26,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--provider", default="openrouter")
     parser.add_argument("--model", default="anthropic/claude-haiku-4.5")
     parser.add_argument("--embedding-model", default="openai/text-embedding-3-small")
+    parser.add_argument("--arms", default=None, help="Optional comma-separated arm/competitor IDs to run")
+    parser.add_argument(
+        "--include-competitors",
+        action="store_true",
+        help="Include canonical competitor architectures (Rolling Summary, Mem0, Zep KG, Letta Core Blocks)",
+    )
+    parser.add_argument(
+        "--include-full-context",
+        action="store_true",
+        help="Include brute-force full-context ceiling arm",
+    )
     parser.add_argument("--offline-ci", action="store_true", help="Run zero-network CI plasticity test against Zig daemon")
     parser.add_argument("--db-dir", type=Path, default=None, help="Optional directory to cache Phase-0 .lattice seed DB")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path")
@@ -30,10 +47,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         haystack_sessions=args.haystack,
         interference_sessions=args.interference,
     )
+    if args.arms:
+        arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    else:
+        arms = list(PLASTICITY_ARMS)
+        if args.include_competitors:
+            for cid in COMPETITOR_IDS:
+                if cid not in arms:
+                    arms.append(cid)
+        if args.include_full_context and ARM_FULL_CONTEXT not in arms:
+            arms.append(ARM_FULL_CONTEXT)
+
     report = run_plasticity_benchmark(
         scale=cfg,
         seed=args.seed,
-        arms=PLASTICITY_ARMS,
+        arms=arms,
         provider=args.provider,
         answer_model=args.model,
         embedding_model=args.embedding_model,

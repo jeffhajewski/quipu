@@ -14,6 +14,12 @@ import time
 from typing import Any, Mapping, Sequence
 
 from ..cognition_scenarios import STOPWORDS_AND_META
+from ..competitors import (
+    COMPETITOR_IDS,
+    COMPETITOR_LABELS,
+    SessionRecord,
+    make_competitor_engine,
+)
 from ..core_client import CoreStdioClient, render_context
 from ..crucible.agents import resolve_quipu_binary
 from ..provider_clients import LlmClient, default_eval_cache_dir
@@ -48,6 +54,7 @@ BASELINE_LABELS: dict[str, str] = {
     BASELINE_QUIPU_ARCHIVAL: "B2: Quipu Core (Extract+Sum+Patterns)",
     BASELINE_QUIPU_COGNITIVE: "B3: Quipu Cognitive (+Sleep+LLM-Expand)",
     BASELINE_FULL_CONTEXT: "B4: Full-Context Brute-Force Ceiling",
+    **COMPETITOR_LABELS,
 }
 
 
@@ -508,7 +515,51 @@ class FullContextCeilingStore(EmergentMemoryStore):
             raise OverflowError(
                 f"Corpus ({self._total_tokens} tokens) exceeds Full-Context ceiling ({self.max_context_tokens} tokens)"
             )
-        return self._full_text
+        return (
+            f"<full_historical_archive>\n{self._full_text}\n</full_historical_archive>\n\n"
+            f"(End of historical archive. Now answer ONLY this target question in JSON: {probe.question})"
+        )
+
+
+class CompetitorEmergentStore(EmergentMemoryStore):
+    def __init__(
+        self,
+        competitor_id: str,
+        *,
+        llm_client: LlmClient | None = None,
+        checkpoint_path: Path | None = None,
+    ) -> None:
+        self.baseline_id = competitor_id
+        self.engine = make_competitor_engine(competitor_id, llm_client=llm_client)
+        self.checkpoint_path = checkpoint_path
+
+    def ingest_corpus(self, corpus: CompiledCorpus) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        if self.checkpoint_path is not None and self.engine.load_checkpoint(self.checkpoint_path):
+            return {
+                "ingestedSessions": len(corpus.sessions),
+                "reusedCheckpoint": True,
+                "ingestDurationMs": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        records = [
+            SessionRecord(
+                session_id=s.session_id,
+                timestamp=s.timestamp,
+                user_text="\n".join(t.content for t in s.turns if t.role == "user"),
+                assistant_text="\n".join(t.content for t in s.turns if t.role != "user"),
+            )
+            for s in corpus.sessions
+        ]
+        stats = self.engine.ingest_sessions(records)
+        if self.checkpoint_path is not None:
+            self.engine.save_checkpoint(self.checkpoint_path)
+        stats["ingestedSessions"] = len(records)
+        stats["reusedCheckpoint"] = False
+        stats["ingestDurationMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return stats
+
+    def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
+        return self.engine.retrieve(probe.question, budget_tokens=budget_tokens)
 
 
 def _make_store(
@@ -556,6 +607,14 @@ def _make_store(
         )
     if baseline_id == BASELINE_FULL_CONTEXT:
         return FullContextCeilingStore()
+    if baseline_id in COMPETITOR_IDS:
+        mode_tag = "offline" if offline_ci_mode else "live"
+        ckpt_p = (
+            db_dir / f"emergent_{scale_id.lower()}_s{seed}_{baseline_id.lower()}_{mode_tag}.json"
+            if db_dir is not None
+            else None
+        )
+        return CompetitorEmergentStore(baseline_id, llm_client=llm_client, checkpoint_path=ckpt_p)
     raise ValueError(f"Unknown baseline '{baseline_id}'")
 
 

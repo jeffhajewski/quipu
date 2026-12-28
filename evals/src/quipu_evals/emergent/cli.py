@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from ..competitors import COMPETITOR_IDS
 from .compiler import SCALE_PRESETS, resolve_scale_config
 from .runner import (
     BASELINE_FULL_CONTEXT,
@@ -27,6 +28,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--budget-tokens", type=int, default=1050)
     parser.add_argument("--provider", default="openrouter")
     parser.add_argument("--model", default="anthropic/claude-haiku-4.5")
+    parser.add_argument(
+        "--baselines",
+        default=None,
+        help="Optional comma-separated baseline/competitor IDs to run",
+    )
+    parser.add_argument(
+        "--include-competitors",
+        action="store_true",
+        help="Include canonical competitor architectures (Rolling Summary, Mem0, Zep KG, Letta Core Blocks)",
+    )
     parser.add_argument("--include-full-context", action="store_true", help="Include brute-force full-context ceiling baseline")
     parser.add_argument("--llm-judge", action="store_true", help="Blend cached LLM semantic judge into synthesis accuracy")
     parser.add_argument("--offline-ci", action="store_true", help="Run offline retrieval & structure check without network LLM calls")
@@ -41,9 +52,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         obliqueness=args.obliqueness,
         room_noise_density=args.room_noise,
     )
-    baselines = list(EMERGENT_BASELINES)
-    if args.include_full_context:
-        baselines.append(BASELINE_FULL_CONTEXT)
+    if args.baselines:
+        baselines = [b.strip() for b in args.baselines.split(",") if b.strip()]
+    else:
+        baselines = list(EMERGENT_BASELINES)
+        if args.include_competitors:
+            for cid in COMPETITOR_IDS:
+                if cid not in baselines:
+                    baselines.append(cid)
+        if args.include_full_context and BASELINE_FULL_CONTEXT not in baselines:
+            baselines.append(BASELINE_FULL_CONTEXT)
 
     report = run_emergent_benchmark(
         scale=scale_cfg,

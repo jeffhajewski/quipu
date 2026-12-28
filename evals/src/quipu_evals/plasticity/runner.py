@@ -10,6 +10,12 @@ import tempfile
 import time
 from typing import Any, Sequence
 
+from ..competitors import (
+    COMPETITOR_IDS,
+    COMPETITOR_LABELS,
+    SessionRecord,
+    make_competitor_engine,
+)
 from ..core_client import CoreStdioClient, render_context
 from ..crucible.agents import resolve_quipu_binary
 from ..provider_clients import LlmClient, default_eval_cache_dir
@@ -26,6 +32,7 @@ from .stream import (
 ARM_FLAT_HYBRID_RAG = "P0_flat_hybrid_rag"
 ARM_QUIPU_STATIC_NO_PLASTICITY = "P1_quipu_static_no_plasticity"
 ARM_QUIPU_BAYESIAN_SYNAPTIC = "P2_quipu_bayesian_synaptic"
+ARM_FULL_CONTEXT = "P3_full_context_ceiling"
 
 PLASTICITY_ARMS: tuple[str, ...] = (
     ARM_FLAT_HYBRID_RAG,
@@ -37,6 +44,8 @@ ARM_LABELS: dict[str, str] = {
     ARM_FLAT_HYBRID_RAG: "P0: Flat Hybrid RAG (Static BM25 + Vector)",
     ARM_QUIPU_STATIC_NO_PLASTICITY: "P1: Quipu Core (No Synaptic Plasticity)",
     ARM_QUIPU_BAYESIAN_SYNAPTIC: "P2: Quipu Bayesian Synaptic (Implicit User Signal)",
+    ARM_FULL_CONTEXT: "P3: Full-Context Brute-Force Ceiling",
+    **COMPETITOR_LABELS,
 }
 
 PLASTICITY_READER_SYSTEM_PROMPT = """You are a grounded memory synthesis brain.
@@ -255,6 +264,80 @@ class FlatHybridPlasticityStore(PlasticityArmStore):
             if used >= budget_tokens:
                 break
         return "\n\n".join(packed)
+
+
+class FullContextPlasticityStore(PlasticityArmStore):
+    arm_id = ARM_FULL_CONTEXT
+
+    def __init__(self, max_context_tokens: int = 160000) -> None:
+        self.max_context_tokens = max_context_tokens
+        self._blocks: list[str] = []
+
+    def remember_dialogue(self, session_id: str, timestamp: str, messages: list[dict[str, str]]) -> None:
+        lines = [f"[{session_id}] ({timestamp})"]
+        for m in messages:
+            lines.append(f"{m['role']}: {m['content']}")
+        self._blocks.append("\n".join(lines))
+
+    def retrieve_context(
+        self,
+        query: str,
+        *,
+        session_id: str | None,
+        timestamp: str,
+        budget_tokens: int,
+        interactive_phase: bool,
+    ) -> str:
+        full = "\n\n".join(self._blocks)
+        if _estimate_tokens(full) > self.max_context_tokens:
+            raise OverflowError("Plasticity stream exceeded Full-Context ceiling")
+        return (
+            f"<full_historical_archive>\n{full}\n</full_historical_archive>\n\n"
+            f"(End of historical archive. Now answer ONLY this target question: {query})"
+        )
+
+
+class CompetitorPlasticityStore(PlasticityArmStore):
+    def __init__(
+        self,
+        competitor_id: str,
+        *,
+        llm_client: LlmClient | None = None,
+        phase0_checkpoint_path: Path | None = None,
+    ) -> None:
+        self.arm_id = competitor_id
+        self.engine = make_competitor_engine(competitor_id, llm_client=llm_client)
+        self.phase0_checkpoint_path = phase0_checkpoint_path
+        self.seeded_from_checkpoint = False
+        if phase0_checkpoint_path is not None and self.engine.load_checkpoint(phase0_checkpoint_path):
+            self.seeded_from_checkpoint = True
+
+    def remember_dialogue(self, session_id: str, timestamp: str, messages: list[dict[str, str]]) -> None:
+        self.remember_dialogues_batch([(session_id, timestamp, messages)])
+
+    def remember_dialogues_batch(self, batch: Sequence[tuple[str, str, list[dict[str, str]]]]) -> None:
+        records: list[SessionRecord] = []
+        for sid, ts, msgs in batch:
+            u_txt = "\n".join(m["content"] for m in msgs if m.get("role") == "user")
+            a_txt = "\n".join(m["content"] for m in msgs if m.get("role") != "user")
+            records.append(SessionRecord(session_id=sid, timestamp=ts, user_text=u_txt, assistant_text=a_txt))
+        if records:
+            self.engine.ingest_sessions(records)
+
+    def export_phase0_checkpoint(self) -> None:
+        if self.phase0_checkpoint_path is not None and not self.phase0_checkpoint_path.exists():
+            self.engine.save_checkpoint(self.phase0_checkpoint_path)
+
+    def retrieve_context(
+        self,
+        query: str,
+        *,
+        session_id: str | None,
+        timestamp: str,
+        budget_tokens: int,
+        interactive_phase: bool,
+    ) -> str:
+        return self.engine.retrieve(query, budget_tokens=budget_tokens)
 
 
 class QuipuSynapticDaemonStore(PlasticityArmStore):
@@ -587,6 +670,15 @@ def run_plasticity_benchmark(
             arm_t0 = time.perf_counter()
             if arm_id == ARM_FLAT_HYBRID_RAG:
                 store: PlasticityArmStore = FlatHybridPlasticityStore(llm_client=llm_client)
+            elif arm_id == ARM_FULL_CONTEXT:
+                store = FullContextPlasticityStore()
+            elif arm_id in COMPETITOR_IDS:
+                comp_ckpt = ckpt_base / f"{scope_proj}_{arm_id.lower()}_{mode_tag}_phase0.json"
+                store = CompetitorPlasticityStore(
+                    arm_id,
+                    llm_client=llm_client,
+                    phase0_checkpoint_path=comp_ckpt,
+                )
             elif arm_id in (ARM_QUIPU_STATIC_NO_PLASTICITY, ARM_QUIPU_BAYESIAN_SYNAPTIC):
                 store = QuipuSynapticDaemonStore(
                     enable_synaptic_plasticity=(arm_id == ARM_QUIPU_BAYESIAN_SYNAPTIC),
@@ -602,8 +694,12 @@ def run_plasticity_benchmark(
                 raise ValueError(f"Unknown plasticity arm '{arm_id}'")
 
             try:
-                # Phase 0: Seed initial haystack (shared `.lattice` checkpoint avoids re-embedding across P1 & P2!).
-                if not isinstance(store, QuipuSynapticDaemonStore) or not store.seeded_from_checkpoint:
+                # Phase 0: Seed initial haystack (shared checkpoints avoid duplicate ingestion!).
+                already_seeded = (
+                    isinstance(store, (QuipuSynapticDaemonStore, CompetitorPlasticityStore))
+                    and store.seeded_from_checkpoint
+                )
+                if not already_seeded:
                     seed_batch = [
                         (
                             sess.session_id,
@@ -618,6 +714,8 @@ def run_plasticity_benchmark(
                     store.remember_dialogues_batch(seed_batch)
                     if isinstance(store, QuipuSynapticDaemonStore) and not phase0_ckpt.exists():
                         store.export_clean_checkpoint(phase0_ckpt)
+                    elif isinstance(store, CompetitorPlasticityStore):
+                        store.export_phase0_checkpoint()
 
                 # Phase 1: Live working encounters — retrieve, reply, and log the user's natural conversational reaction!
                 phase1_contexts: dict[str, str] = {}
