@@ -267,6 +267,7 @@ class LlmClient:
         judge_model: str | None = None,
         embedding_model: str | None = None,
         judge_cache_path: str | Path | None = None,
+        cache_dir: str | Path | None = None,
         settings: LlmSettings | None = None,
     ) -> None:
         profile = _profile(provider)
@@ -303,6 +304,19 @@ class LlmClient:
         self._judge_cache_path = _judge_cache_path(judge_cache_path)
         self._judge_cache_lock = threading.Lock()
         self._judge_cache = self._load_cache()
+        self._eval_cache_dir = Path(cache_dir).expanduser() if cache_dir is not None else None
+        self._embed_cache_path = (self._eval_cache_dir / "embeddings.jsonl") if self._eval_cache_dir else None
+        self._chat_cache_path = (self._eval_cache_dir / "chat_temp0.jsonl") if self._eval_cache_dir else None
+        self._embed_cache_lock = threading.Lock()
+        self._chat_cache_lock = threading.Lock()
+        self._embed_cache: dict[str, list[float]] = _load_kv_jsonl_cache(self._embed_cache_path, "embedding")
+        self._chat_cache: dict[str, str] = _load_kv_jsonl_cache(self._chat_cache_path, "content")
+        self.cache_stats: dict[str, int] = {
+            "embedHits": 0,
+            "embedMisses": 0,
+            "chatHits": 0,
+            "chatMisses": 0,
+        }
 
     def chat_completion(
         self,
@@ -314,10 +328,42 @@ class LlmClient:
         json_mode: bool = False,
         model: str | None = None,
     ) -> str:
+        active_model = model or self.settings.answer_model
         user_content = _join_user_context(user, context)
-        payload = self._chat_payload(system, user_content, model or self.settings.answer_model, temperature, json_mode)
-        response = self._post(_chat_path(self.profile, self.settings.base_url, model or self.settings.answer_model), payload)
-        return _parse_chat_content(self.profile.format, response)
+        cache_key: str | None = None
+        if self._chat_cache_path is not None and temperature <= 0.0:
+            cache_key = hashlib.sha256(
+                json.dumps(
+                    {
+                        "provider": self.settings.provider,
+                        "base_url": self.settings.base_url,
+                        "model": active_model,
+                        "system": system,
+                        "user": user_content,
+                        "json_mode": bool(json_mode),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            with self._chat_cache_lock:
+                cached_reply = self._chat_cache.get(cache_key)
+                if cached_reply is not None:
+                    self.cache_stats["chatHits"] += 1
+                    return cached_reply
+
+        payload = self._chat_payload(system, user_content, active_model, temperature, json_mode)
+        response = self._post(_chat_path(self.profile, self.settings.base_url, active_model), payload)
+        content = _parse_chat_content(self.profile.format, response)
+        if cache_key is not None and self._chat_cache_path is not None:
+            with self._chat_cache_lock:
+                self.cache_stats["chatMisses"] += 1
+                self._chat_cache[cache_key] = content
+            _append_kv_jsonl_cache(
+                self._chat_cache_path,
+                {"key": cache_key, "model": active_model, "content": content, "timestamp": _now_iso()},
+            )
+        return content
 
     def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
         return self.embed_texts(texts)
@@ -325,6 +371,41 @@ class LlmClient:
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         if self.profile.format != "openai_compatible" or not self.settings.embedding_model:
             raise ProviderError(f"{self.profile.provider} does not expose an eval embedding endpoint")
+        if not texts:
+            return []
+
+        emb_model = self.settings.embedding_model
+        if self._embed_cache_path is not None:
+            keys = [f"{emb_model}:{hashlib.sha256(t.encode('utf-8')).hexdigest()}" for t in texts]
+            missing_texts: list[str] = []
+            missing_keys: list[str] = []
+            seen_missing: set[str] = set()
+            with self._embed_cache_lock:
+                for k, t in zip(keys, texts):
+                    if k in self._embed_cache:
+                        self.cache_stats["embedHits"] += 1
+                        continue
+                    if k in seen_missing:
+                        continue
+                    seen_missing.add(k)
+                    missing_keys.append(k)
+                    missing_texts.append(t)
+            if missing_texts:
+                fetched = self._embed_texts_uncached(missing_texts)
+                new_entries: list[dict[str, Any]] = []
+                with self._embed_cache_lock:
+                    self.cache_stats["embedMisses"] += len(missing_keys)
+                    for k, vec in zip(missing_keys, fetched):
+                        self._embed_cache[k] = vec
+                        new_entries.append({"key": k, "embedding": vec})
+                for entry in new_entries:
+                    _append_kv_jsonl_cache(self._embed_cache_path, entry)
+            with self._embed_cache_lock:
+                return [self._embed_cache[k] for k in keys]
+
+        return self._embed_texts_uncached(texts)
+
+    def _embed_texts_uncached(self, texts: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         batch_size = max(self.settings.embedding_batch_size, 1)
         for start in range(0, len(texts), batch_size):
@@ -531,6 +612,51 @@ class OpenRouterClient(LlmClient):
                 app_url=settings.app_url,
             ),
         )
+
+
+def default_eval_cache_dir() -> Path | None:
+    if os.environ.get("QUIPU_DISABLE_EVAL_CACHE"):
+        return None
+    explicit = os.environ.get("QUIPU_EVAL_CACHE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".cache" / "quipu" / "eval_cache"
+
+
+def _load_kv_jsonl_cache(path: Path | None, value_field: str) -> dict[str, Any]:
+    if path is None or not path.exists():
+        return {}
+    out: dict[str, Any] = {}
+    with path.open(encoding="utf-8") as handle:
+        _lock_cache_file(handle, exclusive=False)
+        try:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                    k = item.get("key")
+                    val = item.get(value_field)
+                    if isinstance(k, str) and val is not None:
+                        out[k] = val
+                except (ValueError, json.JSONDecodeError):
+                    continue
+        finally:
+            _unlock_cache_file(handle)
+    return out
+
+
+def _append_kv_jsonl_cache(path: Path | None, entry: Mapping[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        _lock_cache_file(handle, exclusive=True)
+        try:
+            handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+            handle.flush()
+        finally:
+            _unlock_cache_file(handle)
 
 
 def _judge_cache_path(judge_cache_path: str | Path | None = None) -> Path | None:

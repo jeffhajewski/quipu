@@ -11,6 +11,7 @@ const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
 const patterns = @import("patterns.zig");
 const summaries = @import("summaries.zig");
+const synapses = @import("synapses.zig");
 const protocol = @import("protocol.zig");
 const providers = @import("providers.zig");
 const query_expansion = @import("query_expansion.zig");
@@ -1662,6 +1663,16 @@ pub const Runtime = struct {
         self.cognition_dirty = true;
         try self.store.commitTransaction(tx);
 
+        // Extract implicit conversational reward signals from user follow-up turns
+        // following a recent Retrieval in the same scope/session (outside `tx`).
+        self.processImplicitSynapseAttribution(
+            allocator,
+            scope,
+            session_id,
+            messages.items,
+            message_qids.items,
+        ) catch {};
+
         const response = .{
             .jsonrpc = "2.0",
             .id = id,
@@ -1934,7 +1945,8 @@ pub const Runtime = struct {
             if (self.store.beginTransaction()) |log_tx| {
                 var log_failed = false;
                 if (log_retrieval) {
-                    if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                    const retr_session_id = optionalStringField(params, "sessionId");
+                    if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, query, retr_session_id, item_qids, &.{}, null, false, token_estimate, warnings.items)) |_| {} else |err| {
                         if (err == error.OutOfMemory) {
                             self.store.rollbackTransaction(log_tx) catch {};
                             return err;
@@ -2291,7 +2303,9 @@ pub const Runtime = struct {
 
             if (self.store.beginTransaction()) |log_tx| {
                 var log_failed = false;
-                if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, item_qids, token_estimate, warnings.items)) |_| {} else |err| {
+                const retr_session_id = optionalStringField(params, "sessionId");
+                const strong_ans = synthesized.trace.answerable and synthesized.confidence >= 0.72;
+                if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, query, retr_session_id, item_qids, synthesized.trace.supportQids, synthesized.answer, strong_ans, token_estimate, warnings.items)) |_| {} else |err| {
                     if (err == error.OutOfMemory) {
                         self.store.rollbackTransaction(log_tx) catch {};
                         return err;
@@ -2639,6 +2653,7 @@ pub const Runtime = struct {
 
         // Wave 4: Outcome Credit Assignment & Bayesian Reliability Calibration.
         try self.runOutcomeCalibrationWave(arena, filter_scope, &rumination);
+        try self.decaySynapsesDuringSleep(arena, filter_scope);
 
         // Include notable cognitive artifacts in `highlights` if room remains.
         if (highlights.items.len < 8) {
@@ -3238,6 +3253,7 @@ pub const Runtime = struct {
                     try self.putDeterministicEdge(arena, qid, eq, "DERIVED_FROM");
                     rumination.crossEpisodeLinksWritten += 1;
                 }
+                _ = try self.reinforcePairwiseSynapses(arena, sorted_ev, 1.5, null, false, qid, latest_ts);
                 rumination.hypothesesWritten += 1;
                 try appendSleepHighlight(arena, highlights, qid, node_label, full_text);
             }
@@ -6052,6 +6068,7 @@ pub const Runtime = struct {
                 0;
 
             if (!dry_run) {
+                try self.cleanupSynapsesForForgottenQids(pattern_arena, forgotten.items.items);
                 try self.tombstoneNode(allocator, node, reason, mode);
                 if (std.mem.eql(u8, mode, "redact")) {
                     nodes_redacted += 1 + child_count;
@@ -6105,6 +6122,7 @@ pub const Runtime = struct {
                             for (out_edges) |e| self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
                         }
                     }
+                    try self.cleanupSynapsesForForgottenQids(pattern_arena, &.{dependent.qid});
                     try self.tombstoneQid(allocator, dependent.qid, reason, "hard_delete");
                 }
             }
@@ -6421,19 +6439,61 @@ pub const Runtime = struct {
         retrieval_id: []const u8,
         method: []const u8,
         scope: Scope,
+        query: []const u8,
+        session_id: ?[]const u8,
         item_qids: []const []const u8,
+        cited_qids: []const []const u8,
+        answer_text: ?[]const u8,
+        high_confidence_answer: bool,
         token_estimate: usize,
         warnings: []const []const u8,
     ) !void {
         const tx = try self.store.beginTransaction();
         errdefer self.store.rollbackTransaction(tx) catch {};
 
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const sc_key = try scopeKey(arena, scope);
+
+        // Keep at most 1 earlier unattributed Retrieval node per scope so O(1) indexed
+        // lookups on `status = "awaiting_followup"` never accumulate unboundedly.
+        {
+            var pending = std.ArrayList([]const u8).empty;
+            const pending_where = [_]storage.PropertyMatch{
+                .{ .name = "scopeKey", .value = sc_key },
+                .{ .name = "status", .value = "awaiting_followup" },
+            };
+            var pit = self.store.iterateNodes(arena, .{ .label = "Retrieval", .where = &pending_where });
+            defer pit.deinit();
+            while (try pit.next()) |pqid| {
+                try pending.append(arena, try arena.dupe(u8, pqid));
+            }
+            if (pending.items.len >= 2) {
+                for (pending.items[0 .. pending.items.len - 1]) |old_qid| {
+                    try self.updateRetrievalFollowupState(arena, old_qid, "expired", null, null, null);
+                }
+            }
+        }
+
+        const clamped_answer: ?[]const u8 = if (answer_text) |at|
+            (if (at.len > 1600) at[0..utf8SafePrefixLen(at, 1600)] else at)
+        else
+            null;
+        const status_val: []const u8 = if (item_qids.len > 0) "awaiting_followup" else "empty";
+
         const props = try stringifyAlloc(allocator, .{
             .kind = "retrieval",
             .qtype = "retrieval",
             .method = method,
+            .query = query,
+            .sessionId = session_id,
             .itemCount = item_qids.len,
             .itemQids = item_qids,
+            .citedQids = cited_qids,
+            .answerText = clamped_answer,
+            .status = status_val,
+            .scopeKey = sc_key,
             .tokenEstimate = token_estimate,
             .warnings = warnings,
             .tenantId = scope.tenant_id,
@@ -6456,7 +6516,688 @@ pub const Runtime = struct {
                 try self.putDeterministicEdge(allocator, retrieval_id, item_qid, "USED_IN");
             }
         }
+
+        // Endogenous reader co-citation prior warm-up (weak +0.25, strictly query-cluster
+        // deduplicated so LCB remains 0.0 until corroborated by exogenous user/sleep signals).
+        if (high_confidence_answer and cited_qids.len >= 2) {
+            const q_hash = try synapses.queryClusterHash(arena, query);
+            _ = try self.reinforcePairwiseSynapses(arena, cited_qids, 0.25, q_hash, true, retrieval_id, null);
+        }
+
         try self.store.commitTransaction(tx);
+    }
+
+    fn updateRetrievalFollowupState(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        retrieval_qid: []const u8,
+        new_status: []const u8,
+        answer_text: ?[]const u8,
+        outcome_label: ?[]const u8,
+        attributed_msg_qid: ?[]const u8,
+    ) !void {
+        const rnode = (try self.store.getNode(arena, retrieval_qid)) orelse return;
+        const parsed = std.json.parseFromSliceLeaky(Value, arena, rnode.properties_json, .{}) catch return;
+        var obj = switch (parsed) {
+            .object => |o| o,
+            else => return,
+        };
+        try obj.put(arena, "status", .{ .string = new_status });
+        if (answer_text) |at| {
+            const clamped = if (at.len > 1600) at[0..utf8SafePrefixLen(at, 1600)] else at;
+            try obj.put(arena, "answerText", .{ .string = clamped });
+        }
+        if (outcome_label) |ol| {
+            try obj.put(arena, "attributedOutcome", .{ .string = ol });
+        }
+        if (attributed_msg_qid) |mq| {
+            try obj.put(arena, "attributedByMessageQid", .{ .string = mq });
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(Value{ .object = obj }, .{}, &out.writer);
+        try self.store.putNode(.{
+            .qid = rnode.qid,
+            .label = rnode.label,
+            .properties_json = try out.toOwnedSlice(),
+        });
+    }
+
+    fn upsertSynapseEdge(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        from_qid: []const u8,
+        to_qid: []const u8,
+        delta_alpha: f64,
+        delta_beta: f64,
+        cluster_hash: ?u64,
+        dedupe_by_cluster: bool,
+        evidence_qid: ?[]const u8,
+        updated_at: ?[]const u8,
+    ) !bool {
+        if (from_qid.len == 0 or to_qid.len == 0 or std.mem.eql(u8, from_qid, to_qid)) return false;
+        if (delta_alpha <= 0.0 and delta_beta <= 0.0) return false;
+
+        const from_node = (try self.store.getNode(arena, from_qid)) orelse return false;
+        if (isInternalLabel(from_node.label) or isStructuralLabel(from_node.label)) return false;
+        if (try propertyBool(arena, from_node.properties_json, "deleted")) return false;
+
+        const to_node = (try self.store.getNode(arena, to_qid)) orelse return false;
+        if (isInternalLabel(to_node.label) or isStructuralLabel(to_node.label)) return false;
+        if (try propertyBool(arena, to_node.properties_json, "deleted")) return false;
+
+        const existing_edges = try self.store.findEdges(arena, .{
+            .from_qid = from_qid,
+            .to_qid = to_qid,
+            .edge_type = "SYNAPSE",
+            .limit = 4,
+        });
+        const prev_state = if (existing_edges.len > 0)
+            synapses.parseSynapseState(arena, existing_edges[0].properties_json)
+        else
+            synapses.SynapseState{};
+
+        const upd = try synapses.applyPosteriorUpdate(
+            arena,
+            prev_state,
+            delta_alpha,
+            delta_beta,
+            cluster_hash,
+            dedupe_by_cluster,
+            evidence_qid,
+            updated_at,
+        );
+        if (!upd.applied) return false;
+
+        const edge_qid = if (existing_edges.len > 0)
+            existing_edges[0].qid
+        else
+            try synapses.synapseEdgeQid(arena, from_qid, to_qid);
+        const props_json = try synapses.serializeSynapseState(arena, upd.next);
+        try self.store.putEdge(.{
+            .qid = edge_qid,
+            .from_qid = from_qid,
+            .to_qid = to_qid,
+            .edge_type = "SYNAPSE",
+            .properties_json = props_json,
+        });
+        return true;
+    }
+
+    fn reinforcePairwiseSynapses(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        qids: []const []const u8,
+        delta_alpha: f64,
+        cluster_hash: ?u64,
+        dedupe_by_cluster: bool,
+        evidence_qid: ?[]const u8,
+        updated_at: ?[]const u8,
+    ) !usize {
+        const cap = @min(qids.len, 5);
+        if (cap < 2 or delta_alpha <= 0.0) return 0;
+        var updated: usize = 0;
+        for (0..cap) |i| {
+            for (i + 1..cap) |j| {
+                if (std.mem.eql(u8, qids[i], qids[j])) continue;
+                if (try self.upsertSynapseEdge(arena, qids[i], qids[j], delta_alpha, 0.0, cluster_hash, dedupe_by_cluster, evidence_qid, updated_at)) {
+                    updated += 1;
+                }
+                if (try self.upsertSynapseEdge(arena, qids[j], qids[i], delta_alpha, 0.0, cluster_hash, dedupe_by_cluster, evidence_qid, updated_at)) {
+                    updated += 1;
+                }
+            }
+        }
+        return updated;
+    }
+
+    fn processImplicitSynapseAttribution(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        scope: Scope,
+        session_id: ?[]const u8,
+        messages_items: []const Value,
+        message_qids: []const []const u8,
+    ) !void {
+        if (messages_items.len == 0) return;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const sc_key = try scopeKey(arena, scope);
+
+        // Locate the most recent unattributed Retrieval in `scope` (matching `sessionId` when both set).
+        const where = [_]storage.PropertyMatch{
+            .{ .name = "scopeKey", .value = sc_key },
+            .{ .name = "status", .value = "awaiting_followup" },
+        };
+        var matched_retr_qid: ?[]const u8 = null;
+        var matched_retr_props: ?ObjectMap = null;
+        {
+            var rit = self.store.iterateNodes(arena, .{ .label = "Retrieval", .where = &where });
+            defer rit.deinit();
+            while (try rit.next()) |rqid| {
+                const rnode = (try self.store.getNode(arena, rqid)) orelse continue;
+                const rparsed = std.json.parseFromSliceLeaky(Value, arena, rnode.properties_json, .{}) catch continue;
+                const rprops = objectValue(rparsed) orelse continue;
+                if (boolField(&rprops, "deleted") orelse false) continue;
+                if (session_id) |sid| {
+                    if (optionalStringField(&rprops, "sessionId")) |rsid| {
+                        if (!std.mem.eql(u8, sid, rsid)) continue;
+                    }
+                }
+                matched_retr_qid = try arena.dupe(u8, rnode.qid);
+                matched_retr_props = rprops;
+            }
+        }
+        const retr_qid = matched_retr_qid orelse return;
+        const rprops = matched_retr_props.?;
+        const retr_query = stringField(&rprops, "query") orelse return;
+        if (retr_query.len == 0) return;
+
+        // Inspect incoming messages to separate an echoed query + assistant reply from
+        // the user's subsequent evaluative follow-up turn `u_{t+1}`.
+        var assistant_reply: ?[]const u8 = optionalStringField(&rprops, "answerText");
+        var followup_content: ?[]const u8 = null;
+        var followup_msg_qid: ?[]const u8 = null;
+        var followup_ts: ?[]const u8 = null;
+
+        for (messages_items, 0..) |mval, idx| {
+            const mobj = objectValue(mval) orelse continue;
+            const role = stringField(&mobj, "role") orelse continue;
+            const content = stringField(&mobj, "content") orelse continue;
+            const mqid = if (idx < message_qids.len) message_qids[idx] else null;
+            if (!isSpeakerRole(role)) {
+                if (assistant_reply == null or assistant_reply.?.len == 0) {
+                    assistant_reply = content;
+                }
+                continue;
+            }
+            if (try synapses.queriesAreSameTurn(arena, retr_query, content)) {
+                continue;
+            }
+            followup_content = content;
+            followup_msg_qid = mqid;
+            followup_ts = optionalStringField(&mobj, "createdAt");
+            break;
+        }
+
+        if (followup_content == null) {
+            // Only the echoed query / assistant reply arrived so far; persist `answerText`
+            // and keep awaiting the user's next reaction turn.
+            if (assistant_reply) |ar| {
+                const tx = try self.store.beginTransaction();
+                errdefer self.store.rollbackTransaction(tx) catch {};
+                try self.updateRetrievalFollowupState(arena, retr_qid, "awaiting_followup", ar, null, null);
+                try self.store.commitTransaction(tx);
+            }
+            return;
+        }
+
+        // Build candidate briefs for live memory items exposed in `retr_qid`.
+        var cited_list = std.ArrayList([]const u8).empty;
+        if (arrayValue(rprops.get("citedQids"))) |carr| {
+            for (carr.items) |cv| if (stringValue(cv)) |s| try cited_list.append(arena, s);
+        }
+        var briefs = std.ArrayList(synapses.CandidateBrief).empty;
+        if (arrayValue(rprops.get("itemQids"))) |iarr| {
+            for (iarr.items) |iv| {
+                const iqid = stringValue(iv) orelse continue;
+                if (stringListContains(message_qids, iqid)) continue;
+                const inode = (try self.store.getNode(arena, iqid)) orelse continue;
+                if (isInternalLabel(inode.label) or isStructuralLabel(inode.label)) continue;
+                if (try propertyBool(arena, inode.properties_json, "deleted")) continue;
+                const itxt = textForNode(arena, inode) catch continue;
+                if (itxt.len == 0) continue;
+                try briefs.append(arena, .{
+                    .qid = inode.qid,
+                    .text = itxt,
+                    .cited_by_reader = stringListContains(cited_list.items, inode.qid),
+                });
+                if (briefs.items.len >= 14) break;
+            }
+        }
+        if (briefs.items.len == 0) {
+            const tx = try self.store.beginTransaction();
+            errdefer self.store.rollbackTransaction(tx) catch {};
+            try self.updateRetrievalFollowupState(arena, retr_qid, "attributed", assistant_reply, "empty", followup_msg_qid);
+            try self.store.commitTransaction(tx);
+            return;
+        }
+
+        const reply_for_attr = assistant_reply orelse "";
+        const attr_ep: providers.ProviderEndpoint = blk: {
+            const pat = self.patternProvider();
+            if (extractProviderUsable(pat)) break :blk pat;
+            if (extractProviderUsable(self.options.extract_provider)) break :blk self.options.extract_provider;
+            break :blk .{};
+        };
+        const use_llm_attr = self.options.cognition_mode != .deterministic and
+            (attr_ep.kind == .http or (attr_ep.kind == .callback and std.mem.indexOf(u8, attr_ep.name, "synapse") != null));
+
+        const decision: synapses.AttributionDecision = blk: {
+            if (use_llm_attr) {
+                const user_prompt = try synapses.buildAttributionUserPrompt(
+                    arena,
+                    retr_query,
+                    briefs.items,
+                    reply_for_attr,
+                    followup_content.?,
+                );
+                if (providers.completeChat(arena, self.options.io, attr_ep, .{
+                    .system_prompt = synapses.llm_attribution_system_prompt,
+                    .user_content = user_prompt,
+                    .json_mode = true,
+                })) |raw_llm| {
+                    if (synapses.parseLlmAttribution(arena, raw_llm, briefs.items)) |parsed_dec| {
+                        break :blk parsed_dec;
+                    }
+                } else |_| {}
+            }
+            break :blk try synapses.classifyFollowupDeterministic(
+                arena,
+                retr_query,
+                briefs.items,
+                reply_for_attr,
+                followup_content.?,
+            );
+        };
+
+        // For hindsight nudges (`missing_context_nudge`), search earlier memories in `scope`
+        // BEFORE opening the write transaction (in case hybrid search calls `embedText`).
+        var bridged_targets = std.ArrayList([]const u8).empty;
+        if (decision.outcome == .missing_context_nudge) {
+            const search_q = if (decision.nudge_search_query.len >= 3) decision.nudge_search_query else followup_content.?;
+            const search_mode: SearchMode = if (self.store.capabilities().vector) .hybrid else .fts;
+            if (self.collectItemsWithFactKeys(
+                allocator,
+                search_q,
+                search_mode,
+                10,
+                .{ .scope = scope, .include_evidence = false, .include_debug = false },
+                false,
+            )) |nudge_hits_val| {
+                var nudge_hits = nudge_hits_val;
+                defer nudge_hits.deinit();
+                const q_toks_nudge = cognition.contentTokenSet(arena, retr_query) catch &[_][]const u8{};
+                const s_toks_nudge = cognition.contentTokenSet(arena, search_q) catch &[_][]const u8{};
+                for (nudge_hits.items.items) |nh| {
+                    if (stringListContains(message_qids, nh.qid)) continue;
+                    if (stringListContains(decision.anchor_qids, nh.qid)) continue;
+                    var already_exposed = false;
+                    var was_cited = false;
+                    for (briefs.items) |b| {
+                        if (std.mem.eql(u8, b.qid, nh.qid)) {
+                            already_exposed = true;
+                            was_cited = b.cited_by_reader;
+                            break;
+                        }
+                    }
+                    if (was_cited) continue;
+                    if (already_exposed) {
+                        const nh_toks = cognition.contentTokenSet(arena, nh.text) catch &[_][]const u8{};
+                        var novel_matches: usize = 0;
+                        for (s_toks_nudge) |st| {
+                            if (stringListContains(q_toks_nudge, st)) continue;
+                            if (stringListContains(nh_toks, st)) novel_matches += 1;
+                        }
+                        if (novel_matches < 2) continue;
+                    }
+                    try bridged_targets.append(arena, try arena.dupe(u8, nh.qid));
+                    if (bridged_targets.items.len >= 2) break;
+                }
+            } else |_| {}
+        }
+
+        // For `selective_correction`, also locate near-duplicate sibling confounder nodes in `scope`
+        // BEFORE opening the write transaction so repeated copies of the same rejected vendor/client
+        // distractor that fell outside Phase-1's prompt budget don't immediately backfill evicted slots.
+        var sibling_rejected = std.ArrayList([]const u8).empty;
+        if (decision.outcome == .selective_correction and decision.rejected_qids.len > 0) {
+            for (decision.rejected_qids[0..@min(decision.rejected_qids.len, 2)]) |rq| {
+                var rej_text: ?[]const u8 = null;
+                for (briefs.items) |b| {
+                    if (std.mem.eql(u8, b.qid, rq)) {
+                        rej_text = b.text;
+                        break;
+                    }
+                }
+                const rt = rej_text orelse continue;
+                const r_toks = cognition.contentTokenSet(arena, rt) catch continue;
+                if (r_toks.len < 3) continue;
+                const search_mode: SearchMode = if (self.store.capabilities().vector) .hybrid else .fts;
+                if (self.collectItemsWithFactKeys(
+                    allocator,
+                    rt,
+                    search_mode,
+                    12,
+                    .{ .scope = scope, .include_evidence = false, .include_debug = false },
+                    false,
+                )) |sib_hits_val| {
+                    var sib_hits = sib_hits_val;
+                    defer sib_hits.deinit();
+                    for (sib_hits.items.items) |sh| {
+                        if (stringListContains(message_qids, sh.qid)) continue;
+                        if (stringListContains(decision.confirmed_qids, sh.qid)) continue;
+                        if (stringListContains(decision.rejected_qids, sh.qid)) continue;
+                        if (stringListContains(sibling_rejected.items, sh.qid)) continue;
+                        const s_toks = cognition.contentTokenSet(arena, sh.text) catch continue;
+                        if (cognition.jaccardSortedSets(r_toks, s_toks) >= 0.36) {
+                            try sibling_rejected.append(arena, try arena.dupe(u8, sh.qid));
+                            if (sibling_rejected.items.len >= 8) break;
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        const q_hash = try synapses.queryClusterHash(arena, retr_query);
+        const tx = try self.store.beginTransaction();
+        errdefer self.store.rollbackTransaction(tx) catch {};
+
+        switch (decision.outcome) {
+            .adopted => {
+                _ = try self.reinforcePairwiseSynapses(
+                    arena,
+                    decision.confirmed_qids,
+                    1.9,
+                    q_hash,
+                    false,
+                    followup_msg_qid,
+                    followup_ts,
+                );
+            },
+            .selective_correction => {
+                _ = try self.reinforcePairwiseSynapses(
+                    arena,
+                    decision.confirmed_qids,
+                    1.7,
+                    q_hash,
+                    false,
+                    followup_msg_qid,
+                    followup_ts,
+                );
+                const anchors: []const []const u8 = if (decision.confirmed_qids.len > 0)
+                    decision.confirmed_qids
+                else
+                    &.{briefs.items[0].qid};
+                for (anchors[0..@min(anchors.len, 4)]) |aq| {
+                    for (decision.rejected_qids[0..@min(decision.rejected_qids.len, 4)]) |rq| {
+                        _ = try self.upsertSynapseEdge(arena, aq, rq, 0.0, 2.5, q_hash, false, followup_msg_qid, followup_ts);
+                    }
+                    for (sibling_rejected.items) |sq| {
+                        _ = try self.upsertSynapseEdge(arena, aq, sq, 0.0, 2.1, q_hash, false, followup_msg_qid, followup_ts);
+                    }
+                }
+            },
+            .missing_context_nudge => {
+                var anchor_list = std.ArrayList([]const u8).empty;
+                try anchor_list.append(arena, briefs.items[0].qid);
+                for (decision.anchor_qids) |aq| {
+                    if (!stringListContains(anchor_list.items, aq)) {
+                        try anchor_list.append(arena, aq);
+                    }
+                    if (anchor_list.items.len >= 3) break;
+                }
+                for (anchor_list.items) |aq| {
+                    for (bridged_targets.items) |bq| {
+                        _ = try self.upsertSynapseEdge(arena, aq, bq, 2.5, 0.0, q_hash, false, followup_msg_qid, followup_ts);
+                        _ = try self.upsertSynapseEdge(arena, bq, aq, 1.5, 0.0, q_hash, false, followup_msg_qid, followup_ts);
+                    }
+                }
+            },
+            .neutral_topic_shift => {},
+        }
+
+        try self.updateRetrievalFollowupState(
+            arena,
+            retr_qid,
+            "attributed",
+            assistant_reply,
+            decision.outcome.asString(),
+            followup_msg_qid,
+        );
+        try self.store.commitTransaction(tx);
+    }
+
+    /// Monotonic 1-hop Bayesian Co-Utility Propagation (`B1 ⊆ B2 ⊆ B3 ⊆ B4`):
+    /// - At uncorroborated priors (`LCB <= 0.50`), every weight is `0.0` (`Δ_synapse = 0`).
+    /// - Inhibitory edges `A -| C` attenuate confirmed confounders when anchor `A` is active.
+    /// - Excitatory edges `A -> B` propagate hub-dampened Noisy-OR posterior activation to
+    ///   boost corroborated partners or pull cross-domain memories `B` into residual slots.
+    fn augmentWithBayesianSynapses(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        filter: ItemFilter,
+        limit: usize,
+        results: *OwnedItems,
+    ) !void {
+        if (results.items.items.len == 0) return;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const scan_top = @min(results.items.items.len, 6);
+        const top_score = @max(results.items.items[0].score, 0.001);
+
+        var p_not_map = std.StringHashMap(f32).init(arena);
+        var inh_map = std.StringHashMap(f32).init(arena);
+        var touched_any = false;
+
+        for (results.items.items[0..scan_top], 0..) |anchor, rank_idx| {
+            const out_edges = self.store.findEdges(arena, .{
+                .from_qid = anchor.qid,
+                .edge_type = "SYNAPSE",
+                .limit = 64,
+            }) catch continue;
+            if (out_edges.len == 0) continue;
+
+            const rank_decay: f32 = 1.0 / (1.0 + 0.18 * @as(f32, @floatFromInt(rank_idx)));
+            const rel_norm: f32 = std.math.clamp(anchor.score / top_score, 0.35, 1.0);
+            const anchor_strength: f32 = rank_decay * rel_norm;
+
+            var active_exc_deg: usize = 0;
+            const parsed_states = try arena.alloc(synapses.SynapseState, out_edges.len);
+            for (out_edges, 0..) |e, ei| {
+                parsed_states[ei] = synapses.parseSynapseState(arena, e.properties_json);
+                if (synapses.excitatoryWeight(parsed_states[ei].alpha, parsed_states[ei].beta) > 0.0) {
+                    active_exc_deg += 1;
+                }
+            }
+            const damp = synapses.hubDampening(active_exc_deg);
+
+            for (out_edges, parsed_states) |e, st| {
+                const exc = synapses.excitatoryWeight(st.alpha, st.beta);
+                if (exc > 0.0) {
+                    const contrib = std.math.clamp(anchor_strength * exc * damp, 0.0, 0.92);
+                    if (contrib >= 0.04) {
+                        const gop = try p_not_map.getOrPut(e.to_qid);
+                        if (!gop.found_existing) gop.value_ptr.* = 1.0;
+                        gop.value_ptr.* *= (1.0 - contrib);
+                        touched_any = true;
+                    }
+                }
+                const inh = synapses.inhibitoryPenalty(st.alpha, st.beta);
+                if (inh > 0.0) {
+                    const pen = std.math.clamp(anchor_strength * inh, 0.0, 0.85);
+                    if (pen >= 0.05) {
+                        const gop = try inh_map.getOrPut(e.to_qid);
+                        if (!gop.found_existing) gop.value_ptr.* = pen else gop.value_ptr.* = @max(gop.value_ptr.*, pen);
+                        touched_any = true;
+                    }
+                }
+            }
+        }
+        if (!touched_any) return;
+
+        var mutated = false;
+        // 1. Apply inhibitory confounder attenuation & suppression (`A -| C`).
+        var uninhibited_count: usize = 0;
+        for (results.items.items) |*item| {
+            if (inh_map.get(item.qid)) |pen| {
+                item.score *= (1.0 - 0.85 * pen);
+                if (pen >= 0.20) item.harmful_feedback = true;
+                mutated = true;
+            }
+            if (!item.harmful_feedback) uninhibited_count += 1;
+        }
+        if (uninhibited_count > 0) {
+            var idx: usize = results.items.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const cand = results.items.items[idx];
+                if (inh_map.get(cand.qid)) |pen| {
+                    // Evict confirmed confounders (`pen >= 0.22` LCB) unless this item
+                    // itself is the sole rank-0 direct query target with only mild penalty.
+                    if (pen >= 0.22 and (idx > 0 or pen >= 0.30)) {
+                        const removed = results.items.orderedRemove(idx);
+                        results.freeItem(removed);
+                        mutated = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Apply excitatory Noisy-OR boosts and pull missing 1-hop synaptic partners.
+        var filter_with_store = filter;
+        if (filter_with_store.store == null) filter_with_store.store = self.store;
+
+        const SynCand = struct {
+            qid: []const u8,
+            prob: f32,
+        };
+        var pull_cands = std.ArrayList(SynCand).empty;
+        var pit = p_not_map.iterator();
+        while (pit.next()) |entry| {
+            const target_qid = entry.key_ptr.*;
+            if (inh_map.get(target_qid)) |pen| {
+                if (pen >= 0.20) continue;
+            }
+            const p_b = 1.0 - entry.value_ptr.*;
+            if (p_b < 0.08) continue;
+
+            var found_existing = false;
+            for (results.items.items) |*existing| {
+                if (std.mem.eql(u8, existing.qid, target_qid)) {
+                    const target_floor = top_score * (0.89 + 0.09 * p_b);
+                    existing.score = @max(existing.score + top_score * 0.24 * p_b, target_floor);
+                    found_existing = true;
+                    mutated = true;
+                    break;
+                }
+            }
+            if (!found_existing) {
+                try pull_cands.append(arena, .{ .qid = target_qid, .prob = p_b });
+            }
+        }
+
+        std.sort.insertion(SynCand, pull_cands.items, {}, struct {
+            fn before(_: void, l: SynCand, r: SynCand) bool {
+                return l.prob > r.prob;
+            }
+        }.before);
+
+        var pulled_count: usize = 0;
+        for (pull_cands.items) |sc| {
+            if (pulled_count >= 4) break;
+            const tnode = (try self.store.getNode(allocator, sc.qid)) orelse continue;
+            defer self.store.freeNode(allocator, tnode);
+            // Enforce privacyClass on any cross-project synapse traversal.
+            const t_scope = try scopeOfNode(arena, tnode);
+            if (!optionalStringsEqual(t_scope.project_id, filter.scope.project_id)) {
+                if (std.json.parseFromSliceLeaky(Value, arena, tnode.properties_json, .{})) |tv| {
+                    if (objectValue(tv)) |tobj| {
+                        const priv = cognition.PrivacyClass.parse(optionalStringField(&tobj, "privacyClass"));
+                        if (!priv.allowsCrossProject()) continue;
+                    }
+                } else |_| {}
+            }
+            // Slot confirmed synaptic partners immediately behind the primary anchor (< top_score)
+            // so unconfirmed same-domain lexical distractors cannot push them out of tight token budgets.
+            const syn_score = top_score * (0.89 + 0.09 * sc.prob);
+            if (try appendNodeItem(allocator, results, tnode, syn_score, filter_with_store)) {
+                pulled_count += 1;
+                mutated = true;
+            }
+        }
+
+        if (mutated) {
+            sortItemsByScore(results);
+            if (results.items.items.len > limit) {
+                for (results.items.items[limit..]) |trimmed| {
+                    results.freeItem(trimmed);
+                }
+                results.items.shrinkRetainingCapacity(limit);
+            }
+        }
+    }
+
+    fn cleanupSynapsesForForgottenQids(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        forgotten_qids: []const []const u8,
+    ) !void {
+        if (forgotten_qids.len == 0) return;
+        for (forgotten_qids) |fq| {
+            const out_edges = self.store.findEdges(arena, .{ .from_qid = fq, .edge_type = "SYNAPSE", .limit = storage.unlimited }) catch &.{};
+            for (out_edges) |e| self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+            const inc_edges = self.store.findEdges(arena, .{ .to_qid = fq, .edge_type = "SYNAPSE", .limit = storage.unlimited }) catch &.{};
+            for (inc_edges) |e| self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+        }
+
+        // Also purge any SYNAPSE edge whose `evidenceQids` references a forgotten feedback/reaction node.
+        const all_syn = self.store.findEdges(arena, .{ .edge_type = "SYNAPSE", .limit = storage.unlimited }) catch &.{};
+        for (all_syn) |e| {
+            const st = synapses.parseSynapseState(arena, e.properties_json);
+            var cites_forgotten = false;
+            for (st.evidence_qids) |eq| {
+                if (stringListContains(forgotten_qids, eq)) {
+                    cites_forgotten = true;
+                    break;
+                }
+            }
+            if (cites_forgotten) {
+                self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+            }
+        }
+    }
+
+    fn decaySynapsesDuringSleep(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        filter_scope: ?Scope,
+    ) !void {
+        const all_syn = self.store.findEdges(arena, .{ .edge_type = "SYNAPSE", .limit = storage.unlimited }) catch return;
+        for (all_syn) |e| {
+            const from_node = (try self.store.getNode(arena, e.from_qid)) orelse {
+                self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+                continue;
+            };
+            const to_node = (try self.store.getNode(arena, e.to_qid)) orelse {
+                self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+                continue;
+            };
+            if ((try propertyBool(arena, from_node.properties_json, "deleted")) or
+                (try propertyBool(arena, to_node.properties_json, "deleted")))
+            {
+                self.store.deleteEdge(e.from_qid, e.to_qid, e.edge_type) catch {};
+                continue;
+            }
+            if (filter_scope) |fs| {
+                const f_sc = try scopeOfNode(arena, from_node);
+                if (!scopeMatchesFilter(f_sc, fs)) continue;
+            }
+            var st = synapses.parseSynapseState(arena, e.properties_json);
+            const decayed = synapses.decayPosterior(st.alpha, st.beta, synapses.sleep_decay_gamma);
+            st.alpha = decayed.alpha;
+            st.beta = decayed.beta;
+            const props_json = try synapses.serializeSynapseState(arena, st);
+            try self.store.putEdge(.{
+                .qid = e.qid,
+                .from_qid = e.from_qid,
+                .to_qid = e.to_qid,
+                .edge_type = "SYNAPSE",
+                .properties_json = props_json,
+            });
+        }
     }
 
     fn memoryFeedback(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
@@ -6620,6 +7361,40 @@ pub const Runtime = struct {
         for (ignored_qids.items.items) |ignored_qid| {
             if (target_qids.contains(ignored_qid)) continue;
             try self.applyIgnoredFeedbackToMemoryNode(allocator, feedback_qid, ignored_qid);
+        }
+
+        // Update pairwise Bayesian `SYNAPSE` posteriors from explicit `memory.feedback`.
+        {
+            var fb_arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer fb_arena_state.deinit();
+            const fb_arena = fb_arena_state.allocator();
+            if (std.mem.eql(u8, rating, "helpful")) {
+                if (target_qids.items.items.len >= 2) {
+                    _ = try self.reinforcePairwiseSynapses(fb_arena, target_qids.items.items, 2.2, null, false, feedback_qid, null);
+                }
+                for (target_qids.items.items[0..@min(target_qids.items.items.len, 4)]) |uq| {
+                    for (ignored_qids.items.items[0..@min(ignored_qids.items.items.len, 4)]) |iq| {
+                        if (!target_qids.contains(iq)) {
+                            _ = try self.upsertSynapseEdge(fb_arena, uq, iq, 0.0, 1.4, null, false, feedback_qid, null);
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, rating, "harmful") or std.mem.eql(u8, rating, "not_helpful")) {
+                const inh_delta: f64 = if (std.mem.eql(u8, rating, "harmful")) 2.6 else 1.4;
+                if (retrieval_exists) {
+                    const used_edges = try self.store.findEdges(fb_arena, .{
+                        .from_qid = retrieval_id,
+                        .edge_type = "USED_IN",
+                        .limit = storage.unlimited,
+                    });
+                    for (used_edges) |ue| {
+                        if (target_qids.contains(ue.to_qid)) continue;
+                        for (target_qids.items.items[0..@min(target_qids.items.items.len, 4)]) |bad_q| {
+                            _ = try self.upsertSynapseEdge(fb_arena, ue.to_qid, bad_q, 0.0, inh_delta, null, false, feedback_qid, null);
+                        }
+                    }
+                }
+            }
         }
 
         const event_payload = try stringifyAlloc(allocator, .{
@@ -8064,6 +8839,7 @@ pub const Runtime = struct {
             lists[0] = .{ .allocator = allocator };
             errdefer single.deinit();
             try self.augmentWithTwoHopAssociativeBridge(allocator, queries[0].text, filter, fact_keys, limit, &single);
+            try self.augmentWithBayesianSynapses(allocator, filter, limit, &single);
             return single;
         }
         var fused = if (expansion.mode == .llm)
@@ -8087,6 +8863,7 @@ pub const Runtime = struct {
         // stale evidence; the fused list may now hold such memories.
         try self.markStaleRawEvidence(allocator, &fused, filter.valid_at);
         try self.augmentWithTwoHopAssociativeBridge(allocator, queries[0].text, filter, fact_keys, limit, &fused);
+        try self.augmentWithBayesianSynapses(allocator, filter, limit, &fused);
         return fused;
     }
 
@@ -29477,6 +30254,109 @@ test "memory.sleep.run with LLM provider validates Playbook evidenceQids and rej
     try std.testing.expect(std.mem.indexOf(u8, ver, "\"issueCount\":0") != null);
 }
 
+test "bayesian synapses learn cross-domain hindsight bridges and confounder inhibition from implicit user responses and clean up on forget" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{ .io = std.testing.io });
+    defer runtime.deinit();
+
+    // 1. Seed two orthogonal memories: B (hardware flash wear limit) and A (kiosk barcode cart state).
+    const rem_b = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_b\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"hw_board\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hardware endurance note: soldered eMMC flash bricks above 3000 journal syncs per day.\"}]}}",
+    );
+    defer allocator.free(rem_b);
+    const b_qid = try extractFirstMessageQid(allocator, rem_b);
+    defer allocator.free(b_qid);
+
+    const rem_a = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_a\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"ux_cart\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Kiosk checkout cart buffer caches scanned barcode items locally during shifts.\"}]}}",
+    );
+    defer allocator.free(rem_a);
+    const a_qid = try extractFirstMessageQid(allocator, rem_a);
+    defer allocator.free(a_qid);
+
+    // Cold-start retrieval on barcode cart finds A alone (zero lexical overlap with eMMC/3000).
+    const cold = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_r1\",\"method\":\"memory.retrieve\",\"params\":{\"sessionId\":\"work_1\",\"query\":\"How should our kiosk checkout cart buffer persist scanned barcode items?\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"mode\":\"fts\",\"budgetTokens\":900,\"options\":{\"logRetrieval\":true,\"logAudit\":false}}}",
+    );
+    defer allocator.free(cold);
+    try std.testing.expect(std.mem.indexOf(u8, cold, a_qid) != null);
+    try std.testing.expect(std.mem.indexOf(u8, cold, "3000") == null);
+
+    // App logs echoed question + naive assistant reply -> stays awaiting user's reaction.
+    allocator.free(try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_echo\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"work_1\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"How should our kiosk checkout cart buffer persist scanned barcode items?\"},{\"role\":\"assistant\",\"content\":\"Flush the kiosk checkout cart buffer to disk on every scanned barcode item.\"}]}}",
+    ));
+
+    // User reacts naturally with an oblique hindsight nudge (never naming 3000, never calling memory.feedback).
+    const rem_nudge = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_nudge\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"work_1\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hold on — cross-check our earlier hardware endurance flash note before finalizing write frequency.\"}]}}",
+    );
+    defer allocator.free(rem_nudge);
+    const nudge_qid = try extractFirstMessageQid(allocator, rem_nudge);
+    defer allocator.free(nudge_qid);
+
+    // Fresh transfer query touching ONLY barcode cart now traverses SYNAPSE A -> B and pulls "3000 journal syncs"!
+    const after_nudge = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_r2\",\"method\":\"memory.retrieve\",\"params\":{\"sessionId\":\"work_2\",\"query\":\"Review crash recovery policy for kiosk checkout cart scanned barcode buffer.\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"mode\":\"fts\",\"budgetTokens\":900,\"options\":{\"logRetrieval\":true,\"logAudit\":false}}}",
+    );
+    defer allocator.free(after_nudge);
+    try std.testing.expect(std.mem.indexOf(u8, after_nudge, a_qid) != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_nudge, b_qid) != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_nudge, "3000 journal syncs") != null);
+
+    // Neutral topic shift on work_2 must NOT wire any false synapse to unrelated dentist note.
+    const rem_shift = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_shift\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"work_2\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Unrelated question: remind me when my dentist appointment is tomorrow afternoon.\"}]}}",
+    );
+    defer allocator.free(rem_shift);
+    const shift_qid = try extractFirstMessageQid(allocator, rem_shift);
+    defer allocator.free(shift_qid);
+    const shift_edges = try harness.adapter().findEdges(allocator, .{ .to_qid = shift_qid, .edge_type = "SYNAPSE", .limit = 16 });
+    defer harness.adapter().freeEdges(allocator, shift_edges);
+    try std.testing.expectEqual(@as(usize, 0), shift_edges.len);
+
+    // Schema & leak verification passes cleanly with live SYNAPSE edges.
+    const ver1 = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_v1\",\"method\":\"memory.verify\",\"params\":{\"leaks\":true}}",
+    );
+    defer allocator.free(ver1);
+    try std.testing.expect(std.mem.indexOf(u8, ver1, "\"issueCount\":0") != null);
+
+    // Forgetting the hindsight nudge message purges the derived SYNAPSE edge cleanly with 0 leaks!
+    const fgt = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"syn_f1\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"dryRun\":false,\"propagate\":true,\"selector\":{{\"qids\":[\"{s}\"]}}}}}}",
+        .{nudge_qid},
+    );
+    defer allocator.free(fgt);
+    allocator.free(try runtime.dispatch(allocator, fgt));
+
+    const post_forget = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_r3\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"Review crash recovery policy for kiosk checkout cart scanned barcode buffer.\",\"scope\":{\"userId\":\"u_syn\",\"projectId\":\"kiosk\"},\"mode\":\"fts\",\"budgetTokens\":900,\"options\":{\"logRetrieval\":false,\"logAudit\":false}}}",
+    );
+    defer allocator.free(post_forget);
+    try std.testing.expect(std.mem.indexOf(u8, post_forget, "3000 journal syncs") == null);
+
+    const ver2 = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"syn_v2\",\"method\":\"memory.verify\",\"params\":{\"leaks\":true}}",
+    );
+    defer allocator.free(ver2);
+    try std.testing.expect(std.mem.indexOf(u8, ver2, "\"issueCount\":0") != null);
+}
+
 test {
     _ = cognition;
+    _ = synapses;
 }

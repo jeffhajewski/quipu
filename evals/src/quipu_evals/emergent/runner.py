@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 from ..cognition_scenarios import STOPWORDS_AND_META
 from ..core_client import CoreStdioClient, render_context
 from ..crucible.agents import resolve_quipu_binary
-from ..provider_clients import LlmClient
+from ..provider_clients import LlmClient, default_eval_cache_dir
 from .compiler import (
     EMERGENT_FACULTIES,
     CompiledCorpus,
@@ -618,6 +618,7 @@ def run_emergent_benchmark(
             model=answer_model,
             judge_model=judge_model or answer_model,
             embedding_model=embedding_model,
+            cache_dir=default_eval_cache_dir(),
         )
         if use_llm_judge:
             judge_client = llm_client

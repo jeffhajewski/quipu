@@ -121,6 +121,12 @@ emergent-test:
 emergent-bench *flags:
     PYTHONPATH=evals/src python3 -m quipu_evals.emergent.cli {{flags}}
 
+plasticity-test:
+    PYTHONPATH=evals/src python3 -m unittest discover -s evals/tests -p "test_plasticity.py" -v
+
+plasticity-bench *flags:
+    PYTHONPATH=evals/src python3 -m quipu_evals.plasticity.cli {{flags}}
+
 crucible-arena *flags:
     PYTHONPATH=evals/src python3 -m quipu_evals.crucible.server {{flags}}
 

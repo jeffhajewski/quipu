@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Sequence
+
+from .runner import PLASTICITY_ARMS, format_plasticity_leaderboard, run_plasticity_benchmark
+from .stream import PLASTICITY_SCALES, resolve_plasticity_scale
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the Quipu Synaptic Plasticity / Conversational Experience Stream Benchmark."
+    )
+    parser.add_argument("--scale", default="P1", choices=sorted(PLASTICITY_SCALES))
+    parser.add_argument("--haystack", type=int, default=None, help="Override Phase-0 seed session count")
+    parser.add_argument("--interference", type=int, default=None, help="Override Phase-2 interference session count")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--provider", default="openrouter")
+    parser.add_argument("--model", default="anthropic/claude-haiku-4.5")
+    parser.add_argument("--embedding-model", default="openai/text-embedding-3-small")
+    parser.add_argument("--offline-ci", action="store_true", help="Run zero-network CI plasticity test against Zig daemon")
+    parser.add_argument("--db-dir", type=Path, default=None, help="Optional directory to cache Phase-0 .lattice seed DB")
+    parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path")
+    args = parser.parse_args(argv)
+
+    cfg = resolve_plasticity_scale(
+        args.scale,
+        haystack_sessions=args.haystack,
+        interference_sessions=args.interference,
+    )
+    report = run_plasticity_benchmark(
+        scale=cfg,
+        seed=args.seed,
+        arms=PLASTICITY_ARMS,
+        provider=args.provider,
+        answer_model=args.model,
+        embedding_model=args.embedding_model,
+        offline_ci_mode=args.offline_ci,
+        db_dir=args.db_dir,
+    )
+    print(format_plasticity_leaderboard(report))
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

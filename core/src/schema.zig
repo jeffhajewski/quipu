@@ -64,6 +64,7 @@ pub const edge_types = [_][]const u8{
     "USED_IN",
     "FEEDBACK_ON",
     "RATES_ITEM",
+    "SYNAPSE",
 };
 
 pub fn isKnownNodeLabel(label: []const u8) bool {
