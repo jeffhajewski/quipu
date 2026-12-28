@@ -344,7 +344,7 @@ job rewrites the same nodes.
   `createdAt` is when the claim was said.
 - `sessionQid`, `turnQid`: from the job.
 - `extractorProvider`, `extractorModel`: the provider that read it.
-- `promptVersion`: `quipu.extract.speaker-facts.v4`, or
+- `promptVersion`: `quipu.extract.speaker-facts.v5`, or
   `quipu.extract.recall.v1` for the second reading.
 - `groundingRepaired`: the model's message index was wrong or missing, and
   the quote located the message.

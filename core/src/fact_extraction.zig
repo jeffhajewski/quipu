@@ -18,7 +18,7 @@ const std = @import("std");
 const temporal = @import("temporal.zig");
 
 /// Recorded on every Assertion node and job result.
-pub const prompt_version = "quipu.extract.speaker-facts.v4";
+pub const prompt_version = "quipu.extract.speaker-facts.v5";
 
 /// Facts the authors state about themselves, with E1's quote grounding and
 /// the `eventDate` and `planned` fields. Up to v3 the prompt asked for every
@@ -41,9 +41,10 @@ const speaker_facts_task =
 /// The reply contract, shared by the first reading and the second.
 const reply_format =
     \\Return JSON: {"assertions": [{"text": "The user ...", "messageIndex": 0, "quote": "..."},
-    \\{"text": "a fact about a dated event", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD"}]}.
+    \\{"text": "a fact with relative time resolved to a calendar date", "statedText": "the fact before resolving relative time", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD", "eventStart": "YYYY-MM-DD", "eventEnd": "YYYY-MM-DD", "planned": false}]}.
     \\Message indices are zero-based. quote is copied character for character from that message: a short contiguous span that supports the fact. Do not add "..." or change its punctuation.
-    \\eventDate is the date the event happened, as YYYY-MM-DD, or YYYY-MM when only the month is known. Give it whenever the message states a date or a relative time for the event ("yesterday", "last weekend", "two weeks ago", "last month", "on March 3"), resolved against conversationTime. Omit it otherwise; never guess. For a plan or other future event, add "planned": true and date it the same way.
+    \\Resolve relative temporal expressions in text ("yesterday", "tomorrow", "last week", "two weeks ago", holidays, or non-English equivalents) into explicit calendar dates using conversationTime so each fact stays self-contained on any future date; for vague unplaceable times ("recently", "a while ago"), append "(said on YYYY-MM-DD)" and omit eventDate/eventStart/eventEnd. When text rewrites a relative time, include statedText with the un-resolved phrasing so lexical search still matches how it was said.
+    \\eventDate is YYYY-MM-DD when a specific calendar day is known, or YYYY-MM when only the month is known. For multi-day periods or approximate spans ("last weekend", "last week", "two weeks ago", "for the past two weeks"), provide eventStart and eventEnd as inclusive YYYY-MM-DD bounds (omit eventDate unless a single day or month also applies). Omit temporal fields when no time is stated; never guess. Set "planned": true for future plans or events scheduled after conversationTime.
     \\Return {"assertions": []} when there are none.
 ;
 
@@ -277,20 +278,10 @@ pub const Counts = struct {
     emptyText: usize = 0,
     /// Accepted claims that keep a valid event date.
     eventDates: usize = 0,
-    /// Event dates dropped as malformed or implausible; their claims stay.
+    /// Event dates or spans dropped as malformed or implausible; their claims stay.
     eventDatesRejected: usize = 0,
     planned: usize = 0,
-    /// Accepted claims whose relative times were written as calendar dates.
-    timesResolved: usize = 0,
-    /// Event dates taken from the one day a claim names, where the model gave
-    /// none (included in `eventDates`).
-    eventDatesDerived: usize = 0,
-    /// Event dates the model gave that differed from that day and were
-    /// replaced by it.
-    eventDatesCorrected: usize = 0,
-    /// Accepted claims with the days of their event (`eventStart`,
-    /// `eventEnd`): those with an event date, and those naming one period or
-    /// counted time ("last week", "two weeks ago").
+    /// Accepted claims with validated inclusive event bounds (`eventStart`, `eventEnd`).
     eventSpans: usize = 0,
 
     pub fn add(self: *Counts, other: Counts) void {
@@ -316,12 +307,11 @@ pub const Grounding = struct {
 /// Grounds every item of a parsed reply against `messages`. Claims borrow
 /// strings from `payload`, which must outlive the result.
 ///
-/// A fact is said on its message's date, so the relative times in it are
-/// then written as calendar dates (`temporal.resolveStatedTimes`): a fact that
-/// says "yesterday" reads wrongly on every day but one. When a fact names one
-/// day, that day is its event date, whatever the model computed. When it
-/// names one period or counted time, those days are the event's span; the
-/// model's date is kept only if the two agree (one lies inside the other).
+/// All temporal fields (`eventDate`, `eventStart`, `eventEnd`, `planned`)
+/// emitted by the extraction model are deterministically validated against
+/// ISO-8601 proleptic Gregorian calendar rules and the message's timestamp
+/// (`created_at`). Malformed, contradictory, or unplanned future dates are
+/// dropped (`eventDatesRejected`) while keeping the grounded claim.
 pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: []const SourceMessage) !Grounding {
     const items = switch (payload) {
         .object => |object| switch (object.get("assertions") orelse return error.MalformedExtraction) {
@@ -385,21 +375,25 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
             counts.quarantined += 1;
             continue;
         };
-        if (containsClaim(claims.items, located, quote, text)) {
+        const stated_text: ?[]const u8 = if (nonBlankString(object.get("statedText"))) |raw_stated|
+            if (!std.mem.eql(u8, raw_stated, text)) raw_stated else null
+        else
+            null;
+        if (containsClaim(claims.items, located, quote, text, stated_text)) {
             counts.duplicates += 1;
             continue;
         }
 
-        var planned = switch (object.get("planned") orelse .null) {
+        const planned = switch (object.get("planned") orelse .null) {
             .bool => |value| value,
             else => false,
         };
+        const session = messages[located].created_at;
         var event_date: ?[]const u8 = null;
         var date_rejected = false;
         switch (object.get("eventDate") orelse .null) {
             .null => {},
             .string => |value| if (value.len > 0) {
-                const session = messages[located].created_at;
                 if (validEventDate(value, session, planned)) {
                     event_date = value;
                 } else {
@@ -408,59 +402,37 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
             },
             else => date_rejected = true,
         }
+
+        var span: ?temporal.Window = null;
+        switch (parseExplicitEventSpan(object.get("eventStart"), object.get("eventEnd"), session, planned)) {
+            .absent => {
+                if (event_date) |date| span = eventDateSpan(date);
+            },
+            .invalid => {
+                date_rejected = true;
+                event_date = null;
+            },
+            .valid => |explicit_window| {
+                if (event_date) |date| {
+                    const date_window = eventDateSpan(date).?;
+                    if (!within(explicit_window, date_window) and !within(date_window, explicit_window)) {
+                        date_rejected = true;
+                        event_date = null;
+                    } else {
+                        span = if (within(explicit_window, date_window)) explicit_window else date_window;
+                    }
+                } else if (!date_rejected) {
+                    span = explicit_window;
+                }
+            },
+        }
         if (date_rejected) counts.eventDatesRejected += 1;
-        var resolved_text: ?[]const u8 = null;
-        var resolved_when: ?NamedSpan = null;
-        if (try resolveTimes(allocator, &owned, text, messages[located].created_at)) |resolved| {
-            resolved_text = resolved.text;
-            resolved_when = resolved.when;
-            counts.timesResolved += 1;
-            if (resolved.day) |day| {
-                if (event_date == null) {
-                    counts.eventDatesDerived += 1;
-                } else if (!std.mem.eql(u8, event_date.?, day)) {
-                    counts.eventDatesCorrected += 1;
-                }
-                event_date = day;
-                if (resolved.after_said) planned = true;
-            }
-        }
-        var span: ?temporal.Window = if (event_date) |date| eventDateSpan(date) else null;
-        if (resolved_when) |named| {
-            if (span) |given| {
-                if (!within(given, named.window) and !within(named.window, given)) {
-                    event_date = null;
-                    counts.eventDatesCorrected += 1;
-                    span = named.window;
-                } else if (named.counted or within(named.window, given)) {
-                    // A counted time is no finer than its slack, and a period
-                    // inside the model's month is the finer of the two.
-                    span = named.window;
-                }
-            } else {
-                span = named.window;
-            }
-            if (named.after_said) planned = true;
-        }
-        if (span == null and !date_rejected) {
-            // The model dated nothing and no relative time was resolved: a
-            // day the model's own wording names outright, or "just" for the
-            // day it was said.
-            if (temporal.parseIsoDate(messages[located].created_at orelse "") catch null) |said| {
-                const day: ?temporal.CivilDate = temporal.explicitDay(text, said) orelse temporal.holidayDay(text, said) orelse if (temporal.saysJust(text)) said else null;
-                if (day) |date| {
-                    span = .{ .start = date, .end = date };
-                    event_date = try ownDate(allocator, &owned, date);
-                    if (temporal.daysFromCivil(date) > temporal.daysFromCivil(said)) planned = true;
-                    counts.eventDatesDerived += 1;
-                }
-            }
-        }
+
         const event_start = if (span) |days| try ownDate(allocator, &owned, days.start) else null;
         const event_end = if (span) |days| try ownDate(allocator, &owned, days.end) else null;
         try claims.append(allocator, .{
-            .text = resolved_text orelse text,
-            .stated_text = if (resolved_text != null) text else null,
+            .text = text,
+            .stated_text = stated_text,
             .quote = quote,
             .message_index = located,
             .event_date = event_date,
@@ -483,24 +455,52 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
     return .{ .claims = try claims.toOwnedSlice(allocator), .counts = counts, .owned = owned_slice };
 }
 
-const ResolvedTimes = struct {
-    text: []const u8,
-    /// `YYYY-MM-DD`, when the fact names exactly one day.
-    day: ?[]const u8 = null,
-    /// That day is after the day the fact was said.
-    after_said: bool = false,
-    /// When the fact names exactly one time that is not a single day.
-    when: ?NamedSpan = null,
+const ExplicitSpan = union(enum) {
+    absent,
+    invalid,
+    valid: temporal.Window,
 };
 
-/// The days of the one period or counted time a fact names.
-const NamedSpan = struct {
-    window: temporal.Window,
-    /// Counted back from the day said ("two weeks ago"): a point with slack.
-    counted: bool,
-    /// It starts after the day the fact was said.
-    after_said: bool,
-};
+fn parseExplicitEventSpan(
+    start_val: ?std.json.Value,
+    end_val: ?std.json.Value,
+    session_timestamp: ?[]const u8,
+    planned: bool,
+) ExplicitSpan {
+    const start_empty = isNullOrEmptyString(start_val);
+    const end_empty = isNullOrEmptyString(end_val);
+    if (start_empty and end_empty) return .absent;
+    if (start_empty or end_empty) return .invalid;
+
+    const start_str = switch (start_val.?) {
+        .string => |s| s,
+        else => return .invalid,
+    };
+    const end_str = switch (end_val.?) {
+        .string => |s| s,
+        else => return .invalid,
+    };
+    if (start_str.len != 10 or end_str.len != 10) return .invalid;
+    const start = temporal.parseIsoDate(start_str) catch return .invalid;
+    const end = temporal.parseIsoDate(end_str) catch return .invalid;
+    if (start.year < 1900 or start.year > 2999 or end.year < 1900 or end.year > 2999) return .invalid;
+    if (temporal.daysFromCivil(end) < temporal.daysFromCivil(start)) return .invalid;
+
+    if (!planned) {
+        if (temporal.parseIsoDate(session_timestamp orelse "") catch null) |session| {
+            if (temporal.daysFromCivil(start) > temporal.daysFromCivil(session)) return .invalid;
+        }
+    }
+    return .{ .valid = .{ .start = start, .end = end } };
+}
+
+fn isNullOrEmptyString(value: ?std.json.Value) bool {
+    return switch (value orelse return true) {
+        .null => true,
+        .string => |s| s.len == 0,
+        else => false,
+    };
+}
 
 /// Whether every day of `inner` is a day of `outer`.
 fn within(inner: temporal.Window, outer: temporal.Window) bool {
@@ -523,30 +523,6 @@ fn ownDate(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8), date: temp
         return err;
     };
     return written;
-}
-
-/// `text` with its relative times resolved against the day it was said, or
-/// null when it names none or the message has no date. The strings go into
-/// `owned`.
-fn resolveTimes(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8), text: []const u8, created_at: ?[]const u8) !?ResolvedTimes {
-    const said = temporal.parseIsoDate(created_at orelse return null) catch return null;
-    const stated = (try temporal.resolveStatedTimes(allocator, text, said)) orelse return null;
-    owned.append(allocator, stated.text) catch |err| {
-        allocator.free(stated.text);
-        return err;
-    };
-    var resolved = ResolvedTimes{ .text = stated.text };
-    if (stated.day) |day| {
-        resolved.day = try ownDate(allocator, owned, day);
-        resolved.after_said = temporal.daysFromCivil(day) > temporal.daysFromCivil(said);
-    } else if (stated.when) |window| {
-        resolved.when = .{
-            .window = window,
-            .counted = stated.counted,
-            .after_said = temporal.daysFromCivil(window.start) > temporal.daysFromCivil(said),
-        };
-    }
-    return resolved;
 }
 
 fn nonBlankString(value: ?std.json.Value) ?[]const u8 {
@@ -610,9 +586,11 @@ fn uniqueMessageContaining(messages: []const SourceMessage, quote: []const u8) L
     return if (found) |index| .{ .unique = index } else .none;
 }
 
-fn containsClaim(claims: []const Claim, message_index: usize, quote: []const u8, text: []const u8) bool {
+fn containsClaim(claims: []const Claim, message_index: usize, quote: []const u8, text: []const u8, stated_text: ?[]const u8) bool {
+    const key = stated_text orelse text;
     for (claims) |claim| {
-        if (claim.message_index == message_index and std.mem.eql(u8, claim.quote, quote) and std.mem.eql(u8, claim.stated_text orelse claim.text, text)) return true;
+        if (claim.message_index != message_index or !std.mem.eql(u8, claim.quote, quote)) continue;
+        if (std.mem.eql(u8, claim.text, text) or std.mem.eql(u8, claim.stated_text orelse claim.text, key)) return true;
     }
     return false;
 }
@@ -833,149 +811,94 @@ test "grounding rejects malformed and implausible event dates but keeps the clai
     try testing.expectEqual(@as(usize, 1), result.grounding.counts.planned);
 }
 
-test "grounding dates a claim the model left undated by the day it names, by just, and by a stretch so far" {
+test "grounding validates model-resolved statedText, eventDate, and multi-day eventStart/eventEnd spans" {
     // The messages are dated 2023-05-22, a Monday.
-    const result = try groundReply(
+    var result = try groundReply(
         \\{"assertions":[
-        \\{"text":"The user adopted a cat on May 20th.","messageIndex":0,"quote":"adopted a cat"},
-        \\{"text":"The user takes Miso to the groomer on June 3rd.","messageIndex":0,"quote":"named Miso"},
-        \\{"text":"The user just named her cat.","messageIndex":2,"quote":"I named her Miso"},
-        \\{"text":"The user has fed Miso soup for two weeks now.","messageIndex":2,"quote":"because of the soup"},
-        \\{"text":"The user moves on May 30.","messageIndex":0,"quote":"I adopted a cat","eventDate":"2023-05-30"},
-        \\{"text":"The user just wants a cat.","messageIndex":0,"quote":"a cat named Miso"}
+        \\{"text":"The user adopted a cat named Miso on Sunday, May 21, 2023.","statedText":"The user adopted a cat named Miso yesterday.","messageIndex":0,"quote":"I adopted a cat named Miso yesterday.","eventDate":"2023-05-21"},
+        \\{"text":"The user takes Miso to the vet on Tuesday, May 23, 2023.","statedText":"The user takes Miso to the vet tomorrow.","messageIndex":2,"quote":"I named her Miso","eventDate":"2023-05-23","planned":true},
+        \\{"text":"The user named a cat in the week of May 15 to May 21, 2023.","statedText":"The user named a cat last week.","messageIndex":2,"quote":"because of the soup","eventDate":"2023-05","eventStart":"2023-05-15","eventEnd":"2023-05-21"},
+        \\{"text":"The user recently adopted a cat (said on May 22, 2023).","statedText":"The user recently adopted a cat.","messageIndex":0,"quote":"named Miso"},
+        \\{"text":"The user named her cat Miso because of the soup.","statedText":"The user named her cat Miso because of the soup.","messageIndex":2,"quote":"I named her Miso because of the soup."},
+        \\{"text":"The user adopted a cat named Miso on Sunday, May 21, 2023.","statedText":"The user adopted a cat named Miso yesterday.","messageIndex":0,"quote":"I adopted a cat named Miso yesterday.","eventDate":"2023-05-21"}
         \\]}
     );
     defer result.parsed.deinit();
     defer result.grounding.deinit(testing.allocator);
     const claims = result.grounding.claims;
-    try testing.expectEqual(@as(usize, 6), claims.len);
+    try testing.expectEqual(@as(usize, 5), claims.len);
 
-    // A day the model's wording names, in the year nearest the message.
-    try testing.expectEqualStrings("2023-05-20", claims[0].event_date.?);
-    try testing.expectEqualStrings("2023-05-20", claims[0].event_start.?);
-    try testing.expect(!claims[0].planned);
-    // After the message, it is a plan.
-    try testing.expectEqualStrings("2023-06-03", claims[1].event_start.?);
-    try testing.expect(claims[1].planned);
-    // "just" before a past verb: the day it was said.
-    try testing.expectEqualStrings("2023-05-22", claims[2].event_start.?);
-    try testing.expectEqualStrings("2023-05-22", claims[2].event_end.?);
-    // What has gone on for a stretch up to now covers the stretch.
-    try testing.expectEqualStrings("The user has fed Miso soup for two weeks now (May 8 to May 22, 2023).", claims[3].text);
-    try testing.expectEqualStrings("2023-05-08", claims[3].event_start.?);
-    try testing.expectEqualStrings("2023-05-22", claims[3].event_end.?);
-    try testing.expectEqual(@as(?[]const u8, null), claims[3].event_date);
-    // A date of the model's that was refused is not brought back.
-    try testing.expectEqual(@as(?[]const u8, null), claims[4].event_start);
-    try testing.expectEqual(@as(usize, 1), result.grounding.counts.eventDatesRejected);
-    // "just" that reports nothing.
-    try testing.expectEqual(@as(?[]const u8, null), claims[5].event_start);
-}
-
-test "grounding writes relative times as dates and dates the claim by them" {
-    // The messages are dated 2023-05-22, a Monday.
-    const result = try groundReply(
-        \\{"assertions":[
-        \\{"text":"The user adopted a cat named Miso yesterday.","messageIndex":0,"quote":"I adopted a cat named Miso yesterday."},
-        \\{"text":"The user adopted a cat yesterday.","messageIndex":0,"quote":"adopted a cat","eventDate":"2023-05-14"},
-        \\{"text":"The user takes Miso to the vet tomorrow.","messageIndex":2,"quote":"I named her Miso"},
-        \\{"text":"The user named a cat last week.","messageIndex":2,"quote":"because of the soup","eventDate":"2023-05"},
-        \\{"text":"The user recently adopted a cat.","messageIndex":0,"quote":"named Miso"},
-        \\{"text":"The user named her cat Miso because of the soup.","messageIndex":2,"quote":"I named her Miso because of the soup."},
-        \\{"text":"The user adopted a cat named Miso yesterday.","messageIndex":0,"quote":"I adopted a cat named Miso yesterday."}
-        \\]}
-    );
-    defer result.parsed.deinit();
-    defer result.grounding.deinit(testing.allocator);
-    const claims = result.grounding.claims;
-    try testing.expectEqual(@as(usize, 6), claims.len);
-
-    // One day named, no date from the model: the day becomes the event date.
     try testing.expectEqualStrings("The user adopted a cat named Miso on Sunday, May 21, 2023.", claims[0].text);
     try testing.expectEqualStrings("The user adopted a cat named Miso yesterday.", claims[0].stated_text.?);
     try testing.expectEqualStrings("2023-05-21", claims[0].event_date.?);
+    try testing.expectEqualStrings("2023-05-21", claims[0].event_start.?);
+    try testing.expectEqualStrings("2023-05-21", claims[0].event_end.?);
     try testing.expect(!claims[0].planned);
-    // The model's own arithmetic loses to the calendar.
-    try testing.expectEqualStrings("2023-05-21", claims[1].event_date.?);
-    // A day after the message is a plan.
-    try testing.expectEqualStrings("The user takes Miso to the vet on Tuesday, May 23, 2023.", claims[2].text);
-    try testing.expectEqualStrings("2023-05-23", claims[2].event_date.?);
-    try testing.expect(claims[2].planned);
-    try testing.expectEqualStrings("2023-05-23", claims[2].event_start.?);
-    try testing.expectEqualStrings("2023-05-23", claims[2].event_end.?);
-    // A period is written out; the model's coarser date stays, and the
-    // period is the event's span.
-    try testing.expectEqualStrings("The user named a cat in the week of May 15 to May 21, 2023.", claims[3].text);
-    try testing.expectEqualStrings("2023-05", claims[3].event_date.?);
-    try testing.expectEqualStrings("2023-05-15", claims[3].event_start.?);
-    try testing.expectEqualStrings("2023-05-21", claims[3].event_end.?);
-    // A time that cannot be placed gets the day it was said.
-    try testing.expectEqualStrings("The user recently adopted a cat (said on May 22, 2023).", claims[4].text);
-    try testing.expectEqual(@as(?[]const u8, null), claims[4].event_date);
-    try testing.expectEqual(@as(?[]const u8, null), claims[4].event_start);
-    // Nothing to resolve: the text is the model's.
-    try testing.expectEqual(@as(?[]const u8, null), claims[5].stated_text);
+
+    try testing.expectEqualStrings("2023-05-23", claims[1].event_date.?);
+    try testing.expect(claims[1].planned);
+    try testing.expectEqualStrings("2023-05-23", claims[1].event_start.?);
+    try testing.expectEqualStrings("2023-05-23", claims[1].event_end.?);
+
+    // Finer week span inside a validated month keeps both `eventDate` and the finer span.
+    try testing.expectEqualStrings("2023-05", claims[2].event_date.?);
+    try testing.expectEqualStrings("2023-05-15", claims[2].event_start.?);
+    try testing.expectEqualStrings("2023-05-21", claims[2].event_end.?);
+
+    // Vague unplaceable time has no event span.
+    try testing.expectEqual(@as(?[]const u8, null), claims[3].event_date);
+    try testing.expectEqual(@as(?[]const u8, null), claims[3].event_start);
+
+    // Identical `statedText` and `text` collapses `stated_text` to null.
+    try testing.expectEqual(@as(?[]const u8, null), claims[4].stated_text);
 
     const counts = result.grounding.counts;
-    // The repeat of the first item is still recognised after the rewrite.
     try testing.expectEqual(@as(usize, 1), counts.duplicates);
-    try testing.expectEqual(@as(usize, 5), counts.timesResolved);
-    try testing.expectEqual(@as(usize, 2), counts.eventDatesDerived);
-    try testing.expectEqual(@as(usize, 1), counts.eventDatesCorrected);
-    try testing.expectEqual(@as(usize, 4), counts.eventDates);
-    try testing.expectEqual(@as(usize, 4), counts.eventSpans);
+    try testing.expectEqual(@as(usize, 3), counts.eventDates);
+    try testing.expectEqual(@as(usize, 3), counts.eventSpans);
     try testing.expectEqual(@as(usize, 1), counts.planned);
 }
 
-test "a period or counted time a fact names is the span of its event" {
+test "grounding accepts standalone eventStart/eventEnd periods and rejects contradictory or invalid spans" {
     // The messages are dated 2023-05-22, a Monday.
-    const result = try groundReply(
+    var result = try groundReply(
         \\{"assertions":[
-        \\{"text":"The user adopted a cat last weekend.","messageIndex":0,"quote":"adopted a cat"},
-        \\{"text":"The user adopted a cat last week.","messageIndex":0,"quote":"a cat named Miso","eventDate":"2023-05-20"},
-        \\{"text":"The user named a cat two weeks ago.","messageIndex":2,"quote":"because of the soup","eventDate":"2023-05-08"},
-        \\{"text":"The user bought cat food last month.","messageIndex":0,"quote":"named Miso","eventDate":"2023-03-30"},
-        \\{"text":"The user got a kitten a few weeks ago.","messageIndex":0,"quote":"I adopted"},
-        \\{"text":"The user takes Miso to the vet next week.","messageIndex":2,"quote":"I named her Miso"},
-        \\{"text":"The user moved in on March 3.","messageIndex":2,"quote":"named her","eventDate":"2023-03"}
+        \\{"text":"The user adopted a cat on the weekend of May 20 to May 21, 2023.","messageIndex":0,"quote":"adopted a cat","eventStart":"2023-05-20","eventEnd":"2023-05-21"},
+        \\{"text":"The user moved in March 2023.","messageIndex":2,"quote":"named her","eventDate":"2023-03"},
+        \\{"text":"The user bought cat food in April 2023.","messageIndex":0,"quote":"named Miso","eventDate":"2023-03-30","eventStart":"2023-04-01","eventEnd":"2023-04-30"},
+        \\{"text":"The user takes Miso to the vet next week.","messageIndex":2,"quote":"I named her Miso","eventStart":"2023-05-29","eventEnd":"2023-06-04"},
+        \\{"text":"The user got a kitten.","messageIndex":0,"quote":"I adopted","eventStart":"2023-05-20","eventEnd":"2023-05-10"},
+        \\{"text":"The user bought a toy.","messageIndex":0,"quote":"a cat named Miso","eventStart":"2023-05-20"}
         \\]}
     );
     defer result.parsed.deinit();
     defer result.grounding.deinit(testing.allocator);
     const claims = result.grounding.claims;
-    try testing.expectEqual(@as(usize, 7), claims.len);
+    try testing.expectEqual(@as(usize, 6), claims.len);
 
-    // No date from the model: the weekend is the span, and there is no date.
+    // Standalone multi-day span without single-day `eventDate`.
     try testing.expectEqual(@as(?[]const u8, null), claims[0].event_date);
     try testing.expectEqualStrings("2023-05-20", claims[0].event_start.?);
     try testing.expectEqualStrings("2023-05-21", claims[0].event_end.?);
-    // The model's day lies inside the week named: the day is the span.
-    try testing.expectEqualStrings("2023-05-20", claims[1].event_date.?);
-    try testing.expectEqualStrings("2023-05-20", claims[1].event_start.?);
-    try testing.expectEqualStrings("2023-05-20", claims[1].event_end.?);
-    // A counted time is only as fine as its slack, whatever day the model gave.
-    try testing.expectEqualStrings("2023-05-08", claims[2].event_date.?);
-    try testing.expectEqualStrings("2023-05-06", claims[2].event_start.?);
-    try testing.expectEqualStrings("2023-05-10", claims[2].event_end.?);
-    // The model's date is outside the month named: it is dropped.
-    try testing.expectEqual(@as(?[]const u8, null), claims[3].event_date);
-    try testing.expectEqualStrings("2023-04-01", claims[3].event_start.?);
-    try testing.expectEqualStrings("2023-04-30", claims[3].event_end.?);
-    // A loose count: three weeks back, a third of that either way.
-    try testing.expectEqualStrings("The user got a kitten a few weeks ago (around May 1, 2023).", claims[4].text);
-    try testing.expectEqualStrings("2023-04-24", claims[4].event_start.?);
-    try testing.expectEqualStrings("2023-05-08", claims[4].event_end.?);
-    // A period after the day said is a plan.
-    try testing.expect(claims[5].planned);
-    try testing.expectEqualStrings("2023-05-29", claims[5].event_start.?);
-    // The model's month with no time named in the fact: the month is the span.
-    try testing.expectEqualStrings("2023-03-01", claims[6].event_start.?);
-    try testing.expectEqualStrings("2023-03-31", claims[6].event_end.?);
 
-    const counts = result.grounding.counts;
-    try testing.expectEqual(@as(usize, 7), counts.eventSpans);
-    try testing.expectEqual(@as(usize, 3), counts.eventDates);
-    try testing.expectEqual(@as(usize, 1), counts.eventDatesCorrected);
+    // Month-only `eventDate` expands to full calendar month span.
+    try testing.expectEqualStrings("2023-03-01", claims[1].event_start.?);
+    try testing.expectEqualStrings("2023-03-31", claims[1].event_end.?);
+
+    // Contradictory `eventDate` vs `eventStart..eventEnd` is rejected cleanly.
+    try testing.expectEqual(@as(?[]const u8, null), claims[2].event_date);
+    try testing.expectEqual(@as(?[]const u8, null), claims[2].event_start);
+
+    // Future span without `"planned": true` is rejected.
+    try testing.expectEqual(@as(?[]const u8, null), claims[3].event_start);
+
+    // Inverted or half-specified spans are rejected.
+    try testing.expectEqual(@as(?[]const u8, null), claims[4].event_start);
+    try testing.expectEqual(@as(?[]const u8, null), claims[5].event_start);
+
+    try testing.expectEqual(@as(usize, 2), result.grounding.counts.eventSpans);
+    try testing.expectEqual(@as(usize, 1), result.grounding.counts.eventDates);
+    try testing.expectEqual(@as(usize, 4), result.grounding.counts.eventDatesRejected);
 }
 
 test "event date validation" {

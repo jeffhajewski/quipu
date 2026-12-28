@@ -283,45 +283,19 @@ question itself names (item 2) does not depend on the option; see
    ## session s40 2023-05-30 (Tue), 7 days ago
    ```
 
-2. With or without the option, a fixed phrase grammar
-   (`core/src/temporal.zig`) resolves relative time
-   expressions in the query against the question date. The result is rendered
-   as `Time references: "last month" = 2023-04-01 to 2023-04-30; ...` right
-   after `Current date:`. In `memory.retrieve` it goes in `prompt`. In
-   `memory.answer` it goes in the reader's user turn and in
-   `answerTrace.timeReferences`. If nothing matches, the line is omitted.
-   Matching is case-insensitive over word tokens, in question order, with
-   repeats dropped. N is 1 to 999 or one to twelve. Weeks start on Monday.
-
-   | Phrase | Resolves to |
-   | --- | --- |
-   | `today`, `yesterday`, `day before yesterday`, `last night` | that day |
-   | `N days ago` | that day |
-   | `N weeks/months/years ago`, `a week ago` | `around` that day (months clamp to month end) |
-   | `about/around/roughly/approximately N <unit> ago`, `N <unit> ago or so` | `around` that day, with a wider window |
-   | `<weekday> N weeks/months/years ago` | that weekday nearest the day |
-   | `past/last/previous N days/weeks/months/years` | N units back to today |
-   | `past week/month/year`, `the last week/month/year` | one unit back to today |
-   | `last/previous week`, `last weekend` | the previous Monday to Sunday, or its Saturday and Sunday |
-   | `last/previous month`, `last/previous year` | the previous calendar month or year |
-   | `this week/month/year` | period start to today |
-   | `since the start/beginning of the year/month/week`, `since <Month>` | that start to today |
-   | `earlier this year/month/week` | period start to yesterday |
-   | `last <weekday>` | the most recent such day before today |
-   | `last <Month>` | the most recent such month before the current month |
-   | `in/during <Month>` | the most recent such month not after the current month |
-   | `in/during <Month> [of] <year>`, `<Month> <year>`, `in <year>` | that month or year |
-   | `<Month> <day> [<year>]`, `<day>th of <Month> [<year>]` | that day; with no year, the most recent one not after today |
-   | `on <holiday>` | that day, the most recent one not after today |
-   | `<holiday>` after any other word ("for Christmas") | `around` that day |
-
-   The holidays are the ones that fall on the same day wherever the name is
-   used: New Year's Day, Valentine's Day, St. Patrick's Day, Halloween, Black
-   Friday (the day after the fourth Thursday of November), Cyber Monday,
-   Christmas Eve, Christmas (also `Christmas Day`, `Xmas`) and New Year's
-   Eve. Thanksgiving, Easter, Mother's Day and Labour Day are on different
-   days in different countries and are not resolved. The phrase is quoted as
-   the question wrote it, apostrophes included.
+2. An ER or chat model (`providers.resolveTemporalExpressions`, routed through
+   `entity_provider` when configured, or the LLM cascade when
+   `options.temporalHints` or `options.queryExpansion: "llm"` is active)
+   resolves explicit or relative temporal expressions in the query (in any
+   language, holiday, or idiom) against `time.validAt` into ISO-8601 dates.
+   Every returned phrase is strictly grounded as a verbatim substring of the
+   query and validated against proleptic Gregorian calendar rules
+   (`core/src/temporal.zig`). When no ER/LLM provider is active, only explicit
+   ISO-8601 date literals (`YYYY-MM-DD`, `YYYY-MM`) are extracted. The result
+   is rendered as `Time references: "last month" = 2023-04-01 to 2023-04-30; ...`
+   right after `Current date:` (in `prompt` for `memory.retrieve`, and in the
+   reader's user turn plus `answerTrace.timeReferences` for `memory.answer`).
+   If nothing matches, the line is omitted.
 
    `last/this/past` + unit is not resolved before `of` ("the last week of
    June"). Month-end and leap-year arithmetic is exact. For example,
@@ -500,7 +474,7 @@ Either way a job is processed like this:
    `{"conversationTime": <first message's createdAt>, "messages": [{"role",
    "content"}, ...]}`. Scope, ids and labels never enter it. The system prompt
    asks for the facts each author states about themselves. Its version,
-   `quipu.extract.speaker-facts.v4`, is recorded on every claim it yields:
+   `quipu.extract.speaker-facts.v5`, is recorded on every claim it yields:
 
    ```text
    You keep long-term memory about the people in a conversation. The input is
@@ -562,81 +536,20 @@ Either way a job is processed like this:
    `emptyText`) and dropped. Quarantined text is never stored, so forgetting
    has nothing extra to chase. Exact repeats of a (message, quote, text) claim
    are dropped as duplicates.
-5. Validate the optional `eventDate`. It must be `YYYY-MM-DD` (a real calendar
-   day) or `YYYY-MM`, with a year from 1900 to 2999. It must not fall after the
-   source message's date unless the claim is `planned`. A bad date is dropped
-   and counted (`eventDatesRejected`); the claim stays.
-6. Write the claim's relative times as calendar dates
-   (`temporal.resolveStatedTimes`). A claim is said on its message's date, and
-   "yesterday" reads wrongly on every later day. No model is involved: the
-   phrases are resolved by a fixed grammar against the message's `createdAt`.
-   - A single day is written in place: "yesterday" becomes "on Monday, May 8,
-     2023", "last Friday" its date, "10 days ago" its date.
-   - A period is written as itself: "last week" becomes "in the week of May 1
-     to May 7, 2023", "next month" becomes "in June 2023", "two weeks ago"
-     becomes "around April 25, 2023" (no finer than the unit counted in).
-   - A stretch up to or from the day of speaking keeps its words and gains
-     its dates: "for the past two weeks (April 25 to May 9, 2023)", "for six
-     weeks now (March 28 to May 9, 2023)".
-   - A loose count keeps its words and gains a date: "a few weeks ago (around
-     April 18, 2023)". A few, several and a couple are read as three, five
-     and two.
-   - A time that cannot be placed ("recently", "a while ago", "next Friday")
-     is kept, and the claim ends with "(said on May 9, 2023)".
-   - Explicit dates, bare month names, titles and quoted words are left alone.
-
-   When the claim names exactly one day, that day is its `eventDate`, replacing
-   the model's if they differ (`eventDatesDerived`, `eventDatesCorrected`), and
-   a day after the message makes the claim `planned`. The model's own wording
-   is kept as `statedText`, and it stays the claim's search text
-   (`searchText`): a claim is found by what it is about, and when it happened
-   is matched through `eventDate`. With the dates in the search text, a
-   question naming "March and April" matched every claim said in those
-   months. On 3,928 claims from 24 LongMemEval-S histories,
-   654 (17%) named a relative time: 369 had dates written in and 285 could only
-   be given the day they were said. Of 101 claims naming one day the model had
-   dated 33. Six of those differed, each a week earlier than the grammar's
-   reading of "last Saturday" or "last Sunday" as the most recent one; that
-   reading is a choice, and the benchmark does not test it. Claims with an
-   event date rose from 273 to 341.
-
-   A claim that names exactly one time also stores the days its event may
-   have happened on, as `eventStart` and `eventEnd` (`YYYY-MM-DD`, both
-   included). A day is one day. A period is its days: the week, the weekend,
-   the month, the year. A counted time ("two weeks ago") is its date and a
-   seventh of the distance to the day said either way, at least a day; a
-   third when the count is hedged or loose ("about two weeks ago", "a few
-   weeks ago"). That is the window a question naming the same time gets
-   (`temporal.resolveNamedTimes`). What has gone on for a stretch up to the
-   day said ("for the past two weeks", "for six weeks now") has the stretch
-   as its span, and stands where the stretch began when facts are put in
-   order. A stretch that only bounds when something happened ("in the last
-   month") or that starts on the day said is not an event time. The model's
-   `eventDate` is kept beside a span only when they agree, meaning one lies
-   inside the other; otherwise it is dropped (`eventDatesCorrected`). A day
-   from the model inside a named week or month narrows the span to that day.
-   A claim with only the model's `eventDate` gets that day or that month as
-   its span. A span that starts after the day said makes the claim `planned`.
-   `eventSpans` counts the claims with a span. On 21,288 claims from 133
-   LongMemEval-S histories, 1,633 (7.7%) had an event date before spans;
-   about 670 more name one period or counted time.
-
-   A claim left with no span, where the model gave no date and no relative
-   time was resolved, is dated by its own wording when that is plain. If it
-   names exactly one calendar day ("on February 20th", "March 3, 2023", "on
-   2023-03-04"), that
-   day is its `eventDate` and span, in the year that puts it nearest the day
-   said when it gives none. Otherwise, if it says something happened on a
-   holiday that is the same day everywhere ("on Black Friday", "on
-   Valentine's Day"; the list is under [Temporal hints](#temporal-hints)),
-   it is dated that holiday, the occurrence nearest the day said. Only
-   after "on": "a Halloween costume" and "a gift for Christmas" do not say
-   when anything happened. Otherwise, if it reports something as having
-   only now happened, "just" before a verb in the past ("just launched",
-   "just got back"), it is dated the day it was said. A date of the model's
-   that step 5 refused is not brought back this way. On 20,678 claims from
-   125 histories these two rules and the "for" stretches raised the claims
-   with a span from 2,321 (11.2%) to 3,043 (14.7%).
+5. Validate the optional temporal fields (`eventDate`, `eventStart`,
+   `eventEnd`, `planned`) emitted by the extraction model against pure
+   proleptic Gregorian ISO-8601 rules (`core/src/temporal.zig`). The extraction
+   model resolves relative temporal expressions in `text` directly against
+   `conversationTime` (preserving un-resolved phrasing in `statedText` /
+   `searchText` so lexical search matches how the claim was stated) and emits
+   `eventDate` (`YYYY-MM-DD` or `YYYY-MM`) and/or inclusive `eventStart` and
+   `eventEnd` (`YYYY-MM-DD`) bounds. Unless `planned` is true, dates and span
+   starts must not fall after the source message's date, and `eventStart <=
+   eventEnd` (plus consistency with `eventDate` when both are provided) must
+   hold. Malformed, contradictory, or unplanned future dates are dropped and
+   counted (`eventDatesRejected`) while keeping the grounded claim. When only
+   `eventDate` is given, `eventStart` and `eventEnd` are derived from that day
+   or calendar month (`eventSpans`).
 7. Write each accepted claim as an `Assertion` node with
    `{kind: "assertion", text, statedText, searchText, quote, eventDate,
    eventStart, eventEnd, planned,
@@ -814,17 +727,14 @@ in the context, the reader has to work out which of a dozen dated sessions
 no option; a question that names no time, or a request without a parseable
 `time.validAt`, gets exactly the context it would have had.
 
-- **Resolve.** The relative time expressions in the question are resolved
-  against `time.validAt` with a fixed phrase grammar
-  (`core/src/temporal.zig`). An exact day (`yesterday`, `10 days ago`, `last
-  Saturday`) is a one-day window. An approximate one (`two weeks ago`) is
-  widened by a seventh of its distance from the question date, at least a day
-  each way. A hedged count (`roughly two weeks ago`, `about 10 days ago`,
-  `two weeks ago or so`) is widened by a third of its distance instead. A
-  weekday in front of an approximate time (`the Wednesday two months ago`)
-  picks that weekday nearest to it, as one day. Ranges (`past weekend`, `in
-  January`) are used as they are. `today` and windows wider than 92 days are
-  resolved for the reader but not searched by.
+- **Resolve.** Temporal expressions in the question are resolved once per
+  request against `time.validAt` via `providers.resolveTemporalExpressions`
+  (or offline ISO-8601 literal parsing) and validated in `core/src/temporal.zig`.
+  An exact day (`day`) is a one-day window; an approximate day (`around`) uses
+  its validated slack window (defaulting to a seventh of its distance from the
+  question date, at least a day each way); ranges (`range`) use their validated
+  `[start, end]` bounds. `today` and windows wider than 92 days are resolved
+  for the reader but not searched by.
 - **Bring in.** The question is searched 1,000 hits deep in the request's
   mode. A message or chunk is inside a window when it was written then. With
   `options.factKeys`, a claim whose event span overlaps the window (the

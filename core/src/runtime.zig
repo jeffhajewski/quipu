@@ -1757,6 +1757,16 @@ pub const Runtime = struct {
         // pattern node.
         if (retrieve_mode == .vector or retrieve_mode == .hybrid) self.store.prefetchEmbeddings(&.{query}) catch {};
         defer self.store.clearPrefetchedEmbeddings();
+        var temporal_arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer temporal_arena_state.deinit();
+        const query_named_times = try self.resolveQueryNamedTimes(
+            temporal_arena_state.allocator(),
+            query,
+            valid_at,
+            temporal_hints,
+            expansion_mode,
+            null,
+        );
         var expansion = try self.expandQuery(allocator, query, expansion_mode);
         defer expansion.deinit();
         var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, .{
@@ -1768,7 +1778,7 @@ pub const Runtime = struct {
         }, fact_keys);
         defer results.deinit();
         // A question that names a time is answered from what was said then.
-        var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, retrieve_mode, .{
+        var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, query_named_times, retrieve_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .event_window = event_window,
@@ -1819,7 +1829,7 @@ pub const Runtime = struct {
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
         const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
-        var threads = try self.collectThreadItems(allocator, query, expansion.queries.items, retrieve_mode, thinking_mode, .{
+        var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .include_evidence = include_evidence,
@@ -1860,15 +1870,13 @@ pub const Runtime = struct {
         const retrieval_id = try self.nextQid(allocator, "retr");
         defer allocator.free(retrieval_id);
         const hint_date = temporalHintDate(temporal_hints, valid_at);
-        const question_date = temporalHintDate(true, valid_at);
-        const time_references = try timeReferencesForQuery(allocator, query, question_date);
+        const time_references = try temporal.formatTimeReferences(allocator, query_named_times);
         defer if (time_references) |text| allocator.free(text);
         const prompt_opts = PromptOptions{
             .current_date = valid_at,
             .hint_date = hint_date,
             .time_references = time_references,
-            .question = query,
-            .question_date = question_date,
+            .named_times = query_named_times,
             .session_titles = &threads.session_titles,
             .leading_sections = cog_supp.leading_prompt,
         };
@@ -2038,10 +2046,42 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, or expansive");
         };
 
+        // Callers (such as Quipu Studio) may override provider/model per query.
+        const req_llm_provider = if (options) |opts|
+            (optionalStringField(&opts, "llmProvider") orelse optionalStringField(params, "llmProvider"))
+        else
+            optionalStringField(params, "llmProvider");
+        const req_llm_model = if (options) |opts|
+            (optionalStringField(&opts, "llmModel") orelse optionalStringField(params, "llmModel"))
+        else
+            optionalStringField(params, "llmModel");
+        const req_llm_url = if (options) |opts|
+            (optionalStringField(&opts, "llmUrl") orelse optionalStringField(params, "llmUrl"))
+        else
+            optionalStringField(params, "llmUrl");
+        const base_endpoint = if (self.options.answer_provider.kind == .none)
+            providers.ProviderEndpoint{ .kind = .deterministic, .name = "deterministic_prompt" }
+        else
+            self.options.answer_provider;
+        const endpoint = if (req_llm_provider != null or req_llm_model != null or req_llm_url != null)
+            self.resolveRuntimeProviderEndpoint(req_llm_provider, req_llm_model, req_llm_url, base_endpoint)
+        else
+            base_endpoint;
+
         // The question is embedded once, for the search and for choosing a
         // pattern node.
         if (retrieve_mode == .vector or retrieve_mode == .hybrid) self.store.prefetchEmbeddings(&.{query}) catch {};
         defer self.store.clearPrefetchedEmbeddings();
+        var temporal_arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer temporal_arena_state.deinit();
+        const query_named_times = try self.resolveQueryNamedTimes(
+            temporal_arena_state.allocator(),
+            query,
+            valid_at,
+            temporal_hints,
+            expansion_mode,
+            endpoint,
+        );
         var expansion = try self.expandQuery(allocator, query, expansion_mode);
         defer expansion.deinit();
         var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, .{
@@ -2053,7 +2093,7 @@ pub const Runtime = struct {
         }, fact_keys);
         defer results.deinit();
         // A question that names a time is answered from what was said then.
-        var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, retrieve_mode, .{
+        var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, query_named_times, retrieve_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .event_window = event_window,
@@ -2104,7 +2144,7 @@ pub const Runtime = struct {
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
         const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
-        var threads = try self.collectThreadItems(allocator, query, expansion.queries.items, retrieve_mode, thinking_mode, .{
+        var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .include_evidence = include_evidence,
@@ -2147,13 +2187,11 @@ pub const Runtime = struct {
         // time references) travels in the reader's user turn, not inside the
         // untrusted memory block.
         const hint_date = temporalHintDate(temporal_hints, valid_at);
-        const question_date = temporalHintDate(true, valid_at);
-        const time_references = try timeReferencesForQuery(allocator, query, question_date);
+        const time_references = try temporal.formatTimeReferences(allocator, query_named_times);
         defer if (time_references) |text| allocator.free(text);
         const prompt_opts = PromptOptions{
             .hint_date = hint_date,
-            .question = query,
-            .question_date = question_date,
+            .named_times = query_named_times,
             .session_titles = &threads.session_titles,
             .leading_sections = cog_supp.leading_prompt,
         };
@@ -2206,27 +2244,6 @@ pub const Runtime = struct {
         // One answer path: with a reader configured, every non-empty context
         // goes to it; with no evidence nothing is called and the answer abstains;
         // with no reader the synthesizer uses its deterministic fallback.
-        // Callers (such as Quipu Studio) may override provider/model per query.
-        const req_llm_provider = if (options) |opts|
-            (optionalStringField(&opts, "llmProvider") orelse optionalStringField(params, "llmProvider"))
-        else
-            optionalStringField(params, "llmProvider");
-        const req_llm_model = if (options) |opts|
-            (optionalStringField(&opts, "llmModel") orelse optionalStringField(params, "llmModel"))
-        else
-            optionalStringField(params, "llmModel");
-        const req_llm_url = if (options) |opts|
-            (optionalStringField(&opts, "llmUrl") orelse optionalStringField(params, "llmUrl"))
-        else
-            optionalStringField(params, "llmUrl");
-        const base_endpoint = if (self.options.answer_provider.kind == .none)
-            providers.ProviderEndpoint{ .kind = .deterministic, .name = "deterministic_prompt" }
-        else
-            self.options.answer_provider;
-        const endpoint = if (req_llm_provider != null or req_llm_model != null or req_llm_url != null)
-            self.resolveRuntimeProviderEndpoint(req_llm_provider, req_llm_model, req_llm_url, base_endpoint)
-        else
-            base_endpoint;
         const reader_configured = endpoint.kind != .none and endpoint.kind != .deterministic;
         const current_date = if (valid_at) |timestamp| try formatCurrentDate(allocator, timestamp) else null;
         defer if (current_date) |value| allocator.free(value);
@@ -8837,6 +8854,53 @@ pub const Runtime = struct {
         return self.options.answer_provider;
     }
 
+    /// Selects the ER or LLM provider for resolving query temporal expressions:
+    /// prefers a configured `entity_provider` model (ER), falling back to the
+    /// LLM cascade when `temporalHints` or `queryExpansion: "llm"` is requested.
+    fn selectTemporalEndpoint(
+        self: *const Runtime,
+        temporal_hints: bool,
+        expansion_mode: query_expansion.Mode,
+        override_answer_endpoint: ?providers.ProviderEndpoint,
+    ) providers.ProviderEndpoint {
+        if (self.options.entity_provider.kind == .http or self.options.entity_provider.kind == .callback) {
+            return self.options.entity_provider;
+        }
+        if (temporal_hints or expansion_mode == .llm) {
+            if (self.options.expansion_provider.kind == .http or self.options.expansion_provider.kind == .callback) {
+                return self.options.expansion_provider;
+            }
+            if (override_answer_endpoint) |ep| {
+                if (ep.kind == .http or ep.kind == .callback) return ep;
+            }
+            if (self.options.answer_provider.kind == .http or self.options.answer_provider.kind == .callback) {
+                return self.options.answer_provider;
+            }
+            if (self.options.extract_provider.kind == .http or self.options.extract_provider.kind == .callback) {
+                return self.options.extract_provider;
+            }
+        }
+        return .{ .kind = .none, .name = "none" };
+    }
+
+    fn resolveQueryNamedTimes(
+        self: *const Runtime,
+        arena: std.mem.Allocator,
+        query: []const u8,
+        valid_at: ?[]const u8,
+        temporal_hints: bool,
+        expansion_mode: query_expansion.Mode,
+        override_answer_endpoint: ?providers.ProviderEndpoint,
+    ) ![]const temporal.NamedTime {
+        const ts = valid_at orelse return &.{};
+        const current = parseIsoDate(ts) catch return &.{};
+        const endpoint = self.selectTemporalEndpoint(temporal_hints, expansion_mode, override_answer_endpoint);
+        return providers.resolveTemporalExpressions(arena, self.options.io, endpoint, query, current) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return temporal.extractIsoLiteralNamedTimes(arena, query, current),
+        };
+    }
+
     /// Candidate generation for every query of `expansion`. One query is
     /// exactly `collectItems`; several are fused by `fuseQueryItems`.
     fn collectExpandedItems(
@@ -9128,14 +9192,15 @@ pub const Runtime = struct {
         allocator: std.mem.Allocator,
         owned: *OwnedItems,
         query: []const u8,
+        named_times: []const temporal.NamedTime,
         mode: SearchMode,
         filter: ItemFilter,
         fact_keys: bool,
         budget: usize,
     ) !TimeAnchorsTrace {
         var trace = TimeAnchorsTrace{};
-        const current = parseIsoDate(filter.valid_at orelse return trace) catch return trace;
-        const windows = try temporal.resolveWindows(allocator, query, current);
+        if (named_times.len == 0 or filter.valid_at == null) return trace;
+        const windows = try temporal.windowsFromNamedTimes(allocator, named_times);
         defer allocator.free(windows);
         if (windows.len == 0) return trace;
         trace.windows = windows.len;
@@ -9233,6 +9298,7 @@ pub const Runtime = struct {
         self: *Runtime,
         allocator: std.mem.Allocator,
         query: []const u8,
+        named_times: []const temporal.NamedTime,
         expansion_queries: []const ExpansionQuery,
         retrieve_mode: SearchMode,
         thinking_mode: ThinkingMode,
@@ -9317,7 +9383,7 @@ pub const Runtime = struct {
         }.score;
 
         const current: ?temporal.CivilDate = if (filter.valid_at) |valid_at| parseIsoDate(valid_at) catch null else null;
-        const named: []const temporal.NamedTime = if (current) |date| try temporal.resolveNamedTimes(arena, query, date) else &.{};
+        const named: []const temporal.NamedTime = if (current != null) named_times else &.{};
 
         var claims = std.ArrayList(ShownClaim).empty;
         var claim_index: std.StringHashMapUnmanaged(u32) = .empty;
@@ -21319,12 +21385,6 @@ fn temporalHintDate(enabled: bool, valid_at: ?[]const u8) ?temporal.CivilDate {
     return parseIsoDate(valid_at orelse return null) catch null;
 }
 
-/// Relative time expressions in the query resolved against the hint date, or
-/// null when hints are off or nothing matches.
-fn timeReferencesForQuery(allocator: std.mem.Allocator, query: []const u8, hint_date: ?temporal.CivilDate) !?[]u8 {
-    return temporal.resolveTimeReferences(allocator, query, hint_date orelse return null);
-}
-
 fn stateForNode(allocator: std.mem.Allocator, node: storage.Node) ![]u8 {
     if (try readOptionalPropertyString(allocator, node.properties_json, "state")) |state| {
         return state;
@@ -21902,12 +21962,10 @@ const PromptOptions = struct {
     /// `Time references:` line after `Current date:` (retrieve only; the
     /// answer path puts them in the reader's user turn).
     time_references: ?[]const u8 = null,
-    /// The question and its trusted date. A session dated inside a time the
-    /// question names says so in its header (`## session s07 2023-05-20
-    /// (Sat): the question's "last Saturday"`), so the reader does not have
-    /// to do the date arithmetic to find it.
-    question: ?[]const u8 = null,
-    question_date: ?temporal.CivilDate = null,
+    /// Validated temporal expressions resolved from the query by the ER/LLM
+    /// provider. A session dated inside one says so in its header (`## session
+    /// s07 2023-05-20 (Sat): the question's "last Saturday"`).
+    named_times: []const temporal.NamedTime = &.{},
     /// `Title: summary` of summarised sessions, by session qid. A session
     /// header ends with its session's (`## session s07 2023-05-20 (Sat) |
     /// Trip planning: ...`).
@@ -22183,11 +22241,7 @@ fn renderPrompt(
         context.patterns;
     try writePromptSection(arena, out, "patterns", patterns_to_render);
     try writeThreadSection(out, context.threads);
-    const named_times: []const temporal.NamedTime = if (options.question_date) |date|
-        try temporal.resolveNamedTimes(arena, options.question orelse "", date)
-    else
-        &.{};
-    try writeSessionSection(arena, out, entries, options.hint_date, named_times, options.session_titles);
+    try writeSessionSection(arena, out, entries, options.hint_date, options.named_times, options.session_titles);
     try out.writeAll("\n</memory>");
     return writer.toOwnedSlice();
 }
@@ -23500,6 +23554,9 @@ const TestReader = struct {
     }
 
     fn respond(context: ?*anyopaque, allocator: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+        if (std.mem.eql(u8, turn.system_prompt, providers.temporal_system_prompt)) {
+            return testTemporalErReply(allocator, turn.user_content);
+        }
         const self: *TestReader = @ptrCast(@alignCast(context.?));
         self.calls += 1;
         if (self.last_user) |previous| std.testing.allocator.free(previous);
@@ -23518,6 +23575,46 @@ const TestReader = struct {
         if (self.last_user) |previous| std.testing.allocator.free(previous);
     }
 };
+
+fn testTemporalErReply(allocator: std.mem.Allocator, user_content: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, user_content, "last week") != null and
+        std.mem.indexOf(u8, user_content, "2023-05-30") != null)
+    {
+        return allocator.dupe(u8, "{\"expressions\":[{\"phrase\":\"last week\",\"kind\":\"range\",\"start\":\"2023-05-22\",\"end\":\"2023-05-28\"}]}");
+    }
+    if (std.mem.indexOf(u8, user_content, "since the start of the year") != null and
+        std.mem.indexOf(u8, user_content, "2023-08-28") != null)
+    {
+        return allocator.dupe(u8, "{\"expressions\":[{\"phrase\":\"since the start of the year\",\"kind\":\"range\",\"start\":\"2023-01-01\",\"end\":\"2023-08-28\"}]}");
+    }
+    if (std.mem.indexOf(u8, user_content, "10 days ago") != null and
+        std.mem.indexOf(u8, user_content, "2023-03-25") != null)
+    {
+        return allocator.dupe(u8, "{\"expressions\":[{\"phrase\":\"10 days ago\",\"kind\":\"day\",\"date\":\"2023-03-15\"}]}");
+    }
+    if (std.mem.indexOf(u8, user_content, "last Saturday") != null and
+        std.mem.indexOf(u8, user_content, "2023-05-30") != null)
+    {
+        return allocator.dupe(u8, "{\"expressions\":[{\"phrase\":\"last Saturday\",\"kind\":\"day\",\"date\":\"2023-05-27\"}]}");
+    }
+    return allocator.dupe(u8, "{\"expressions\":[]}");
+}
+
+fn testTemporalErRespond(_: ?*anyopaque, allocator: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+    if (std.mem.eql(u8, turn.system_prompt, providers.temporal_system_prompt)) {
+        return testTemporalErReply(allocator, turn.user_content);
+    }
+    return allocator.dupe(u8, "{\"entities\":[]}");
+}
+
+fn testTemporalErEndpoint() providers.ProviderEndpoint {
+    return .{
+        .kind = .callback,
+        .name = "test-temporal-er",
+        .model = "test-er-model",
+        .callback = .{ .respond = testTemporalErRespond },
+    };
+}
 
 /// The bracketed qid at the start of the line that contains `needle`.
 fn lineQid(text: []const u8, needle: []const u8) ?[]const u8 {
@@ -23702,7 +23799,9 @@ test "runtime answer reasoning and temporal hints reach the reader and the trace
 test "runtime retrieve renders temporal hints only when requested" {
     var harness = try RuntimeTestHarness.init(std.testing.allocator);
     defer harness.deinit();
-    var runtime = Runtime.init(harness.adapter(), harness.health());
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{
+        .entity_provider = testTemporalErEndpoint(),
+    });
     defer runtime.deinit();
     try rememberPetSessions(&runtime);
 
@@ -25708,7 +25807,7 @@ test "extract worker sends the speaker-facts prompt and grounds claims into asse
     const run = try runtime.dispatch(allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"x1\",\"method\":\"memory.extract.run\",\"params\":{\"owner\":\"test\"}}");
     defer allocator.free(run);
     try std.testing.expect(std.mem.indexOf(u8, run, "\"leasedCount\":2,\"succeededCount\":2,\"failedCount\":0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run, "\"model\":\"test-extract-model\",\"promptVersion\":\"quipu.extract.speaker-facts.v4\",\"calls\":2,\"jsonRetries\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run, "\"model\":\"test-extract-model\",\"promptVersion\":\"quipu.extract.speaker-facts.v5\",\"calls\":2,\"jsonRetries\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, run, "\"assertionsWritten\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, run, "\"candidates\":5,\"accepted\":4,\"repaired\":1,\"duplicates\":0,\"quarantined\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, run, "\"quoteNotFound\":1") != null);
@@ -25758,7 +25857,7 @@ test "extract worker sends the speaker-facts prompt and grounds claims into asse
         "\"sessionId\":\"s-flat\"",
         "\"projectId\":\"repo:facts\"",
         "\"extractorModel\":\"test-extract-model\"",
-        "\"promptVersion\":\"quipu.extract.speaker-facts.v4\"",
+        "\"promptVersion\":\"quipu.extract.speaker-facts.v5\"",
     }) |needle| {
         if (std.mem.indexOf(u8, flat_node.properties_json, needle) == null) {
             std.debug.print("missing {s} in {s}\n", .{ needle, flat_node.properties_json });
@@ -25808,7 +25907,7 @@ test "extract worker stores a claim's relative time as a date and searches it as
     const store = harness.adapter();
     const replies = [_][2][]const u8{.{
         "beagle",
-        \\{"assertions":[{"text":"The user adopted a beagle named Biscuit yesterday.","messageIndex":0,"quote":"I adopted a beagle named Biscuit yesterday"}]}
+        \\{"assertions":[{"text":"The user adopted a beagle named Biscuit on Monday, May 8, 2023.","statedText":"The user adopted a beagle named Biscuit yesterday.","messageIndex":0,"quote":"I adopted a beagle named Biscuit yesterday","eventDate":"2023-05-08"}]}
     }};
     var extractor_model = TestExtractor{ .replies = &replies };
     defer extractor_model.deinit();
@@ -25823,7 +25922,7 @@ test "extract worker stores a claim's relative time as a date and searches it as
     const run = try runtime.dispatch(allocator, "{\"jsonrpc\":\"2.0\",\"id\":\"x1\",\"method\":\"memory.extract.run\",\"params\":{\"owner\":\"test\"}}");
     defer allocator.free(run);
     try std.testing.expect(std.mem.indexOf(u8, run, "\"assertionsWritten\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run, "\"eventDates\":1,\"eventDatesRejected\":0,\"planned\":0,\"timesResolved\":1,\"eventDatesDerived\":1,\"eventDatesCorrected\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run, "\"eventDates\":1,\"eventDatesRejected\":0,\"planned\":0,\"eventSpans\":1") != null);
 
     // Found by the words it was said in, not by the date written into it.
     const said = try searchAssertions(&runtime, "yesterday", "fts");
@@ -25925,7 +26024,7 @@ test "the extract job reads again the messages its first reading drew no claim f
     const tandem = "I picked up the tandem from the workshop yesterday, can you suggest a route along the coast for Sunday?";
     const replies = [_][2][]const u8{
         .{ "Miso", "{\"assertions\":[{\"text\":\"The user adopted a cat named Miso.\",\"messageIndex\":0,\"quote\":\"I adopted a cat named Miso\"}]}" },
-        .{ "tandem", "{\"assertions\":[{\"text\":\"The user picked up the tandem from the workshop yesterday.\",\"messageIndex\":0,\"quote\":\"I picked up the tandem from the workshop yesterday\"}]}" },
+        .{ "tandem", "{\"assertions\":[{\"text\":\"The user picked up the tandem from the workshop on Sunday, May 21, 2023.\",\"statedText\":\"The user picked up the tandem from the workshop yesterday.\",\"messageIndex\":0,\"quote\":\"I picked up the tandem from the workshop yesterday\",\"eventDate\":\"2023-05-21\"}]}" },
     };
     var failing = TestExtractor{ .replies = &replies, .malformed_recall = true };
     defer failing.deinit();
@@ -26893,7 +26992,9 @@ test "time anchors bring in what was said on the day the question names" {
     const allocator = std.testing.allocator;
     var harness = try RuntimeTestHarness.init(allocator);
     defer harness.deinit();
-    var runtime = Runtime.init(harness.adapter(), harness.health());
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{
+        .entity_provider = testTemporalErEndpoint(),
+    });
     defer runtime.deinit();
 
     // Three messages that match "kitchen appliance" better than the one
@@ -27455,13 +27556,13 @@ const SummaryTestModel = struct {
         .{ "I feed", "{\"assertions\":[{\"text\":\"The user feeds the sourdough starter named Bubbles daily.\",\"messageIndex\":0,\"quote\":\"I feed Bubbles\"}]}" },
         .{ "ferry", "{\"assertions\":[{\"text\":\"The user booked a ferry to Zanzibar for August.\",\"messageIndex\":0,\"quote\":\"I booked a ferry to Zanzibar\"}]}" },
         .{ "I gave half", "{\"assertions\":[{\"text\":\"The user gave half of the sourdough starter named Bubbles away.\",\"messageIndex\":0,\"quote\":\"I gave half of Bubbles\"}]}" },
-        .{ "I took a baking class", "{\"assertions\":[{\"text\":\"The user took a baking class at the culinary school yesterday.\",\"messageIndex\":0,\"quote\":\"I took a baking class\"}]}" },
-        .{ "I baked a birthday cake", "{\"assertions\":[{\"text\":\"The user baked a birthday cake for a friend today.\",\"messageIndex\":0,\"quote\":\"I baked a birthday cake\"}]}" },
+        .{ "I took a baking class", "{\"assertions\":[{\"text\":\"The user took a baking class at the culinary school on Monday, May 15, 2023.\",\"statedText\":\"The user took a baking class at the culinary school yesterday.\",\"messageIndex\":0,\"quote\":\"I took a baking class\",\"eventDate\":\"2023-05-15\"}]}" },
+        .{ "I baked a birthday cake", "{\"assertions\":[{\"text\":\"The user baked a birthday cake for a friend on Sunday, May 14, 2023.\",\"statedText\":\"The user baked a birthday cake for a friend today.\",\"messageIndex\":0,\"quote\":\"I baked a birthday cake\",\"eventDate\":\"2023-05-14\"}]}" },
         .{ "I love the baking class", "{\"assertions\":[{\"text\":\"The user loves the baking class and the birthday cake.\",\"messageIndex\":0,\"quote\":\"I love the baking class\"}]}" },
-        .{ "I just saw the Harbour", "{\"assertions\":[{\"text\":\"The user just saw the Harbour Lights concert with their parents.\",\"messageIndex\":0,\"quote\":\"I just saw the Harbour Lights concert with my parents\"}]}" },
-        .{ "I went to a concert with friends", "{\"assertions\":[{\"text\":\"The user went to a concert with friends recently.\",\"messageIndex\":0,\"quote\":\"I went to a concert with friends recently\"}]}" },
+        .{ "I just saw the Harbour", "{\"assertions\":[{\"text\":\"The user just saw the Harbour Lights concert with their parents.\",\"messageIndex\":0,\"quote\":\"I just saw the Harbour Lights concert with my parents\",\"eventDate\":\"2023-05-27\"}]}" },
+        .{ "I went to a concert with friends", "{\"assertions\":[{\"text\":\"The user went to a concert with friends recently (said on May 27, 2023).\",\"statedText\":\"The user went to a concert with friends recently.\",\"messageIndex\":0,\"quote\":\"I went to a concert with friends recently\"}]}" },
         .{ "My neighbour", "{\"assertions\":[{\"text\":\"The user's neighbour is repainting the fence.\",\"messageIndex\":0,\"quote\":\"My neighbour is repainting the fence\"}]}" },
-        .{ "I just saw a concert in the park", "{\"assertions\":[{\"text\":\"The user just saw a concert in the park with their sister.\",\"messageIndex\":0,\"quote\":\"I just saw a concert in the park with my sister\"}]}" },
+        .{ "I just saw a concert in the park", "{\"assertions\":[{\"text\":\"The user just saw a concert in the park with their sister.\",\"messageIndex\":0,\"quote\":\"I just saw a concert in the park with my sister\",\"eventDate\":\"2023-05-20\"}]}" },
     };
 
     fn endpoint(self: *SummaryTestModel) providers.ProviderEndpoint {
@@ -27867,7 +27968,10 @@ test "retrieval sets what happened in a time the question names apart from what 
     var store = PatternTestStore.init(harness.adapter());
     var model = SummaryTestModel{};
     defer model.deinit();
-    var runtime = Runtime.initWithOptions(store.adapter(), harness.health(), .{ .extract_provider = model.endpoint() });
+    var runtime = Runtime.initWithOptions(store.adapter(), harness.health(), .{
+        .extract_provider = model.endpoint(),
+        .entity_provider = testTemporalErEndpoint(),
+    });
     defer runtime.deinit();
 
     // 2023-05-27 is the Saturday before the question. Three things were said
