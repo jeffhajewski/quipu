@@ -280,20 +280,23 @@ class TestEmergentZeroCrutchRunner(unittest.TestCase):
         for must_ban in ("oxblood", "crimson", "cobalt", "lavender"):
             self.assertIn(must_ban, banned)
 
-        # 3. `reader_prompt="both"` + `B5_quipu_thinking_graph` run end-to-end with separate sidecar `.lattice` DB
+        # 3. `reader_prompt="both"` runs non-Quipu RAG under both `[Std]` and `[Eng]` while Quipu keeps its custom prompt
         rep = run_emergent_benchmark(
             scale="S1",
             seed=42,
-            baselines=[BASELINE_FLAT_HYBRID_RAG, BASELINE_QUIPU_THINKING_GRAPH],
+            baselines=[BASELINE_FLAT_HYBRID_RAG, BASELINE_QUIPU_COGNITIVE, BASELINE_QUIPU_THINKING_GRAPH],
             reader_prompt="both",
             offline_ci_mode=True,
             probe_filter=["abd_01_favorite_color", "maz_01_sunken_glyph_vault", "apo_01_favorite_sports_team"],
         )
         self.assertIn(f"{BASELINE_FLAT_HYBRID_RAG}__standard", rep["baselines"])
         self.assertIn(f"{BASELINE_FLAT_HYBRID_RAG}__engineered", rep["baselines"])
+        self.assertIn(BASELINE_QUIPU_COGNITIVE, rep["baselines"])
+        self.assertNotIn(f"{BASELINE_QUIPU_COGNITIVE}__standard", rep["baselines"])
+        self.assertEqual(rep["baselines"][BASELINE_QUIPU_COGNITIVE]["readerPromptMode"], "quipu_custom")
         self.assertIn(BASELINE_QUIPU_THINKING_GRAPH, rep["baselines"])
         b5 = rep["baselines"][BASELINE_QUIPU_THINKING_GRAPH]
-        self.assertEqual(b5["readerPromptMode"], "standard")
+        self.assertEqual(b5["readerPromptMode"], "quipu_custom")
         self.assertIn("thinkingGraphTelemetry", b5)
         for evt in b5["thinkingGraphTelemetry"]["autopsyEvents"]:
             self.assertTrue(evt["zeroLeakageVerified"])

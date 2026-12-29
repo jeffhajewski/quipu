@@ -45,6 +45,14 @@ BASELINE_QUIPU_COGNITIVE = "B3_quipu_sleep_cognitive"
 BASELINE_FULL_CONTEXT = "B4_full_context_ceiling"
 BASELINE_QUIPU_THINKING_GRAPH = "B5_quipu_thinking_graph"
 
+QUIPU_CUSTOM_PROMPT_BASELINES: frozenset[str] = frozenset(
+    {
+        BASELINE_QUIPU_ARCHIVAL,
+        BASELINE_QUIPU_COGNITIVE,
+        BASELINE_QUIPU_THINKING_GRAPH,
+    }
+)
+
 EMERGENT_BASELINES: tuple[str, ...] = (
     BASELINE_SLIDING_WINDOW,
     BASELINE_FLAT_HYBRID_RAG,
@@ -58,7 +66,7 @@ BASELINE_LABELS: dict[str, str] = {
     BASELINE_QUIPU_ARCHIVAL: "B2: Quipu Core (Extract+Sum+Patterns)",
     BASELINE_QUIPU_COGNITIVE: "B3: Quipu Cognitive (+Sleep+LLM-Expand)",
     BASELINE_FULL_CONTEXT: "B4: Full-Context Brute-Force Ceiling",
-    BASELINE_QUIPU_THINKING_GRAPH: "B5: Quipu + Thinking Graph [Std, Online]",
+    BASELINE_QUIPU_THINKING_GRAPH: "B5: Quipu + Thinking Graph [Online]",
     **COMPETITOR_LABELS,
 }
 
@@ -1436,7 +1444,7 @@ def run_emergent_benchmark(
                                     f"Retrieved Memory Context ({_estimate_tokens(aug_ctx)} est. tokens):\n{aug_ctx}"
                                 )
                                 raw_ans = llm_client.chat_completion(
-                                    STANDARD_READER_SYSTEM_PROMPT,
+                                    ENGINEERED_READER_SYSTEM_PROMPT,
                                     user_prompt,
                                     temperature=0.0,
                                 )
@@ -1507,7 +1515,7 @@ def run_emergent_benchmark(
                         b5_summary: dict[str, Any] = {
                             "baseline": b_id,
                             "label": disp_label,
-                            "readerPromptMode": "standard",
+                            "readerPromptMode": "quipu_custom",
                             "status": "completed",
                             "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
                             "meanOnlineLatencyMs": round(statistics.mean(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
@@ -1592,7 +1600,10 @@ def run_emergent_benchmark(
                     isinstance(store, FullContextCeilingStore) and store.raw_overflow
                 )
                 prompt_variants: list[tuple[str, str, str, str]] = []
-                if reader_prompt_norm == "engineered":
+                if b_id in QUIPU_CUSTOM_PROMPT_BASELINES:
+                    # Quipu always retains its own custom epistemic synthesis prompt.
+                    prompt_variants.append((b_id, disp_label, "quipu_custom", ENGINEERED_READER_SYSTEM_PROMPT))
+                elif reader_prompt_norm == "engineered":
                     prompt_variants.append((b_id, disp_label, "engineered", ENGINEERED_READER_SYSTEM_PROMPT))
                 elif reader_prompt_norm == "standard":
                     prompt_variants.append((b_id, f"{disp_label} [Std]", "standard", STANDARD_READER_SYSTEM_PROMPT))
