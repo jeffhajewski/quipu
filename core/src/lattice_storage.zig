@@ -119,12 +119,14 @@ const IndexPlan = struct {
     /// Text for `search_property`; null when the node is not searchable.
     text: ?[]u8 = null,
     vector: ?[]f32 = null,
+    entity_canonical_name: ?[]u8 = null,
     /// Values for the native property indexes; see `storage.indexed_properties`.
     indexed: storage.IndexedValues = @splat(null),
 
     fn deinit(self: IndexPlan, allocator: std.mem.Allocator) void {
         if (self.text) |text| allocator.free(text);
         if (self.vector) |vector| allocator.free(vector);
+        if (self.entity_canonical_name) |cname| allocator.free(cname);
         storage.freeIndexedValues(allocator, self.indexed);
     }
 };
@@ -1152,6 +1154,15 @@ pub const LatticeAdapter = struct {
 
         try setNodeString(tx, node_id, "propertiesJson", node.properties_json);
         try writeIndexedProperties(self.allocator, tx, node_id, plan.indexed, existed);
+        if (std.mem.eql(u8, node.label, "Entity")) {
+            if (plan.entity_canonical_name) |cname| {
+                try setNodeString(tx, node_id, "canonicalName", cname);
+            } else if (existed) {
+                var clear_val: c.lattice_value = std.mem.zeroes(c.lattice_value);
+                clear_val.type = c.LATTICE_VALUE_NULL;
+                try check(c.lattice_node_set_property(tx, @intCast(node_id), "canonicalName", &clear_val));
+            }
+        }
         if (plan.text) |text| {
             try setNodeString(tx, node_id, search_property, text);
             if (!was_searchable) try check(c.lattice_node_add_label(tx, node_id, search_label));
@@ -1227,6 +1238,14 @@ pub const LatticeAdapter = struct {
         };
         plan.indexed = try storage.indexedValuesFromObject(self.allocator, object);
         plan.text = try searchTextFromObject(self.allocator, node.label, object);
+        if (std.mem.eql(u8, node.label, "Entity") and jsonBool(object.get("deleted")) != true) {
+            if (jsonString(object.get("canonicalName"))) |cname| {
+                const trimmed_cname = std.mem.trim(u8, cname, " \t\r\n");
+                if (trimmed_cname.len > 0) {
+                    plan.entity_canonical_name = try self.allocator.dupe(u8, trimmed_cname);
+                }
+            }
+        }
         if (plan.text) |text| {
             if (isVectorIndexedLabel(node.label)) {
                 // A prefetched vector embeds this exact text with the same
@@ -1574,7 +1593,10 @@ pub const LatticeAdapter = struct {
             return self.enumerateLabelFiltered(allocator, node_label, query.limit, query.only_label, query.exclude_assertions);
         }
 
-        const or_query = try buildNativeOrQuery(allocator, query.text);
+        const or_query = if (query.match_all_terms)
+            try buildNativeAndQuery(allocator, query.text)
+        else
+            try buildNativeOrQuery(allocator, query.text);
         defer allocator.free(or_query);
         if (or_query.len == 0) return allocator.alloc(storage.SearchHit, 0);
 
@@ -1951,6 +1973,68 @@ pub const LatticeAdapter = struct {
             });
         }
         return hits.toOwnedSlice(allocator);
+    }
+
+    fn resolveEntity(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        query: storage.EntityResolveQuery,
+    ) !?storage.EntityResolveResult {
+        const self = ctx(context);
+        const trimmed = std.mem.trim(u8, query.name, " \t\r\n");
+        if (trimmed.len < 3) return null;
+
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+
+        var opts = std.mem.zeroes(c.lattice_resolve_entity_options);
+        opts.struct_size = @sizeOf(c.lattice_resolve_entity_options);
+        opts.label = "Entity";
+        opts.name = trimmed.ptr;
+        opts.name_len = trimmed.len;
+        opts.name_property = "canonicalName";
+        opts.aliases_property = "";
+        opts.vector_property = null;
+        opts.query_vector = null;
+        opts.query_vector_dims = 0;
+        opts.disable_fuzzy = trimmed.len < 9;
+        opts.max_edit_distance = if (trimmed.len >= 14) 2 else if (trimmed.len >= 9) 1 else 0;
+        opts.max_vector_distance = 0.0;
+        opts.use_hash_embed = false;
+        opts.create_if_missing = false;
+        opts.record_alias = false;
+
+        var res = std.mem.zeroes(c.lattice_resolve_entity_result);
+        const rc = c.lattice_resolve_entity(read_tx.tx, &opts, &res);
+        if (rc != c.LATTICE_OK or !res.found) return null;
+
+        const node_id: u64 = @intCast(res.node_id);
+        const qid = self.node_to_qid.get(node_id) orelse return null;
+        const entry = self.qid_to_node.get(qid) orelse return null;
+        if (!entry.searchable or !std.mem.eql(u8, entry.label, "Entity")) return null;
+
+        const cname = (try readNodeString(allocator, read_tx.tx, node_id, "canonicalName")) orelse return null;
+        errdefer allocator.free(cname);
+        if (!entityDigitSignatureMatches(trimmed, cname)) {
+            allocator.free(cname);
+            return null;
+        }
+
+        const props_json = (try readNodeString(allocator, read_tx.tx, node_id, "propertiesJson")) orelse {
+            allocator.free(cname);
+            return null;
+        };
+        defer allocator.free(props_json);
+        if (!try entityPropsMatchExactScope(allocator, props_json, query)) {
+            allocator.free(cname);
+            return null;
+        }
+
+        return .{
+            .qid = try allocator.dupe(u8, qid),
+            .canonical_name = cname,
+            .confidence = res.confidence,
+        };
     }
 
     fn engineMetricsJson(context: *anyopaque, allocator: std.mem.Allocator) !?[]u8 {
@@ -3189,6 +3273,7 @@ pub const LatticeAdapter = struct {
         .vector_search = vectorSearch,
         .graph_ppr = personalizedPageRank,
         .detect_communities = detectCommunities,
+        .resolve_entity = resolveEntity,
         .engine_metrics_json = engineMetricsJson,
         .backing_allocator = backingAllocator,
         .fork_adapter = forkAdapter,
@@ -3409,6 +3494,106 @@ fn appendOrQueryToken(
     } else {
         try out.appendSlice(allocator, token);
     }
+}
+
+fn appendEscapedAndToken(allocator: std.mem.Allocator, out: *std.ArrayList(u8), token: []const u8) !void {
+    if (std.mem.eql(u8, token, "OR")) {
+        try out.appendSlice(allocator, "\\OR");
+    } else {
+        try out.appendSlice(allocator, token);
+    }
+}
+
+/// Builds a conjunctive LatticeDB full-text query requiring every normalized
+/// query term (or its regular plural) to appear in the document.
+fn buildNativeAndQuery(allocator: std.mem.Allocator, text: []const u8) ![:0]u8 {
+    const terms = try queryTerms(allocator, text);
+    defer freeTerms(allocator, terms);
+    if (terms.len == 0) return allocator.dupeZ(u8, "");
+    if (terms.len == 1) return buildNativeOrQuery(allocator, text);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    if (terms.len == 2) {
+        var p0_buf: [66]u8 = undefined;
+        var p1_buf: [66]u8 = undefined;
+        const p0_opt = if (storage.pluralizeSearchTerm(terms[0], &p0_buf)) |p|
+            (if (!std.mem.eql(u8, p, terms[0])) p else null)
+        else
+            null;
+        const p1_opt = if (storage.pluralizeSearchTerm(terms[1], &p1_buf)) |p|
+            (if (!std.mem.eql(u8, p, terms[1])) p else null)
+        else
+            null;
+
+        const v0 = [2]?[]const u8{ terms[0], p0_opt };
+        const v1 = [2]?[]const u8{ terms[1], p1_opt };
+        var branch_idx: usize = 0;
+        for (v0) |t0_maybe| {
+            const t0 = t0_maybe orelse continue;
+            for (v1) |t1_maybe| {
+                const t1 = t1_maybe orelse continue;
+                if (branch_idx > 0) try out.appendSlice(allocator, " OR ");
+                try appendEscapedAndToken(allocator, &out, t0);
+                try out.append(allocator, ' ');
+                try appendEscapedAndToken(allocator, &out, t1);
+                branch_idx += 1;
+            }
+        }
+        return out.toOwnedSliceSentinel(allocator, 0);
+    }
+
+    for (terms, 0..) |term, idx| {
+        if (idx > 0) try out.append(allocator, ' ');
+        try appendEscapedAndToken(allocator, &out, term);
+    }
+    return out.toOwnedSliceSentinel(allocator, 0);
+}
+
+fn entityDigitSignatureMatches(left: []const u8, right: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < left.len and !std.ascii.isDigit(left[i])) i += 1;
+        while (j < right.len and !std.ascii.isDigit(right[j])) j += 1;
+        if (i >= left.len and j >= right.len) return true;
+        if (i >= left.len or j >= right.len) return false;
+        const i_start = i;
+        while (i < left.len and std.ascii.isDigit(left[i])) i += 1;
+        const j_start = j;
+        while (j < right.len and std.ascii.isDigit(right[j])) j += 1;
+        if (!std.mem.eql(u8, left[i_start..i], right[j_start..j])) return false;
+    }
+}
+
+fn optionalJsonFieldMatches(object: std.json.ObjectMap, key: []const u8, expected: ?[]const u8) bool {
+    const actual: ?[]const u8 = if (jsonString(object.get(key))) |s| (if (s.len > 0) s else null) else null;
+    const exp: ?[]const u8 = if (expected) |s| (if (s.len > 0) s else null) else null;
+    if (actual == null and exp == null) return true;
+    if (actual == null or exp == null) return false;
+    return std.mem.eql(u8, actual.?, exp.?);
+}
+
+fn entityPropsMatchExactScope(
+    allocator: std.mem.Allocator,
+    properties_json: []const u8,
+    query: storage.EntityResolveQuery,
+) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, properties_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return false,
+    };
+    if (jsonBool(object.get("deleted")) == true) return false;
+    return optionalJsonFieldMatches(object, "tenantId", query.tenant_id) and
+        optionalJsonFieldMatches(object, "userId", query.user_id) and
+        optionalJsonFieldMatches(object, "agentId", query.agent_id) and
+        optionalJsonFieldMatches(object, "projectId", query.project_id);
 }
 
 fn removeScopedVectorQuiet(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8) !void {
@@ -6089,4 +6274,62 @@ test "lattice adapter 0.24.0 pre-filtered multi-tenant search, concurrent snapsh
         defer reopened.adapter().freeNode(allocator, got);
         try std.testing.expect(std.mem.indexOf(u8, got.properties_json, "classified vault payload") != null);
     }
+}
+
+test "LatticeDB 0.24.0 conjunctive match_all_terms FTS and scoped 4-tier resolveEntity" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("v024-and-entity.lattice");
+    defer store.deinit();
+
+    var lattice = try LatticeAdapter.open(allocator, store.path, .{ .io = std.testing.io });
+    defer lattice.deinit();
+    const adapter = lattice.adapter();
+
+    // 1. Conjunctive `match_all_terms = true` FTS handles hyphen/space + singular/plural while rejecting partial single-word distractors.
+    try testPut(adapter, "q_msg_mural", "Message", "{\"content\":\"Sunken Vault mural shows two Zenith-Suns carved in stone.\",\"projectId\":\"p1\"}");
+    try testPut(adapter, "q_msg_ledger", "Message", "{\"content\":\"Cipher ledger: each Zenith Sun rotates heading +30 degrees.\",\"projectId\":\"p1\"}");
+    try testPut(adapter, "q_msg_distractor", "Message", "{\"content\":\"Sunny afternoon walk under the bright sun.\",\"projectId\":\"p1\"}");
+
+    const conj_hits = try adapter.fullTextSearch(allocator, .{
+        .text = "Zenith-Sun",
+        .limit = 10,
+        .only_label = "Message",
+        .match_all_terms = true,
+        .scope_filter = .{ .name = "projectId", .value = "p1" },
+    });
+    defer freeTestHits(conj_hits);
+    try std.testing.expectEqual(@as(usize, 2), conj_hits.len);
+
+    // 2. Native `resolveEntity` merges hyphen/typo variants within exact scope, blocks digit mismatches, and honors tombstones.
+    try testPut(
+        adapter,
+        "q_ent_pg",
+        "Entity",
+        "{\"kind\":\"entity\",\"canonicalName\":\"PostgreSQL\",\"searchText\":\"PostgreSQL\",\"projectId\":\"p1\",\"deleted\":false}",
+    );
+    try testPut(
+        adapter,
+        "q_ent_v12",
+        "Entity",
+        "{\"kind\":\"entity\",\"canonicalName\":\"Sunken Vault 12\",\"searchText\":\"Sunken Vault 12\",\"projectId\":\"p1\",\"deleted\":false}",
+    );
+
+    const resolved_pg = (try adapter.resolveEntity(allocator, .{ .name = "Postgre-SQL", .project_id = "p1" })) orelse return error.TestUnexpectedResult;
+    defer adapter.freeEntityResolveResult(allocator, resolved_pg);
+    try std.testing.expectEqualStrings("q_ent_pg", resolved_pg.qid);
+
+    // Cross-project lookup must not leak across scopes.
+    try std.testing.expect((try adapter.resolveEntity(allocator, .{ .name = "Postgre-SQL", .project_id = "p2" })) == null);
+
+    // Mismatched numbers ("Sunken Vault 13" vs "Sunken Vault 12", edit distance 1) must NEVER merge!
+    try std.testing.expect((try adapter.resolveEntity(allocator, .{ .name = "Sunken Vault 13", .project_id = "p1" })) == null);
+
+    // Tombstoned entities must be invisible to `resolveEntity`.
+    try testPut(
+        adapter,
+        "q_ent_pg",
+        "Entity",
+        "{\"kind\":\"entity\",\"canonicalName\":\"PostgreSQL\",\"searchText\":\"PostgreSQL\",\"projectId\":\"p1\",\"deleted\":true}",
+    );
+    try std.testing.expect((try adapter.resolveEntity(allocator, .{ .name = "PostgreSQL", .project_id = "p1" })) == null);
 }

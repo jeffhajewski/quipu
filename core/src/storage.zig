@@ -39,6 +39,9 @@ pub const FullTextQuery = struct {
     only_label: ?[]const u8 = null,
     /// When true, exclude Assertion hits directly inside the search adapter.
     exclude_assertions: bool = false,
+    /// When true, require every normalized query term (or its regular plural)
+    /// to appear in the document (conjunctive `AND` semantics).
+    match_all_terms: bool = false,
     /// Optional indexed scope equality predicate (`projectId`, `userId`,
     /// `agentId`, or `tenantId`) pushed down into native Top-K evaluation.
     scope_filter: ?PropertyMatch = null,
@@ -333,6 +336,20 @@ pub const CommunityHit = struct {
     modularity: f64,
 };
 
+pub const EntityResolveQuery = struct {
+    name: []const u8,
+    tenant_id: ?[]const u8 = null,
+    user_id: ?[]const u8 = null,
+    agent_id: ?[]const u8 = null,
+    project_id: ?[]const u8 = null,
+};
+
+pub const EntityResolveResult = struct {
+    qid: []u8,
+    canonical_name: []u8,
+    confidence: f64,
+};
+
 pub const PprSeed = struct {
     qid: []const u8,
     weight: f64 = 1.0,
@@ -446,6 +463,7 @@ pub const Adapter = struct {
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
         graph_ppr: ?*const fn (*anyopaque, std.mem.Allocator, PprQuery) anyerror![]PprHit = null,
         detect_communities: ?*const fn (*anyopaque, std.mem.Allocator, CommunityQuery) anyerror![]CommunityHit = null,
+        resolve_entity: ?*const fn (*anyopaque, std.mem.Allocator, EntityResolveQuery) anyerror!?EntityResolveResult = null,
         engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
         backing_allocator: ?*const fn (*anyopaque) std.mem.Allocator = null,
         fork_adapter: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!Adapter = null,
@@ -564,6 +582,16 @@ pub const Adapter = struct {
     pub fn freeCommunityHits(_: Adapter, allocator: std.mem.Allocator, hits: []const CommunityHit) void {
         for (hits) |hit| allocator.free(hit.qid);
         allocator.free(hits);
+    }
+
+    pub fn resolveEntity(self: Adapter, allocator: std.mem.Allocator, query: EntityResolveQuery) !?EntityResolveResult {
+        const resolve_fn = self.vtable.resolve_entity orelse return null;
+        return resolve_fn(self.context, allocator, query);
+    }
+
+    pub fn freeEntityResolveResult(_: Adapter, allocator: std.mem.Allocator, res: EntityResolveResult) void {
+        allocator.free(res.qid);
+        allocator.free(res.canonical_name);
     }
 
     pub fn engineMetricsJson(self: Adapter, allocator: std.mem.Allocator) !?[]u8 {

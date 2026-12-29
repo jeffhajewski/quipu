@@ -18,7 +18,7 @@ const std = @import("std");
 const temporal = @import("temporal.zig");
 
 /// Recorded on every Assertion node and job result.
-pub const prompt_version = "quipu.extract.speaker-facts.v5";
+pub const prompt_version = "quipu.extract.speaker-facts.v6";
 
 /// Facts the authors state about themselves, with E1's quote grounding and
 /// the `eventDate` and `planned` fields. Up to v3 the prompt asked for every
@@ -41,8 +41,10 @@ const speaker_facts_task =
 /// The reply contract, shared by the first reading and the second.
 const reply_format =
     \\Return JSON: {"assertions": [{"text": "The user ...", "messageIndex": 0, "quote": "..."},
-    \\{"text": "a fact with relative time resolved to a calendar date", "statedText": "the fact before resolving relative time", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD", "eventStart": "YYYY-MM-DD", "eventEnd": "YYYY-MM-DD", "planned": false}]}.
+    \\{"text": "a fact with relative time resolved to a calendar date", "statedText": "the fact before resolving relative time", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD", "eventStart": "YYYY-MM-DD", "eventEnd": "YYYY-MM-DD", "planned": false}],
+    \\"entities": [{"name": "exact entity or symbol name", "type": "person|project|place|artifact|concept", "messageIndex": 0}]}.
     \\Message indices are zero-based. quote is copied character for character from that message: a short contiguous span that supports the fact. Do not add "..." or change its punctuation.
+    \\In "entities" (optional; omit or [] when none), list up to 12 salient named entities, places, projects, tools, artifacts, or compound symbols mentioned in the messages, copying "name" (3..60 chars) verbatim from that message.
     \\Resolve relative temporal expressions in text ("yesterday", "tomorrow", "last week", "two weeks ago", holidays, or non-English equivalents) into explicit calendar dates using conversationTime so each fact stays self-contained on any future date; for vague unplaceable times ("recently", "a while ago"), append "(said on YYYY-MM-DD)" and omit eventDate/eventStart/eventEnd. When text rewrites a relative time, include statedText with the un-resolved phrasing so lexical search still matches how it was said.
     \\eventDate is YYYY-MM-DD when a specific calendar day is known, or YYYY-MM when only the month is known. For multi-day periods or approximate spans ("last weekend", "last week", "two weeks ago", "for the past two weeks"), provide eventStart and eventEnd as inclusive YYYY-MM-DD bounds (omit eventDate unless a single day or month also applies). Omit temporal fields when no time is stated; never guess. Set "planned": true for future plans or events scheduled after conversationTime.
     \\Return {"assertions": []} when there are none.
@@ -291,15 +293,26 @@ pub const Counts = struct {
     }
 };
 
+pub const GroundedEntity = struct {
+    /// Span of the source message naming the entity (`3..60` bytes).
+    name: []const u8,
+    /// Normalized category (`person`, `project`, `place`, `artifact`, `concept`, `organization`, `tool`).
+    entity_type: []const u8,
+    /// Index into `messages` where `name` occurs.
+    message_index: usize,
+};
+
 pub const Grounding = struct {
     claims: []Claim,
     counts: Counts,
+    entities: []GroundedEntity = &.{},
     /// Rewritten texts and derived dates that claims borrow.
     owned: [][]u8 = &.{},
 
     pub fn deinit(self: Grounding, allocator: std.mem.Allocator) void {
         for (self.owned) |string| allocator.free(string);
         allocator.free(self.owned);
+        if (self.entities.len > 0) allocator.free(self.entities);
         allocator.free(self.claims);
     }
 };
@@ -447,12 +460,69 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
         if (span != null) counts.eventSpans += 1;
         if (planned) counts.planned += 1;
     }
+    var grounded_entities = std.ArrayList(GroundedEntity).empty;
+    errdefer grounded_entities.deinit(allocator);
+    if (payload == .object) {
+        if (payload.object.get("entities")) |ent_val| {
+            if (ent_val == .array) {
+                for (ent_val.array.items) |ent_item| {
+                    if (grounded_entities.items.len >= 24) break;
+                    const ent_obj = switch (ent_item) {
+                        .object => |o| o,
+                        else => continue,
+                    };
+                    const raw_name = nonBlankString(ent_obj.get("name")) orelse continue;
+                    const wanted_name = trimQuote(raw_name);
+                    if (wanted_name.len < 3 or wanted_name.len > 60) continue;
+                    const cited_idx = if (citedIndex(ent_obj.get("messageIndex"), messages.len)) |idx|
+                        if (findQuote(messages[idx].content, wanted_name) != null) idx else null
+                    else
+                        null;
+                    const ent_msg_idx = cited_idx orelse switch (uniqueMessageContaining(messages, wanted_name)) {
+                        .unique => |idx| idx,
+                        .none, .ambiguous => continue,
+                    };
+                    const matched_span = findQuote(messages[ent_msg_idx].content, wanted_name) orelse continue;
+                    if (matched_span.len < 3 or matched_span.len > 60) continue;
+                    const ent_type = normalizeGroundedEntityType(nonBlankString(ent_obj.get("type")));
+                    var dup_ent = false;
+                    for (grounded_entities.items) |existing_ent| {
+                        if (existing_ent.message_index == ent_msg_idx and std.ascii.eqlIgnoreCase(existing_ent.name, matched_span)) {
+                            dup_ent = true;
+                            break;
+                        }
+                    }
+                    if (!dup_ent) {
+                        try grounded_entities.append(allocator, .{
+                            .name = matched_span,
+                            .entity_type = ent_type,
+                            .message_index = ent_msg_idx,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    const entities_slice = try grounded_entities.toOwnedSlice(allocator);
+    errdefer if (entities_slice.len > 0) allocator.free(entities_slice);
     const owned_slice = try owned.toOwnedSlice(allocator);
     errdefer {
         for (owned_slice) |string| allocator.free(string);
         allocator.free(owned_slice);
     }
-    return .{ .claims = try claims.toOwnedSlice(allocator), .counts = counts, .owned = owned_slice };
+    return .{ .claims = try claims.toOwnedSlice(allocator), .counts = counts, .entities = entities_slice, .owned = owned_slice };
+}
+
+fn normalizeGroundedEntityType(raw: ?[]const u8) []const u8 {
+    const val = std.mem.trim(u8, raw orelse return "concept", " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(val, "person")) return "person";
+    if (std.ascii.eqlIgnoreCase(val, "project")) return "project";
+    if (std.ascii.eqlIgnoreCase(val, "place")) return "place";
+    if (std.ascii.eqlIgnoreCase(val, "artifact")) return "artifact";
+    if (std.ascii.eqlIgnoreCase(val, "organization")) return "organization";
+    if (std.ascii.eqlIgnoreCase(val, "tool")) return "tool";
+    return "concept";
 }
 
 const ExplicitSpan = union(enum) {
@@ -951,4 +1021,27 @@ test "quote chunk range covers every chunk the quote overlaps" {
     try testing.expectEqual(@as(usize, 1), spanning.first);
     try testing.expectEqual(@as(usize, 2), spanning.last);
     try testing.expect(quoteChunkRange(content, "zzz", &ends) == null);
+}
+
+test "v6 grounded entities accept message spans, repair unique indices, and drop hallucinated names" {
+    var result = try groundReply(
+        \\{"assertions":[
+        \\{"text":"The user adopted a cat named Miso.","messageIndex":0,"quote":"I adopted a cat named Miso"}
+        \\],"entities":[
+        \\{"name":"miso","type":"person","messageIndex":0},
+        \\{"name":"the soup","type":"artifact","messageIndex":0},
+        \\{"name":"Hallucinated Entity","type":"project","messageIndex":0},
+        \\{"name":"Miso","type":"person","messageIndex":9}
+        \\]}
+    );
+    defer result.parsed.deinit();
+    defer result.grounding.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), result.grounding.entities.len);
+    try testing.expectEqualStrings("Miso", result.grounding.entities[0].name);
+    try testing.expectEqualStrings("person", result.grounding.entities[0].entity_type);
+    try testing.expectEqual(@as(usize, 0), result.grounding.entities[0].message_index);
+    // "the soup" is uniquely in message 2, so wrong messageIndex 0 is repaired cleanly.
+    try testing.expectEqualStrings("the soup", result.grounding.entities[1].name);
+    try testing.expectEqualStrings("artifact", result.grounding.entities[1].entity_type);
+    try testing.expectEqual(@as(usize, 2), result.grounding.entities[1].message_index);
 }

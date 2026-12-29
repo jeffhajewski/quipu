@@ -544,6 +544,19 @@ pub const InMemoryAdapter = struct {
                 frequencies.shrinkRetainingCapacity(start);
                 continue;
             }
+            if (query.match_all_terms) {
+                var has_all = true;
+                for (row) |count| {
+                    if (count == 0) {
+                        has_all = false;
+                        break;
+                    }
+                }
+                if (!has_all) {
+                    frequencies.shrinkRetainingCapacity(start);
+                    continue;
+                }
+            }
             for (row, 0..) |count, term_index| {
                 if (count > 0) document_frequency[term_index] += 1;
             }
