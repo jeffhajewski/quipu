@@ -72,6 +72,7 @@ const RuntimeConfig = struct {
     consolidate: ?[]const u8 = null,
     /// `--cognition-mode auto|llm-only|deterministic`.
     cognition_mode: ?[]const u8 = null,
+    workspace_root: ?[]const u8 = null,
     worker_interval_ms: ?u32 = null,
     reranker_url: ?[]const u8 = null,
     reranker_model: ?[]const u8 = null,
@@ -91,6 +92,7 @@ const FileConfig = struct {
     background: ?[]const u8 = null,
     consolidate: ?[]const u8 = null,
     cognition_mode: ?[]const u8 = null,
+    workspace_root: ?[]const u8 = null,
     worker_interval_ms: ?u32 = null,
     llm_provider: ?[]const u8 = null,
     llm_url: ?[]const u8 = null,
@@ -228,6 +230,12 @@ const ConsolidateCliArgs = struct {
     scope: ScopeCliArgs = .{},
 };
 
+const SyncCliArgs = struct {
+    workspace_root: ?[]const u8 = null,
+    index_codebase: bool = false,
+    scope: ScopeCliArgs = .{},
+};
+
 const ParsedCli = struct {
     config: RuntimeConfig = .{},
     command_args: []const [:0]const u8 = &.{},
@@ -257,6 +265,10 @@ pub fn main(init: std.process.Init) !void {
         try printStartupError(init.io, msg);
         std.process.exit(1);
     };
+
+    if (config.workspace_root == null) {
+        config.workspace_root = init.environ_map.get("QUIPU_WORKSPACE_ROOT") orelse file_config.workspace_root;
+    }
 
     if (config.db_path == null and build_options.enable_lattice) {
         config.db_path = init.environ_map.get("QUIPU_DB_PATH") orelse file_config.db_path;
@@ -342,7 +354,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (socket_path) |sp| {
         if (commandCanProxyViaDaemon(cmd_args) and daemon.isDaemonAlive(allocator, init.io, sp)) {
-            const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, sp) catch |err| {
+            const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, config.workspace_root, sp) catch |err| {
                 if (err == error.CliCommandFailed) std.process.exit(1);
                 return err;
             };
@@ -382,7 +394,7 @@ pub fn main(init: std.process.Init) !void {
             }
             if (err == error.DatabaseLocked and socket_path != null and commandCanProxyViaDaemon(cmd_args)) {
                 if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
-                    const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, socket_path.?) catch |proxy_err| {
+                    const proxied = tryRunViaDaemon(init.io, allocator, cmd_args, config.workspace_root, socket_path.?) catch |proxy_err| {
                         if (proxy_err == error.CliCommandFailed) std.process.exit(1);
                         return proxy_err;
                     };
@@ -445,7 +457,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--encryption-key KEY] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|local|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL|local] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--workspace-root DIR] [--encryption-key KEY] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|local|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL|local] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | sync [--workspace-root DIR] [--index-codebase] [--project ID] | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -507,6 +519,8 @@ fn parseCliArgs(
             config.http_listen = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--config")) {
             config.config_path = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--workspace-root")) {
+            config.workspace_root = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--llm-provider")) {
             config.llm_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--llm-url") or std.mem.eql(u8, arg, "--llm-base-url")) {
@@ -715,6 +729,7 @@ fn parseFileConfig(
             if (std.mem.eql(u8, key, "background")) config.background = value.?;
             if (std.mem.eql(u8, key, "consolidate")) config.consolidate = value.?;
             if (std.mem.eql(u8, key, "cognition_mode") or std.mem.eql(u8, key, "cognitionMode")) config.cognition_mode = value.?;
+            if (std.mem.eql(u8, key, "workspace_root") or std.mem.eql(u8, key, "workspaceRoot")) config.workspace_root = value.?;
             if (std.mem.eql(u8, key, "worker_interval_ms") or std.mem.eql(u8, key, "workerIntervalMs")) {
                 const parsed = std.fmt.parseInt(u32, value.?, 10) catch null;
                 if (parsed) |ms| if (ms > 0) {
@@ -955,6 +970,9 @@ fn runtimeOptionsFromConfig(
                 environ_map.get("QUIPU_COGNITION_MODE") orelse
                 file_config.cognition_mode,
         ) orelse .auto,
+        .workspace_root = config.workspace_root orelse
+            environ_map.get("QUIPU_WORKSPACE_ROOT") orelse
+            file_config.workspace_root,
     };
 }
 
@@ -1941,6 +1959,15 @@ fn runCommand(
         return;
     }
 
+    if (std.mem.eql(u8, command, "sync")) {
+        const request = buildSyncRequest(allocator, sub_args, runtime.options.workspace_root) catch {
+            return printCliError(stdout, allocator, "invalid sync arguments; usage: quipu sync [--workspace-root DIR] [--index-codebase] [--project ID]");
+        };
+        defer allocator.free(request);
+        try dispatchAndPrint(stdout, allocator, runtime, request);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "compile-core")) {
         const parsed = parseConsolidateArgs(sub_args) catch {
             return printCliError(stdout, allocator, "invalid compile-core arguments");
@@ -2050,6 +2077,7 @@ fn commandCanProxyViaDaemon(cmd_args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "forget") or
         std.mem.eql(u8, command, "feedback") or
         std.mem.eql(u8, command, "consolidate") or
+        std.mem.eql(u8, command, "sync") or
         std.mem.eql(u8, command, "compile-core");
 }
 
@@ -2057,6 +2085,7 @@ fn tryRunViaDaemon(
     io: std.Io,
     allocator: std.mem.Allocator,
     cmd_args: []const [:0]const u8,
+    default_workspace_root: ?[]const u8,
     socket_path: []const u8,
 ) !bool {
     if (cmd_args.len == 0) return false;
@@ -2147,6 +2176,16 @@ fn tryRunViaDaemon(
     if (std.mem.eql(u8, command, "feedback")) {
         const request = buildFeedbackRequest(allocator, sub_args) catch {
             return printCliError(stdout, allocator, "invalid feedback arguments");
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
+    if (std.mem.eql(u8, command, "sync")) {
+        const request = buildSyncRequest(allocator, sub_args, default_workspace_root) catch {
+            return printCliError(stdout, allocator, "invalid sync arguments; usage: quipu sync [--workspace-root DIR] [--index-codebase] [--project ID]");
         };
         defer allocator.free(request);
         const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
@@ -2287,6 +2326,7 @@ fn commandUsesDefaultDb(cmd_args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "serve-stdio") or
         std.mem.eql(u8, command, "stop") or
         std.mem.eql(u8, command, "reindex") or
+        std.mem.eql(u8, command, "sync") or
         std.mem.eql(u8, command, "status") or
         std.mem.eql(u8, command, "health") or
         std.mem.eql(u8, command, "rpc-stdin") or
@@ -2762,6 +2802,42 @@ fn buildConsolidateRequest(allocator: std.mem.Allocator, args: []const [:0]const
             .limit = parsed.limit,
         },
     });
+}
+
+fn buildSyncRequest(
+    allocator: std.mem.Allocator,
+    args: []const [:0]const u8,
+    default_workspace_root: ?[]const u8,
+) ![]u8 {
+    const parsed = try parseSyncArgs(args);
+    return stringifyAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .id = "cli_sync",
+        .method = "memory.world.sync",
+        .params = .{
+            .scope = parsed.scope.json(),
+            .workspaceRoot = parsed.workspace_root orelse default_workspace_root,
+            .indexDirectory = parsed.index_codebase,
+        },
+    });
+}
+
+fn parseSyncArgs(args: []const [:0]const u8) !SyncCliArgs {
+    var parsed = SyncCliArgs{};
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--workspace-root")) {
+            parsed.workspace_root = try nextArg(args, &index);
+        } else if (std.mem.eql(u8, arg, "--index-codebase") or std.mem.eql(u8, arg, "--index-directory")) {
+            parsed.index_codebase = true;
+        } else if (try parseScopeArg(arg, args, &index, &parsed.scope)) {
+            continue;
+        } else {
+            return error.InvalidArgs;
+        }
+    }
+    return parsed;
 }
 
 fn parseRememberArgs(args: []const [:0]const u8) !RememberCliArgs {
@@ -3364,4 +3440,28 @@ test "LatticeDB 0.24.0 local GGUF embedding, local reranker, and encryption key 
         try std.testing.expectEqual(providers.ProviderKind.callback, reranker_ep.kind);
         try std.testing.expectEqualStrings("bge-reranker", reranker_ep.model.?);
     }
+}
+
+test "CLI sync subcommand and --workspace-root flag build memory.world.sync JSON-RPC request" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var err_msg: ?[]const u8 = null;
+    const cli = try parseCliArgs(
+        arena,
+        &.{ "quipu", "sync", "--workspace-root", "/tmp/my-repo", "--index-codebase", "--project", "repo:demo" },
+        &err_msg,
+    );
+    try std.testing.expectEqualStrings("/tmp/my-repo", cli.config.workspace_root.?);
+    try std.testing.expectEqualStrings("sync", cli.command_args[0]);
+    try std.testing.expect(commandCanProxyViaDaemon(cli.command_args));
+    try std.testing.expect(commandUsesDefaultDb(cli.command_args));
+
+    const sync_req = try buildSyncRequest(std.testing.allocator, cli.command_args[1..], cli.config.workspace_root);
+    defer std.testing.allocator.free(sync_req);
+    try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"method\":\"memory.world.sync\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"workspaceRoot\":\"/tmp/my-repo\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"indexDirectory\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"projectId\":\"repo:demo\"") != null);
 }

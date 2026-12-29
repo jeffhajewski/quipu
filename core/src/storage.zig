@@ -456,6 +456,298 @@ pub const BranchMergeStats = struct {
     edges_deleted: usize = 0,
 };
 
+pub const DirectoryIndexOptions = struct {
+    max_file_bytes: usize = 0,
+    chunk_max_chars: usize = 0,
+    embed_model: ?[]const u8 = null,
+    hash_embed_dims: u16 = 0,
+    disable_prune_deleted: bool = false,
+    disable_gitignore: bool = false,
+    use_hash_embed: bool = false,
+    use_local_embed: bool = false,
+};
+
+pub const DirectoryIndexStats = struct {
+    files_scanned: u64 = 0,
+    files_added: u64 = 0,
+    files_updated: u64 = 0,
+    files_unchanged: u64 = 0,
+    files_deleted: u64 = 0,
+    files_skipped: u64 = 0,
+    sections_created: u64 = 0,
+    symbols_created: u64 = 0,
+    links_created: u64 = 0,
+    embeddings_computed: u64 = 0,
+    duration_ns: u64 = 0,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("filesScanned");
+        try jw.write(self.files_scanned);
+        try jw.objectField("filesAdded");
+        try jw.write(self.files_added);
+        try jw.objectField("filesUpdated");
+        try jw.write(self.files_updated);
+        try jw.objectField("filesUnchanged");
+        try jw.write(self.files_unchanged);
+        try jw.objectField("filesDeleted");
+        try jw.write(self.files_deleted);
+        try jw.objectField("filesSkipped");
+        try jw.write(self.files_skipped);
+        try jw.objectField("sectionsCreated");
+        try jw.write(self.sections_created);
+        try jw.objectField("symbolsCreated");
+        try jw.write(self.symbols_created);
+        try jw.objectField("linksCreated");
+        try jw.write(self.links_created);
+        try jw.objectField("embeddingsComputed");
+        try jw.write(self.embeddings_computed);
+        try jw.objectField("durationNs");
+        try jw.write(self.duration_ns);
+        try jw.endObject();
+    }
+};
+
+pub const lpr1_magic: u32 = 0x4C505231;
+pub const lpr1_version: u32 = 1;
+
+pub const CypherParamValue = union(enum) {
+    null,
+    bool: bool,
+    int: i64,
+    float: f64,
+    string: []const u8,
+};
+
+pub const CypherParam = struct {
+    /// Parameter name without `$` prefix.
+    name: []const u8,
+    value: CypherParamValue,
+};
+
+pub const CypherMapEntry = struct {
+    key: []u8,
+    value: CypherValue,
+};
+
+pub const CypherValue = union(enum) {
+    null,
+    bool: bool,
+    int: i64,
+    float: f64,
+    string: []u8,
+    bytes: []u8,
+    vector: []f32,
+    list: []CypherValue,
+    map: []CypherMapEntry,
+
+    pub fn deinit(self: CypherValue, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .null, .bool, .int, .float => {},
+            .string => |s| allocator.free(s),
+            .bytes => |b| allocator.free(b),
+            .vector => |v| allocator.free(v),
+            .list => |items| {
+                for (items) |item| item.deinit(allocator);
+                allocator.free(items);
+            },
+            .map => |entries| {
+                for (entries) |entry| {
+                    allocator.free(entry.key);
+                    entry.value.deinit(allocator);
+                }
+                allocator.free(entries);
+            },
+        }
+    }
+};
+
+pub const CypherResult = struct {
+    columns: [][]u8 = &.{},
+    rows: [][]CypherValue = &.{},
+
+    pub fn deinit(self: CypherResult, allocator: std.mem.Allocator) void {
+        for (self.columns) |col| allocator.free(col);
+        if (self.columns.len > 0) allocator.free(self.columns);
+        for (self.rows) |row| {
+            for (row) |cell| cell.deinit(allocator);
+            allocator.free(row);
+        }
+        if (self.rows.len > 0) allocator.free(self.rows);
+    }
+
+    pub fn columnIndex(self: CypherResult, name: []const u8) ?usize {
+        for (self.columns, 0..) |col, idx| {
+            if (std.mem.eql(u8, col, name)) return idx;
+        }
+        return null;
+    }
+};
+
+/// Decodes a LatticeDB LPR1 packed binary query result buffer into an owned
+/// `CypherResult`.
+pub fn decodeLpr1PackedResult(allocator: std.mem.Allocator, data: []const u8) !CypherResult {
+    if (data.len < 16) return error.InvalidPackedResult;
+    const magic = std.mem.readInt(u32, data[0..4], .little);
+    if (magic != lpr1_magic) return error.InvalidPackedResult;
+    const version = std.mem.readInt(u32, data[4..8], .little);
+    if (version != lpr1_version) return error.InvalidPackedResult;
+    const col_count: usize = std.mem.readInt(u32, data[8..12], .little);
+    const row_count: usize = std.mem.readInt(u32, data[12..16], .little);
+
+    var cursor: usize = 16;
+
+    const columns: [][]u8 = if (col_count > 0) try allocator.alloc([]u8, col_count) else &.{};
+    var cols_built: usize = 0;
+    errdefer {
+        for (columns[0..cols_built]) |col| allocator.free(col);
+        if (columns.len > 0) allocator.free(columns);
+    }
+    while (cols_built < col_count) : (cols_built += 1) {
+        if (cursor + 4 > data.len) return error.InvalidPackedResult;
+        const name_len: usize = std.mem.readInt(u32, data[cursor..][0..4], .little);
+        cursor += 4;
+        if (cursor + name_len > data.len) return error.InvalidPackedResult;
+        columns[cols_built] = try allocator.dupe(u8, data[cursor .. cursor + name_len]);
+        cursor += name_len;
+    }
+
+    const rows: [][]CypherValue = if (row_count > 0) try allocator.alloc([]CypherValue, row_count) else &.{};
+    var rows_built: usize = 0;
+    errdefer {
+        for (rows[0..rows_built]) |row| {
+            for (row) |cell| cell.deinit(allocator);
+            if (row.len > 0) allocator.free(row);
+        }
+        if (rows.len > 0) allocator.free(rows);
+    }
+
+    while (rows_built < row_count) : (rows_built += 1) {
+        const row: []CypherValue = if (col_count > 0) try allocator.alloc(CypherValue, col_count) else &.{};
+        var cells_built: usize = 0;
+        errdefer {
+            for (row[0..cells_built]) |cell| cell.deinit(allocator);
+            if (row.len > 0) allocator.free(row);
+        }
+        while (cells_built < col_count) : (cells_built += 1) {
+            row[cells_built] = try decodeLpr1Value(allocator, data, &cursor, 0);
+        }
+        rows[rows_built] = row;
+    }
+
+    if (cursor != data.len) return error.InvalidPackedResult;
+    return .{
+        .columns = columns,
+        .rows = rows,
+    };
+}
+
+fn decodeLpr1Value(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    cursor: *usize,
+    depth: usize,
+) !CypherValue {
+    if (depth > 32 or cursor.* >= data.len) return error.InvalidPackedResult;
+    const tag = data[cursor.*];
+    cursor.* += 1;
+    switch (tag) {
+        0 => return .null,
+        1 => {
+            if (cursor.* + 1 > data.len) return error.InvalidPackedResult;
+            const b = data[cursor.*] != 0;
+            cursor.* += 1;
+            return .{ .bool = b };
+        },
+        2 => {
+            if (cursor.* + 8 > data.len) return error.InvalidPackedResult;
+            const iv = std.mem.readInt(i64, data[cursor.*..][0..8], .little);
+            cursor.* += 8;
+            return .{ .int = iv };
+        },
+        3 => {
+            if (cursor.* + 8 > data.len) return error.InvalidPackedResult;
+            const bits = std.mem.readInt(u64, data[cursor.*..][0..8], .little);
+            cursor.* += 8;
+            return .{ .float = @bitCast(bits) };
+        },
+        4 => {
+            if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+            const slen: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+            cursor.* += 4;
+            if (cursor.* + slen > data.len) return error.InvalidPackedResult;
+            const s = try allocator.dupe(u8, data[cursor.* .. cursor.* + slen]);
+            cursor.* += slen;
+            return .{ .string = s };
+        },
+        5 => {
+            if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+            const blen: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+            cursor.* += 4;
+            if (cursor.* + blen > data.len) return error.InvalidPackedResult;
+            const b = try allocator.dupe(u8, data[cursor.* .. cursor.* + blen]);
+            cursor.* += blen;
+            return .{ .bytes = b };
+        },
+        6 => {
+            if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+            const dims: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+            cursor.* += 4;
+            const byte_len = std.math.mul(usize, dims, 4) catch return error.InvalidPackedResult;
+            if (cursor.* + byte_len > data.len) return error.InvalidPackedResult;
+            const vec = try allocator.alloc(f32, dims);
+            for (vec, 0..) |*slot, i| {
+                const bits = std.mem.readInt(u32, data[cursor.* + i * 4 ..][0..4], .little);
+                slot.* = @bitCast(bits);
+            }
+            cursor.* += byte_len;
+            return .{ .vector = vec };
+        },
+        7 => {
+            if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+            const count: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+            cursor.* += 4;
+            const items = try allocator.alloc(CypherValue, count);
+            var built: usize = 0;
+            errdefer {
+                for (items[0..built]) |item| item.deinit(allocator);
+                allocator.free(items);
+            }
+            while (built < count) : (built += 1) {
+                items[built] = try decodeLpr1Value(allocator, data, cursor, depth + 1);
+            }
+            return .{ .list = items };
+        },
+        8 => {
+            if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+            const count: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+            cursor.* += 4;
+            const entries = try allocator.alloc(CypherMapEntry, count);
+            var built: usize = 0;
+            errdefer {
+                for (entries[0..built]) |entry| {
+                    allocator.free(entry.key);
+                    entry.value.deinit(allocator);
+                }
+                allocator.free(entries);
+            }
+            while (built < count) : (built += 1) {
+                if (cursor.* + 4 > data.len) return error.InvalidPackedResult;
+                const klen: usize = std.mem.readInt(u32, data[cursor.*..][0..4], .little);
+                cursor.* += 4;
+                if (cursor.* + klen > data.len) return error.InvalidPackedResult;
+                const key = try allocator.dupe(u8, data[cursor.* .. cursor.* + klen]);
+                cursor.* += klen;
+                errdefer allocator.free(key);
+                const val = try decodeLpr1Value(allocator, data, cursor, depth + 1);
+                entries[built] = .{ .key = key, .value = val };
+            }
+            return .{ .map = entries };
+        },
+        else => return error.InvalidPackedResult,
+    }
+}
+
 pub const Adapter = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -477,6 +769,8 @@ pub const Adapter = struct {
         retrieve_graph_context: ?*const fn (*anyopaque, std.mem.Allocator, GraphContextQuery) anyerror![]PprHit = null,
         detect_communities: ?*const fn (*anyopaque, std.mem.Allocator, CommunityQuery) anyerror![]CommunityHit = null,
         resolve_entity: ?*const fn (*anyopaque, std.mem.Allocator, EntityResolveQuery) anyerror!?EntityResolveResult = null,
+        index_directory: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, DirectoryIndexOptions) anyerror!DirectoryIndexStats = null,
+        query_cypher: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const CypherParam) anyerror!CypherResult = null,
         engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
         backing_allocator: ?*const fn (*anyopaque) std.mem.Allocator = null,
         fork_adapter: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!Adapter = null,
@@ -610,6 +904,16 @@ pub const Adapter = struct {
     pub fn freeEntityResolveResult(_: Adapter, allocator: std.mem.Allocator, res: EntityResolveResult) void {
         allocator.free(res.qid);
         allocator.free(res.canonical_name);
+    }
+
+    pub fn indexDirectory(self: Adapter, allocator: std.mem.Allocator, dir_path: []const u8, opts: DirectoryIndexOptions) !DirectoryIndexStats {
+        const index_fn = self.vtable.index_directory orelse return error.Unsupported;
+        return index_fn(self.context, allocator, dir_path, opts);
+    }
+
+    pub fn queryCypher(self: Adapter, allocator: std.mem.Allocator, cypher: []const u8, params: []const CypherParam) !CypherResult {
+        const cypher_fn = self.vtable.query_cypher orelse return error.Unsupported;
+        return cypher_fn(self.context, allocator, cypher, params);
     }
 
     pub fn engineMetricsJson(self: Adapter, allocator: std.mem.Allocator) !?[]u8 {

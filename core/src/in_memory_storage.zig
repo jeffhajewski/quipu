@@ -893,7 +893,7 @@ pub const InMemoryAdapter = struct {
 
         const state = try readOptionalString(allocator, node.properties_json, "state");
         defer if (state) |value| allocator.free(value);
-        if (state == null or (!std.mem.eql(u8, state.?, "current") and !std.mem.eql(u8, state.?, "superseded") and !std.mem.eql(u8, state.?, "historical"))) {
+        if (state == null or (!std.mem.eql(u8, state.?, "current") and !std.mem.eql(u8, state.?, "superseded") and !std.mem.eql(u8, state.?, "historical") and !std.mem.eql(u8, state.?, "suspect"))) {
             try appendIssue(allocator, issues, "invalid_derived_state", "active derived node has invalid state", node.qid);
         }
 

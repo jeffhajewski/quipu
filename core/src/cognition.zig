@@ -47,6 +47,34 @@ pub const CognitionMode = enum {
     }
 };
 
+pub const ThinkingMode = enum {
+    auto,
+    convergent,
+    continuation,
+    expansive,
+    aggregative,
+
+    pub fn parse(raw: ?[]const u8) ?ThinkingMode {
+        const text = raw orelse return .auto;
+        if (std.mem.eql(u8, text, "auto")) return .auto;
+        if (std.mem.eql(u8, text, "convergent")) return .convergent;
+        if (std.mem.eql(u8, text, "continuation")) return .continuation;
+        if (std.mem.eql(u8, text, "expansive")) return .expansive;
+        if (std.mem.eql(u8, text, "aggregative")) return .aggregative;
+        return null;
+    }
+
+    pub fn asString(self: ThinkingMode) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .convergent => "convergent",
+            .continuation => "continuation",
+            .expansive => "expansive",
+            .aggregative => "aggregative",
+        };
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Privacy & Raw Trajectory Input Types
 

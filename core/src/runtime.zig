@@ -1,4 +1,5 @@
 const std = @import("std");
+const aggregation = @import("aggregation.zig");
 const answer_synthesis = @import("answer_synthesis.zig");
 const build_options = @import("build_options");
 const cognition = @import("cognition.zig");
@@ -19,6 +20,7 @@ const schema = @import("schema.zig");
 const storage = @import("storage.zig");
 const streams = @import("streams.zig");
 const temporal = @import("temporal.zig");
+const world_drift = @import("world_drift.zig");
 
 const ObjectMap = std.json.ObjectMap;
 const Value = std.json.Value;
@@ -193,6 +195,12 @@ const MessageResult = struct {
     utility_score: f64 = 0.0,
     /// True when harmfulCount > 0 and harmfulCount > helpfulCount. Not serialized.
     harmful_feedback: bool = false,
+    /// World-state drift / branch provenance down-weight multiplier. Not serialized.
+    drift_score_multiplier: f32 = 1.0,
+    /// True when `state == "suspect"` or branch/file SHA drift was detected. Not serialized.
+    suspect_drift: bool = false,
+    /// Optional rendered prompt tag for suspect or unmerged feature-branch items. Not serialized.
+    drift_prefix: ?[]u8 = null,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -318,6 +326,7 @@ const RetrievalTrace = struct {
     scoreBreakdowns: []const ScoreBreakdown = &.{},
     scoringDetails: []const ScoringDetail = &.{},
     droppedItemReasons: []const DroppedItemReason = &.{},
+    warnings: []const []const u8 = &.{},
     /// Present only when a reranker is configured.
     rerank: ?RerankTrace = null,
     /// Present only when `options.factKeys` is true.
@@ -654,12 +663,7 @@ pub const CognitionRunResult = struct {
     retiredCount: usize = 0,
 };
 
-const ThinkingMode = enum {
-    auto,
-    convergent,
-    continuation,
-    expansive,
-};
+const ThinkingMode = cognition.ThinkingMode;
 
 const BranchStatus = enum {
     active,
@@ -712,6 +716,9 @@ pub const RuntimeOptions = struct {
     /// deterministic heuristics offline; `.llm_only` strictly disables all
     /// deterministic heuristics; `.deterministic` runs only offline heuristics.
     cognition_mode: cognition.CognitionMode = .auto,
+    /// Optional workspace directory root for artifact provenance SHA-256
+    /// anchoring, `.git/HEAD` branch tracking, and world-state drift hygiene.
+    workspace_root: ?[]const u8 = null,
 };
 
 /// Called from a worker thread when the last provider call of a background
@@ -786,6 +793,7 @@ pub const Runtime = struct {
     branch_id_prefix: ?[]u8 = null,
     next_branch_num: u64 = 1,
     branches: std.ArrayListUnmanaged(*BranchRecord) = .empty,
+    active_rpc_workspace_root: ?[]const u8 = null,
 
     pub fn init(store: storage.Adapter, health: protocol.Health) Runtime {
         return .{ .store = store, .health = health };
@@ -825,6 +833,53 @@ pub const Runtime = struct {
     fn nowMs(self: *const Runtime) i64 {
         const io = self.options.io orelse return 0;
         return std.Io.Timestamp.now(io, .real).toMilliseconds();
+    }
+
+    fn effectiveWorkspaceRoot(self: *const Runtime) ?[]const u8 {
+        if (self.active_rpc_workspace_root) |wr| {
+            const trimmed = std.mem.trim(u8, wr, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+        if (self.options.workspace_root) |wr| {
+            const trimmed = std.mem.trim(u8, wr, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+        return null;
+    }
+
+    fn putNodeWithArtifactAnchors(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        qid: []const u8,
+        label: []const u8,
+        properties_json: []const u8,
+        evidence_qids: []const []const u8,
+    ) !void {
+        const ws_root = self.effectiveWorkspaceRoot();
+        if (ws_root != null and self.options.io != null and world_drift.isArtifactAnchoredLabel(label)) {
+            var extra_buf = std.ArrayList(u8).empty;
+            defer extra_buf.deinit(allocator);
+            for (evidence_qids) |ev_qid| {
+                if (self.store.getNode(allocator, ev_qid) catch null) |ev_node| {
+                    defer self.store.freeNode(allocator, ev_node);
+                    if (extra_buf.items.len > 0) try extra_buf.append(allocator, '\n');
+                    try extra_buf.appendSlice(allocator, ev_node.properties_json);
+                }
+            }
+            if (try world_drift.attachAnchorsToPropertiesJson(
+                allocator,
+                self.options.io,
+                ws_root,
+                label,
+                properties_json,
+                if (extra_buf.items.len > 0) extra_buf.items else null,
+            )) |anchored_props| {
+                defer allocator.free(anchored_props);
+                try self.store.putNode(.{ .qid = qid, .label = label, .properties_json = anchored_props });
+                return;
+            }
+        }
+        try self.store.putNode(.{ .qid = qid, .label = label, .properties_json = properties_json });
     }
 
     /// Whether `startBackgroundWork` can do anything: the host asked for it,
@@ -1126,11 +1181,20 @@ pub const Runtime = struct {
             }
         }
 
+        const prev_ws_root = self.active_rpc_workspace_root;
+        if (optionalStringField(params, "workspaceRoot")) |wr_raw| {
+            const wr = std.mem.trim(u8, wr_raw, " \t\r\n");
+            if (wr.len > 0) self.active_rpc_workspace_root = wr;
+        }
+        defer self.active_rpc_workspace_root = prev_ws_root;
+
         if (std.mem.eql(u8, method, "system.health")) return self.systemHealth(allocator, id);
         if (std.mem.eql(u8, method, "memory.remember")) return self.memoryRemember(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.search")) return self.memorySearch(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.retrieve")) return self.memoryRetrieve(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.answer")) return self.memoryAnswer(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.aggregate")) return self.memoryAggregate(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.world.sync")) return self.memoryWorldSync(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.inspect")) return self.memoryInspect(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.preflight")) return self.memoryPreflight(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.zoom")) return self.memoryZoom(allocator, id, params);
@@ -1750,8 +1814,14 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "options.queryExpansion must be off, rules, or llm");
         };
         const thinking_mode = parseThinkingMode(options) orelse {
-            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, or expansive");
+            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, expansive, or aggregative");
         };
+        const ws_root = self.effectiveWorkspaceRoot();
+        const current_branch = if (ws_root != null and self.options.io != null)
+            world_drift.detectCurrentGitBranch(allocator, self.options.io.?, ws_root.?)
+        else
+            null;
+        defer if (current_branch) |cb| allocator.free(cb);
 
         // The question is embedded once, for the search and for choosing a
         // pattern node.
@@ -1775,6 +1845,9 @@ pub const Runtime = struct {
             .event_window = event_window,
             .include_evidence = include_evidence,
             .include_debug = include_trace,
+            .io = self.options.io,
+            .workspace_root = ws_root,
+            .current_branch = current_branch,
         };
         var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, search_filter, fact_keys);
         defer results.deinit();
@@ -1832,7 +1905,7 @@ pub const Runtime = struct {
         // raw evidence from the sessions they and the session summaries
         // point at.
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
-        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or expansion.queries.items.len > 1;
+        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
         var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
@@ -1871,7 +1944,7 @@ pub const Runtime = struct {
         if (dropped_for_budget > 0) {
             try warnings.append(allocator, "token_budget_truncated");
         }
-        if (results.items.items.len == 0) {
+        if (results.items.items.len == 0 and cog_supp.leading_prompt == null) {
             try warnings.append(allocator, "no_memory_items");
         }
         if (rerank) |*stage| {
@@ -1934,6 +2007,7 @@ pub const Runtime = struct {
             .scoreBreakdowns = score_breakdowns,
             .scoringDetails = scoring_details,
             .droppedItemReasons = dropped_item_reasons,
+            .warnings = warnings.items,
             .rerank = if (rerank) |*stage| stage.view() else null,
             .factKeys = results.factKeysTrace(),
             .queryExpansion = expansion_trace,
@@ -2060,8 +2134,14 @@ pub const Runtime = struct {
             return errorResponse(allocator, id, "invalid_request", "options.queryExpansion must be off, rules, or llm");
         };
         const thinking_mode = parseThinkingMode(options) orelse {
-            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, or expansive");
+            return errorResponse(allocator, id, "invalid_request", "options.thinkingMode must be auto, convergent, continuation, expansive, or aggregative");
         };
+        const ws_root = self.effectiveWorkspaceRoot();
+        const current_branch = if (ws_root != null and self.options.io != null)
+            world_drift.detectCurrentGitBranch(allocator, self.options.io.?, ws_root.?)
+        else
+            null;
+        defer if (current_branch) |cb| allocator.free(cb);
 
         // Callers (such as Quipu Studio) may override provider/model per query.
         const req_llm_provider = if (options) |opts|
@@ -2107,6 +2187,9 @@ pub const Runtime = struct {
             .event_window = event_window,
             .include_evidence = include_evidence,
             .include_debug = include_trace,
+            .io = self.options.io,
+            .workspace_root = ws_root,
+            .current_branch = current_branch,
         };
         var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, ans_filter, fact_keys);
         defer results.deinit();
@@ -2164,7 +2247,7 @@ pub const Runtime = struct {
         // raw evidence from the sessions they and the session summaries
         // point at.
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
-        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or expansion.queries.items.len > 1;
+        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
         var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
@@ -2201,7 +2284,7 @@ pub const Runtime = struct {
         var warnings = std.ArrayList([]const u8).empty;
         defer warnings.deinit(allocator);
         if (dropped_for_budget > 0) try warnings.append(allocator, "token_budget_truncated");
-        if (results.items.items.len == 0) try warnings.append(allocator, "no_memory_items");
+        if (results.items.items.len == 0 and cog_supp.leading_prompt == null) try warnings.append(allocator, "no_memory_items");
         if (rerank) |*stage| {
             if (stage.failed()) try warnings.append(allocator, "rerank_failed");
         }
@@ -2266,6 +2349,7 @@ pub const Runtime = struct {
             .scoreBreakdowns = score_breakdowns,
             .scoringDetails = scoring_details,
             .droppedItemReasons = dropped_item_reasons,
+            .warnings = warnings.items,
             .rerank = if (rerank) |*stage| stage.view() else null,
             .factKeys = results.factKeysTrace(),
             .queryExpansion = expansion_trace,
@@ -3319,7 +3403,7 @@ pub const Runtime = struct {
                     .projectId = exact_scope.project_id,
                     .deleted = false,
                 });
-                try self.store.putNode(.{ .qid = qid, .label = node_label, .properties_json = props });
+                try self.putNodeWithArtifactAnchors(arena, qid, node_label, props, sorted_ev);
                 for (sorted_ev) |eq| {
                     try self.putDeterministicEdge(arena, qid, eq, "EVIDENCED_BY");
                     try self.putDeterministicEdge(arena, qid, eq, "DERIVED_FROM");
@@ -3471,7 +3555,7 @@ pub const Runtime = struct {
                 .projectId = exact_scope.project_id,
                 .deleted = false,
             });
-            try self.store.putNode(.{ .qid = qid, .label = "Playbook", .properties_json = props });
+            try self.putNodeWithArtifactAnchors(arena, qid, "Playbook", props, sorted_ev);
             try self.syncOutgoingEdges(arena, qid, "EVIDENCED_BY", sorted_ev);
 
             if (existed) {
@@ -3710,7 +3794,7 @@ pub const Runtime = struct {
                 .projectId = exact_scope.project_id,
                 .deleted = false,
             });
-            try self.store.putNode(.{ .qid = qid, .label = node_label, .properties_json = props });
+            try self.putNodeWithArtifactAnchors(arena, qid, node_label, props, sorted_ev);
             for (sorted_ev) |eq| {
                 try self.putDeterministicEdge(arena, qid, eq, "EVIDENCED_BY");
                 try self.putDeterministicEdge(arena, qid, eq, "DERIVED_FROM");
@@ -4055,6 +4139,94 @@ pub const Runtime = struct {
     }
 
     // ------------------------------------------------------------------------
+    // World-State Drift Sync (`memory.world.sync`) & Exhaustive Set Aggregation (`memory.aggregate`)
+    // ------------------------------------------------------------------------
+
+    fn memoryWorldSync(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
+        const io = self.options.io orelse {
+            return errorResponse(allocator, id, "storage_error", "memory.world.sync requires runtime I/O");
+        };
+        const ws_root = self.effectiveWorkspaceRoot() orelse {
+            return errorResponse(allocator, id, "invalid_request", "workspaceRoot is required (pass params.workspaceRoot, --workspace-root, or QUIPU_WORKSPACE_ROOT)");
+        };
+        const scope = parseScope(params);
+        const index_directory = boolField(params, "indexDirectory") orelse false;
+
+        var index_stats: ?storage.DirectoryIndexStats = null;
+        if (index_directory) {
+            index_stats = self.store.indexDirectory(allocator, ws_root, .{}) catch |err| switch (err) {
+                error.Unsupported => null,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return errorResponse(allocator, id, "storage_error", @errorName(err)),
+            };
+        }
+
+        const now_iso = try world_drift.formatEpochMsIso(allocator, self.nowMs());
+        defer allocator.free(now_iso);
+
+        var sync_res = world_drift.reconcileWorkspaceDrift(
+            allocator,
+            io,
+            self.store,
+            .{
+                .tenant_id = scope.tenant_id,
+                .user_id = scope.user_id,
+                .agent_id = scope.agent_id,
+                .project_id = scope.project_id,
+            },
+            ws_root,
+            now_iso,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return errorResponse(allocator, id, "invalid_request", "workspaceRoot does not exist or is not accessible"),
+        };
+        defer sync_res.deinit(allocator);
+        sync_res.index_stats = index_stats;
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = sync_res,
+        });
+    }
+
+    fn memoryAggregate(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
+        const query = optionalStringField(params, "query") orelse "";
+        const scope = parseScope(params);
+        const valid_at = parseValidAt(params);
+        const event_window = parseEventWindow(params);
+        const predicate_filter = optionalStringField(params, "predicateFilter") orelse optionalStringField(params, "predicate");
+        const label_filter = optionalStringField(params, "labelFilter") orelse optionalStringField(params, "label");
+        const group_by = optionalStringField(params, "groupBy");
+
+        const agg_res = try aggregation.aggregate(allocator, .{
+            .store = self.store,
+            .scope = .{
+                .tenant_id = scope.tenant_id,
+                .user_id = scope.user_id,
+                .agent_id = scope.agent_id,
+                .project_id = scope.project_id,
+            },
+            .query = query,
+            .valid_at = valid_at,
+            .event_window = .{
+                .start = event_window.start,
+                .end = event_window.end,
+            },
+            .predicate_filter = predicate_filter,
+            .label_filter = label_filter,
+            .group_by = group_by,
+        });
+        defer agg_res.deinit(allocator);
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = agg_res,
+        });
+    }
+
+    // ------------------------------------------------------------------------
     // Subconscious Pre-Action Guardrails (`memory.preflight`)
     // ------------------------------------------------------------------------
 
@@ -4258,6 +4430,11 @@ pub const Runtime = struct {
             }
 
             const where = try scopeWhere(arena, scope, &.{});
+            const ws_root = self.effectiveWorkspaceRoot();
+            const current_branch = if (ws_root != null and self.options.io != null)
+                world_drift.detectCurrentGitBranch(arena, self.options.io.?, ws_root.?)
+            else
+                null;
 
             // 2. Scan active `CausalRule` -> `landmines`
             {
@@ -4269,7 +4446,8 @@ pub const Runtime = struct {
                     const props = objectValue(parsed) orelse continue;
                     if (boolField(&props, "deleted") orelse false) continue;
                     if (!scope.matchesObject(&props)) continue;
-                    if (!std.mem.eql(u8, stringField(&props, "state") orelse "current", "current")) continue;
+                    const r_state = stringField(&props, "state") orelse "current";
+                    if (!std.mem.eql(u8, r_state, "current") and !std.mem.eql(u8, r_state, "suspect")) continue;
 
                     const outcome = stringField(&props, "outcome") orelse "ok";
                     const rule_kind = stringField(&props, "ruleKind") orelse "causal_law";
@@ -4328,11 +4506,18 @@ pub const Runtime = struct {
                         const ant_ratio: f32 = if (total_ant > 0) @as(f32, @floatFromInt(matched_ant)) / @as(f32, @floatFromInt(total_ant)) else 0.4;
                         score = std.math.clamp(0.42 + 0.32 * ant_ratio + 0.30 * jacc + @as(f32, @floatFromInt(shared_toks)) * 0.06 + index_boost * 0.25, 0.0, 0.96);
                     }
-                    if (score >= 0.48) {
+                    const drift_eval = try world_drift.evaluateNodeDriftOnObject(arena, self.options.io, ws_root, current_branch, r_state, &props);
+                    score *= drift_eval.score_multiplier;
+                    if (score >= 0.48 or (drift_eval.triggersWarning() and score >= 0.28)) {
+                        const base_txt = stringField(&props, "text") orelse search_txt;
+                        const disp_txt = if (try world_drift.formatPromptDriftPrefix(arena, drift_eval.is_suspect, drift_eval.anchored_branch, current_branch)) |dp|
+                            try std.fmt.allocPrint(arena, "{s}{s}", .{ dp, base_txt })
+                        else
+                            base_txt;
                         try landmines.append(arena, .{
                             .qid = try arena.dupe(u8, node.qid),
                             .label = "CausalRule",
-                            .text = stringField(&props, "text") orelse search_txt,
+                            .text = disp_txt,
                             .score = @round(score * 1000.0) / 1000.0,
                         });
                     }
@@ -4463,7 +4648,8 @@ pub const Runtime = struct {
                     const props = objectValue(parsed) orelse continue;
                     if (boolField(&props, "deleted") orelse false) continue;
                     if (!scope.matchesObject(&props)) continue;
-                    if (!std.mem.eql(u8, stringField(&props, "state") orelse "current", "current")) continue;
+                    const pb_state = stringField(&props, "state") orelse "current";
+                    if (!std.mem.eql(u8, pb_state, "current") and !std.mem.eql(u8, pb_state, "suspect")) continue;
 
                     const alpha_s = floatField(&props, "alphaSuccess") orelse 2.0;
                     const beta_f = floatField(&props, "betaFailure") orelse 1.0;
@@ -4480,7 +4666,13 @@ pub const Runtime = struct {
 
                     if (shared_toks >= 1 and (shared_toks >= 2 or jacc >= 0.14 or index_boost >= 0.15)) {
                         const util: f32 = @floatCast(floatField(&props, "utilityScore") orelse 0.15);
-                        const score = std.math.clamp(0.55 + jacc * 0.30 + @as(f32, @floatFromInt(shared_toks)) * 0.07 + index_boost * 0.25 + util * 0.20, 0.0, 0.99);
+                        const pb_drift = try world_drift.evaluateNodeDriftOnObject(arena, self.options.io, ws_root, current_branch, pb_state, &props);
+                        const score = std.math.clamp(0.55 + jacc * 0.30 + @as(f32, @floatFromInt(shared_toks)) * 0.07 + index_boost * 0.25 + util * 0.20, 0.0, 0.99) * pb_drift.score_multiplier;
+                        const base_pb_txt = stringField(&props, "text") orelse search_txt;
+                        const disp_pb_txt = if (try world_drift.formatPromptDriftPrefix(arena, pb_drift.is_suspect, pb_drift.anchored_branch, current_branch)) |dp|
+                            try std.fmt.allocPrint(arena, "{s}{s}", .{ dp, base_pb_txt })
+                        else
+                            base_pb_txt;
 
                         var steps = std.ArrayList([]const u8).empty;
                         if (arrayValue(props.get("steps"))) |sarr| {
@@ -4495,7 +4687,7 @@ pub const Runtime = struct {
                             .qid = try arena.dupe(u8, node.qid),
                             .label = "Playbook",
                             .title = stringField(&props, "title") orelse "Playbook",
-                            .text = stringField(&props, "text") orelse search_txt,
+                            .text = disp_pb_txt,
                             .steps = try steps.toOwnedSlice(arena),
                             .avoidanceNotes = try avoid.toOwnedSlice(arena),
                             .score = @round(score * 1000.0) / 1000.0,
@@ -5575,7 +5767,7 @@ pub const Runtime = struct {
                     .projectId = exact_scope.project_id,
                     .deleted = false,
                 });
-                try self.store.putNode(.{ .qid = qid, .label = "CausalRule", .properties_json = props });
+                try self.putNodeWithArtifactAnchors(arena, qid, "CausalRule", props, sorted_ev);
                 for (sorted_ev) |ev_qid| {
                     try self.putDeterministicEdge(arena, qid, ev_qid, "EVIDENCED_BY");
                 }
@@ -8978,7 +9170,7 @@ pub const Runtime = struct {
             .deleted = false,
         });
         defer allocator.free(props);
-        try self.store.putNode(.{ .qid = qid, .label = label, .properties_json = props });
+        try self.putNodeWithArtifactAnchors(allocator, qid, label, props, &.{message_qid});
         try self.putEdge(allocator, qid, message_qid, "EVIDENCED_BY");
         try self.writeMemoryCardForCandidate(allocator, scope, message_qid, quote, created_at, candidate);
     }
@@ -9248,7 +9440,7 @@ pub const Runtime = struct {
                 .deleted = false,
             });
             defer allocator.free(props);
-            try self.store.putNode(.{ .qid = call_qid, .label = "ToolCall", .properties_json = props });
+            try self.putNodeWithArtifactAnchors(allocator, call_qid, "ToolCall", props, &.{});
             try self.putEdge(allocator, turn_qid, call_qid, "HAS_TOOL_CALL");
             written += 1;
         }
@@ -9284,24 +9476,26 @@ pub const Runtime = struct {
         return written;
     }
 
-    /// Marks every current slot memory with `slot_key` in `scope` superseded.
+    /// Marks every current or suspect slot memory with `slot_key` in `scope` superseded.
     /// The slot and state indexes find them wherever they sit in the store.
     fn supersedeCurrentSlot(self: *Runtime, allocator: std.mem.Allocator, scope: Scope, slot_key: []const u8, valid_to: ?[]const u8) !void {
-        const where = [_]storage.PropertyMatch{
-            .{ .name = "slotKey", .value = slot_key },
-            .{ .name = "state", .value = "current" },
-        };
-        var current = self.store.iterateNodes(allocator, .{ .where = &where });
-        defer current.deinit();
-        while (try current.next()) |qid| {
-            const node = (try self.store.getNode(allocator, qid)) orelse continue;
-            defer self.store.freeNode(allocator, node);
-            if (!isSlotMemoryLabel(node.label)) continue;
-            if (!try scope.matchesNode(allocator, node)) continue;
-            if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
-            if (!try propertyEquals(allocator, node.properties_json, "slotKey", slot_key)) continue;
-            if (!try propertyEquals(allocator, node.properties_json, "state", "current")) continue;
-            try self.rewriteDerivedState(allocator, node, "superseded", valid_to);
+        for ([_][]const u8{ "current", "suspect" }) |active_state| {
+            const where = [_]storage.PropertyMatch{
+                .{ .name = "slotKey", .value = slot_key },
+                .{ .name = "state", .value = active_state },
+            };
+            var current = self.store.iterateNodes(allocator, .{ .where = &where });
+            defer current.deinit();
+            while (try current.next()) |qid| {
+                const node = (try self.store.getNode(allocator, qid)) orelse continue;
+                defer self.store.freeNode(allocator, node);
+                if (!isSlotMemoryLabel(node.label)) continue;
+                if (!try scope.matchesNode(allocator, node)) continue;
+                if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
+                if (!try propertyEquals(allocator, node.properties_json, "slotKey", slot_key)) continue;
+                if (!try propertyEquals(allocator, node.properties_json, "state", active_state)) continue;
+                try self.rewriteDerivedState(allocator, node, "superseded", valid_to);
+            }
         }
     }
 
@@ -14076,13 +14270,79 @@ pub const Runtime = struct {
         defer if (cached_proj) |cp| cp.deinit(allocator);
 
         const auto_mode = thinking_mode == .auto;
-        const effective_mode = if (auto_mode)
+        var resolved_aggregative_in_auto = false;
+        if (thinking_mode == .aggregative or (auto_mode and aggregation.isQuantitativeAggregationQuery(query))) {
+            const agg_res = try aggregation.aggregate(allocator, .{
+                .store = self.store,
+                .scope = .{
+                    .tenant_id = scope.tenant_id,
+                    .user_id = scope.user_id,
+                    .agent_id = scope.agent_id,
+                    .project_id = scope.project_id,
+                },
+                .query = query,
+                .valid_at = valid_at,
+                .event_window = .{
+                    .start = event_window.start,
+                    .end = event_window.end,
+                },
+            });
+            defer agg_res.deinit(allocator);
+
+            if (!auto_mode or (agg_res.matchedCount >= 3 and agg_res.sessionCount >= 2)) {
+                resolved_aggregative_in_auto = true;
+                const agg_cap = if (budget >= 180)
+                    @min((budget *| 58) / 100, budget -| 75)
+                else
+                    (budget *| 65) / 100;
+                const agg_block = try aggregation.renderExhaustiveAggregationBlock(
+                    allocator,
+                    &agg_res,
+                    aggregation.default_prompt_max_rows,
+                    agg_cap,
+                );
+                supp.leading_prompt = agg_block;
+                supp.tokens_used += estimatePromptTokens(agg_block);
+
+                // Ground top cited rows as items when direct candidate retrieval returned none.
+                if (results.items.items.len == 0 and agg_res.rows.len > 0) {
+                    const max_seed = @min(agg_res.rows.len, 3);
+                    for (agg_res.rows[0..max_seed]) |row| {
+                        if (supp.items.containsQid(row.qid)) continue;
+                        const rnode = (try self.store.getNode(allocator, row.qid)) orelse continue;
+                        defer self.store.freeNode(allocator, rnode);
+                        const before_len = supp.items.items.items.len;
+                        const appended = try appendNodeItem(allocator, &supp.items, rnode, 1.0, .{
+                            .store = self.store,
+                            .scope = scope,
+                            .valid_at = valid_at,
+                            .include_evidence = include_evidence,
+                            .include_debug = include_debug,
+                            .allow_hidden = true,
+                        });
+                        if (appended) {
+                            const added_toks = estimateItemTokens(supp.items.items.items[before_len]);
+                            if (supp.tokens_used + added_toks >= budget) {
+                                supp.items.freeItem(supp.items.items.pop().?);
+                            } else {
+                                supp.tokens_used += added_toks;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const effective_mode: ThinkingMode = if (thinking_mode == .aggregative or resolved_aggregative_in_auto)
+            .aggregative
+        else if (auto_mode)
             try self.resolveAutoThinkingModeCached(allocator, query, scope, &cached_proj)
         else
             thinking_mode;
 
         switch (effective_mode) {
             .auto => unreachable,
+            .aggregative => {},
             .convergent => {
                 const rule_budget = if (auto_mode) (budget *| 18) / 100 else (budget *| 35) / 100;
                 try self.collectMatchingCausalRules(
@@ -14186,6 +14446,12 @@ pub const Runtime = struct {
         };
         var candidates = std.ArrayList(ScoredCand).empty;
 
+        const ws_root = self.effectiveWorkspaceRoot();
+        const current_branch = if (ws_root != null and self.options.io != null)
+            world_drift.detectCurrentGitBranch(arena, self.options.io.?, ws_root.?)
+        else
+            null;
+
         for ([_][]const u8{ "Playbook", "Contradiction" }) |lbl| {
             const is_pb = std.mem.eql(u8, lbl, "Playbook");
             if (is_pb and !allow_procedural) continue;
@@ -14201,8 +14467,10 @@ pub const Runtime = struct {
                 if (!scope.matchesObject(&props)) continue;
 
                 const st = stringField(&props, "state") orelse "current";
-                if (!std.mem.eql(u8, st, "current")) continue;
-                if (!is_pb) {
+                if (is_pb) {
+                    if (!std.mem.eql(u8, st, "current") and !std.mem.eql(u8, st, "suspect")) continue;
+                } else {
+                    if (!std.mem.eql(u8, st, "current")) continue;
                     const res_st = stringField(&props, "resolutionState") orelse "unresolved";
                     if (std.mem.eql(u8, res_st, "resolved")) continue;
                 }
@@ -14222,9 +14490,13 @@ pub const Runtime = struct {
                 const open_sim = try cognition.scoreOpenStructuralSimilarity(arena, query, search_txt);
                 if ((shared < 2 or jacc < 0.12) and open_sim < 0.36) continue;
 
+                const drift_eval = if (is_pb)
+                    try world_drift.evaluateNodeDriftOnObject(arena, self.options.io, ws_root, current_branch, st, &props)
+                else
+                    world_drift.DriftEvaluation{};
                 const util: f32 = @floatCast(floatField(&props, "utilityScore") orelse 0.0);
-                const raw_score: f32 = (if (is_pb) @as(f32, 0.82) else @as(f32, 0.86)) +
-                    jacc + 0.45 * open_sim + @as(f32, @floatFromInt(shared)) * 0.14 + util * 0.25;
+                const raw_score: f32 = ((if (is_pb) @as(f32, 0.82) else @as(f32, 0.86)) +
+                    jacc + 0.45 * open_sim + @as(f32, @floatFromInt(shared)) * 0.14 + util * 0.25) * drift_eval.score_multiplier;
                 try candidates.append(arena, .{ .qid = try arena.dupe(u8, node.qid), .score = raw_score });
             }
         }
@@ -14250,6 +14522,9 @@ pub const Runtime = struct {
                 .include_evidence = include_evidence,
                 .include_debug = include_debug,
                 .allow_hidden = true,
+                .io = self.options.io,
+                .workspace_root = ws_root,
+                .current_branch = current_branch,
             });
             if (!appended) continue;
             const added = supp.items.items.items[before_len];
@@ -14309,6 +14584,12 @@ pub const Runtime = struct {
             } else |_| {}
         }
 
+        const ws_root = self.effectiveWorkspaceRoot();
+        const current_branch = if (ws_root != null and self.options.io != null)
+            world_drift.detectCurrentGitBranch(arena, self.options.io.?, ws_root.?)
+        else
+            null;
+
         var candidates = std.ArrayList(ScoredRule).empty;
         var it = self.store.iterateNodes(arena, .{ .label = "CausalRule" });
         defer it.deinit();
@@ -14326,7 +14607,7 @@ pub const Runtime = struct {
                 if (vf) |v_from| if (validAtBefore(ts, v_from)) continue;
                 if (vt) |v_to| if (validAtAtOrAfter(ts, v_to)) continue;
             } else {
-                if (!std.mem.eql(u8, state_str, "current")) continue;
+                if (!std.mem.eql(u8, state_str, "current") and !std.mem.eql(u8, state_str, "suspect")) continue;
             }
 
             const search_txt = stringField(&props, "searchText") orelse stringField(&props, "text") orelse continue;
@@ -14367,9 +14648,10 @@ pub const Runtime = struct {
                 (if (contrast_cnt > 0) @as(f32, 0.10) else @as(f32, 0.0)) +
                 (if (specific_out) @as(f32, 0.20) else @as(f32, 0.0)) +
                 (if (has_exc) @as(f32, 0.10) else @as(f32, 0.0));
+            const rule_drift = try world_drift.evaluateNodeDriftOnObject(arena, self.options.io, ws_root, current_branch, state_str, &props);
             try candidates.append(arena, .{
                 .qid = node.qid,
-                .score = score,
+                .score = score * rule_drift.score_multiplier,
                 .tokens_set = rule_tokens,
             });
         }
@@ -14414,6 +14696,9 @@ pub const Runtime = struct {
                 .include_evidence = include_evidence,
                 .include_debug = include_debug,
                 .allow_hidden = true,
+                .io = self.options.io,
+                .workspace_root = ws_root,
+                .current_branch = current_branch,
             });
             if (!appended) continue;
             const added = supp.items.items.items[before_len];
@@ -14425,7 +14710,11 @@ pub const Runtime = struct {
             used_here += item_toks;
             supp.tokens_used += item_toks;
             if (section_writer) |w| {
-                try w.print("\n- [{s}] (causal_rule) {s}", .{ added.qid, added.text });
+                if (added.drift_prefix) |dp| {
+                    try w.print("\n- [{s}] (causal_rule) {s}{s}", .{ added.qid, dp, added.text });
+                } else {
+                    try w.print("\n- [{s}] (causal_rule) {s}", .{ added.qid, added.text });
+                }
             }
         }
     }
@@ -18693,11 +18982,7 @@ pub const Runtime = struct {
                     const tx = try self.store.beginTransaction();
                     errdefer self.store.rollbackTransaction(tx) catch {};
                     try self.rewriteDerivedState(arena, tn, "superseded", eff_valid_from);
-                    try self.store.putNode(.{
-                        .qid = created_qid,
-                        .label = target_label,
-                        .properties_json = new_props,
-                    });
+                    try self.putNodeWithArtifactAnchors(arena, created_qid, target_label, new_props, &.{evidence_msg_qid});
                     try self.putDeterministicEdge(arena, created_qid, evidence_msg_qid, "DERIVED_FROM");
                     try self.putDeterministicEdge(arena, created_qid, tn.qid, "SUPERSEDES");
                     try self.store.commitTransaction(tx);
@@ -20561,19 +20846,13 @@ const OwnedRerankTrace = struct {
     }
 };
 
-/// `options.thinkingMode` (default `convergent`). Null when invalid.
+/// `options.thinkingMode` (default `auto`). Null when invalid.
 fn parseThinkingMode(options: ?ObjectMap) ?ThinkingMode {
     const opts = options orelse return .auto;
     const value = opts.get("thinkingMode") orelse return .auto;
     return switch (value) {
         .null => .auto,
-        .string => |text| {
-            if (std.mem.eql(u8, text, "auto")) return .auto;
-            if (std.mem.eql(u8, text, "convergent")) return .convergent;
-            if (std.mem.eql(u8, text, "continuation")) return .continuation;
-            if (std.mem.eql(u8, text, "expansive")) return .expansive;
-            return null;
-        },
+        .string => |text| ThinkingMode.parse(text),
         else => null,
     };
 }
@@ -20835,7 +21114,7 @@ fn fuseQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, limit: usiz
     }
 
     for (fused.items.items) |*item| {
-        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback);
+        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback) * item.drift_score_multiplier;
     }
     sortItemsByScore(&fused);
     for (leader_slots) |slot| {
@@ -20920,7 +21199,7 @@ fn fuseLlmExpandedQueryItems(allocator: std.mem.Allocator, lists: []OwnedItems, 
     }
 
     for (fused.items.items) |*item| {
-        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback);
+        item.score = applyFeedbackToScore(item.score, item.utility_score, item.harmful_feedback) * item.drift_score_multiplier;
     }
     sortItemsByScore(&fused);
     for (orig_leaders) |slot| {
@@ -21309,6 +21588,7 @@ const OwnedItems = struct {
         if (item.aggregationMode) |value| self.allocator.free(value);
         if (item.raw_source) |source| source.deinit(self.allocator);
         if (item.thread) |block| block.deinit(self.allocator);
+        if (item.drift_prefix) |dp| self.allocator.free(dp);
         freeEvidence(self.allocator, item.evidence);
     }
 };
@@ -21743,6 +22023,9 @@ const ItemFilter = struct {
     /// `options.facts`: claims are hidden from search, but they are what
     /// the facts section is made of.
     allow_hidden: bool = false,
+    io: ?std.Io = null,
+    workspace_root: ?[]const u8 = null,
+    current_branch: ?[]const u8 = null,
 };
 
 /// Appends `node` as an item scored `score` when it passes `filter`.
@@ -21790,7 +22073,8 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
 
     if (!include_deleted) {
         if (std.mem.eql(u8, node.label, "Playbook")) {
-            if (!std.mem.eql(u8, state_raw orelse "current", "current")) return false;
+            const pb_st = state_raw orelse "current";
+            if (!std.mem.eql(u8, pb_st, "current") and !std.mem.eql(u8, pb_st, "suspect")) return false;
         } else if (std.mem.eql(u8, node.label, "Contradiction")) {
             if (!std.mem.eql(u8, state_raw orelse "current", "current")) return false;
             if (std.mem.eql(u8, optionalStringField(&props, "resolutionState") orelse "unresolved", "resolved")) return false;
@@ -21803,7 +22087,8 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
                 if (validAtBefore(timestamp, ets)) return false;
             }
         } else if (bitemporal_derived) {
-            if (!std.mem.eql(u8, state_raw orelse "", "current")) return false;
+            const st = state_raw orelse "";
+            if (!std.mem.eql(u8, st, "current") and !std.mem.eql(u8, st, "suspect")) return false;
         }
     }
 
@@ -21838,7 +22123,23 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
     const helpful_count = integerField(&props, "helpfulCount") orelse 0;
     const harmful_count = integerField(&props, "harmfulCount") orelse 0;
     const is_harmful = harmful_count > 0 and harmful_count > helpful_count;
-    const adjusted_score = applyFeedbackToScore(score, utility_score, is_harmful);
+    const drift_eval = try world_drift.evaluateNodeDriftOnObject(
+        allocator,
+        filter.io,
+        filter.workspace_root,
+        filter.current_branch,
+        state,
+        &props,
+    );
+    defer drift_eval.deinit(allocator);
+    const drift_prefix = try world_drift.formatPromptDriftPrefix(
+        allocator,
+        drift_eval.is_suspect,
+        drift_eval.anchored_branch,
+        filter.current_branch,
+    );
+    errdefer if (drift_prefix) |dp| allocator.free(dp);
+    const adjusted_score = applyFeedbackToScore(score, utility_score, is_harmful) * drift_eval.score_multiplier;
     const result_qid = try allocator.dupe(u8, node.qid);
     errdefer allocator.free(result_qid);
     try owned.items.append(allocator, .{
@@ -21861,6 +22162,9 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
         .raw_source = raw_source,
         .utility_score = utility_score,
         .harmful_feedback = is_harmful,
+        .drift_score_multiplier = drift_eval.score_multiplier,
+        .suspect_drift = drift_eval.triggersWarning(),
+        .drift_prefix = drift_prefix,
     });
     return true;
 }
@@ -23202,6 +23506,7 @@ fn appendRetrievalWarnings(
     var weak_evidence = false;
     var historical = false;
     var harmful = false;
+    var suspect_drift = false;
     for (items) |item| {
         if (include_evidence and evidenceExpected(item.type) and item.evidence.len == 0) {
             weak_evidence = true;
@@ -23212,6 +23517,9 @@ fn appendRetrievalWarnings(
         if (item.harmful_feedback) {
             harmful = true;
         }
+        if (item.suspect_drift or std.mem.eql(u8, item.state, "suspect")) {
+            suspect_drift = true;
+        }
     }
     if (weak_evidence and !containsWarning(warnings.items, "weak_evidence")) {
         try warnings.append(allocator, "weak_evidence");
@@ -23221,6 +23529,9 @@ fn appendRetrievalWarnings(
     }
     if (harmful and !containsWarning(warnings.items, "harmful_feedback")) {
         try warnings.append(allocator, "harmful_feedback");
+    }
+    if (suspect_drift and !containsWarning(warnings.items, "suspect_world_drift")) {
+        try warnings.append(allocator, "suspect_world_drift");
     }
 }
 
@@ -23298,6 +23609,7 @@ fn normalizeScore(score: f32) f32 {
 
 fn temporalScore(item: MessageResult) f32 {
     if (std.mem.eql(u8, item.state, "current")) return 1.0;
+    if (std.mem.eql(u8, item.state, "suspect")) return 0.55;
     if (std.mem.eql(u8, item.state, "superseded") or std.mem.eql(u8, item.state, "historical")) return 0.5;
     return 0.0;
 }
@@ -23668,6 +23980,7 @@ fn writePromptSection(arena: std.mem.Allocator, out: *std.Io.Writer, name: []con
             try out.print(", until {s}", .{dateKey(to)});
         }
         try out.writeAll(") ");
+        if (item.drift_prefix) |dp| try out.writeAll(dp);
         try writeItemText(out, item.text);
     }
     try out.print("\n</{s}>", .{name});

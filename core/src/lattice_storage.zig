@@ -1,4 +1,5 @@
 const std = @import("std");
+const aggregation = @import("aggregation.zig");
 const patterns = @import("patterns.zig");
 const providers = @import("providers.zig");
 const storage = @import("storage.zig");
@@ -122,12 +123,15 @@ const IndexPlan = struct {
     entity_canonical_name: ?[]u8 = null,
     /// Values for the native property indexes; see `storage.indexed_properties`.
     indexed: storage.IndexedValues = @splat(null),
+    /// Typed scalar properties promoted onto native LatticeDB node properties.
+    typed: aggregation.TypedNodeProperties = .{},
 
     fn deinit(self: IndexPlan, allocator: std.mem.Allocator) void {
         if (self.text) |text| allocator.free(text);
         if (self.vector) |vector| allocator.free(vector);
         if (self.entity_canonical_name) |cname| allocator.free(cname);
         storage.freeIndexedValues(allocator, self.indexed);
+        self.typed.deinit(allocator);
     }
 };
 
@@ -1154,6 +1158,7 @@ pub const LatticeAdapter = struct {
 
         try setNodeString(tx, node_id, "propertiesJson", node.properties_json);
         try writeIndexedProperties(self.allocator, tx, node_id, plan.indexed, existed);
+        try writeTypedProperties(tx, node_id, plan.typed, existed);
         if (std.mem.eql(u8, node.label, "Entity")) {
             if (plan.entity_canonical_name) |cname| {
                 try setNodeString(tx, node_id, "canonicalName", cname);
@@ -1237,6 +1242,7 @@ pub const LatticeAdapter = struct {
             else => return plan,
         };
         plan.indexed = try storage.indexedValuesFromObject(self.allocator, object);
+        plan.typed = try aggregation.extractTypedPropertiesFromObject(self.allocator, node.label, object);
         plan.text = try searchTextFromObject(self.allocator, node.label, object);
         if (std.mem.eql(u8, node.label, "Entity") and jsonBool(object.get("deleted")) != true) {
             if (jsonString(object.get("canonicalName"))) |cname| {
@@ -2153,6 +2159,166 @@ pub const LatticeAdapter = struct {
         return try allocator.dupe(u8, json_ptr[0..json_len]);
     }
 
+    /// Runs LatticeDB 0.24.0's native incremental directory, codebase, and
+    /// Markdown knowledge-graph indexer (`lattice_index_directory`).
+    pub fn indexDirectory(
+        self: *LatticeAdapter,
+        allocator: std.mem.Allocator,
+        dir_path: []const u8,
+        opts: storage.DirectoryIndexOptions,
+    ) !storage.DirectoryIndexStats {
+        const db = self.db orelse return error.InvalidRequest;
+        if (self.read_only or self.active_tx != null) return error.InvalidRequest;
+        const trimmed_dir = std.mem.trim(u8, dir_path, " \t\r\n");
+        if (trimmed_dir.len == 0) return error.InvalidRequest;
+
+        const dir_z = try allocator.dupeZ(u8, trimmed_dir);
+        defer allocator.free(dir_z);
+        const model_z: ?[:0]u8 = if (opts.embed_model) |em| try allocator.dupeZ(u8, em) else null;
+        defer if (model_z) |mz| allocator.free(mz);
+
+        var c_opts = std.mem.zeroes(c.lattice_index_options);
+        c_opts.struct_size = @sizeOf(c.lattice_index_options);
+        c_opts.max_file_bytes = opts.max_file_bytes;
+        c_opts.chunk_max_chars = opts.chunk_max_chars;
+        c_opts.embed_model = if (model_z) |mz| mz.ptr else null;
+        c_opts.hash_embed_dims = if (opts.hash_embed_dims != 0)
+            opts.hash_embed_dims
+        else if (opts.use_hash_embed and self.vector_dimensions > 0)
+            self.vector_dimensions
+        else
+            0;
+        c_opts.disable_prune_deleted = opts.disable_prune_deleted;
+        c_opts.disable_gitignore = opts.disable_gitignore;
+        c_opts.use_hash_embed = opts.use_hash_embed;
+        c_opts.use_local_embed = opts.use_local_embed;
+
+        var c_stats = std.mem.zeroes(c.lattice_index_stats);
+        try check(c.lattice_index_directory(db, dir_z.ptr, &c_opts, &c_stats));
+        return .{
+            .files_scanned = c_stats.files_scanned,
+            .files_added = c_stats.files_added,
+            .files_updated = c_stats.files_updated,
+            .files_unchanged = c_stats.files_unchanged,
+            .files_deleted = c_stats.files_deleted,
+            .files_skipped = c_stats.files_skipped,
+            .sections_created = c_stats.sections_created,
+            .symbols_created = c_stats.symbols_created,
+            .links_created = c_stats.links_created,
+            .embeddings_computed = c_stats.embeddings_computed,
+            .duration_ns = c_stats.duration_ns,
+        };
+    }
+
+    fn indexDirectoryVtable(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        dir_path: []const u8,
+        opts: storage.DirectoryIndexOptions,
+    ) !storage.DirectoryIndexStats {
+        return ctx(context).indexDirectory(allocator, dir_path, opts);
+    }
+
+    /// Executes a read-only Cypher query against LatticeDB and decodes the
+    /// packed LPR1 binary result buffer in a single FFI round-trip.
+    pub fn executeCypherPacked(
+        self: *LatticeAdapter,
+        allocator: std.mem.Allocator,
+        cypher: []const u8,
+        params: []const storage.CypherParam,
+    ) !storage.CypherResult {
+        const db = self.db orelse return error.InvalidRequest;
+        const trimmed_cypher = std.mem.trim(u8, cypher, " \t\r\n");
+        if (trimmed_cypher.len == 0 or containsMutatingCypherClause(trimmed_cypher)) {
+            return error.InvalidRequest;
+        }
+
+        var name_z_list = try allocator.alloc([:0]u8, params.len);
+        var names_built: usize = 0;
+        defer {
+            for (name_z_list[0..names_built]) |nz| allocator.free(nz);
+            allocator.free(name_z_list);
+        }
+
+        var c_params = try allocator.alloc(c.lattice_query_param, params.len);
+        defer allocator.free(c_params);
+
+        for (params, 0..) |p, idx| {
+            const clean_name = if (std.mem.startsWith(u8, p.name, "$")) p.name[1..] else p.name;
+            if (clean_name.len == 0) return error.InvalidRequest;
+            name_z_list[idx] = try allocator.dupeZ(u8, clean_name);
+            names_built += 1;
+
+            var c_val: c.lattice_value = std.mem.zeroes(c.lattice_value);
+            switch (p.value) {
+                .null => c_val.type = c.LATTICE_VALUE_NULL,
+                .bool => |b| {
+                    c_val.type = c.LATTICE_VALUE_BOOL;
+                    c_val.data.bool_val = b;
+                },
+                .int => |iv| {
+                    c_val.type = c.LATTICE_VALUE_INT;
+                    c_val.data.int_val = iv;
+                },
+                .float => |fv| {
+                    c_val.type = c.LATTICE_VALUE_FLOAT;
+                    c_val.data.float_val = fv;
+                },
+                .string => |sv| c_val = stringValue(sv),
+            }
+            c_params[idx] = .{
+                .name = name_z_list[idx].ptr,
+                .value = c_val,
+            };
+        }
+
+        if (self.active_tx) |active_tx| {
+            const cypher_z = try allocator.dupeZ(u8, trimmed_cypher);
+            defer allocator.free(cypher_z);
+            var prepared: ?*c.lattice_query = null;
+            try check(c.lattice_query_prepare(db, cypher_z.ptr, &prepared));
+            defer if (prepared) |pq| c.lattice_query_free(pq);
+            if (c.lattice_query_writes(prepared.?)) return error.InvalidRequest;
+            for (c_params) |*cp| {
+                try check(c.lattice_query_bind(prepared.?, cp.name, &cp.value));
+            }
+            var packed_res: ?*c.lattice_packed_result = null;
+            const exec_rc = c.lattice_query_execute_packed(prepared.?, active_tx, &packed_res);
+            defer if (packed_res) |pr| c.lattice_packed_result_free(pr);
+            try check(exec_rc);
+            var data_ptr: [*c]const u8 = null;
+            var data_len: usize = 0;
+            try check(c.lattice_packed_result_data(packed_res.?, &data_ptr, &data_len));
+            return storage.decodeLpr1PackedResult(allocator, if (data_len == 0) &.{} else data_ptr[0..data_len]);
+        }
+
+        var packed_res: ?*c.lattice_packed_result = null;
+        const rc = c.lattice_database_query_packed(
+            db,
+            trimmed_cypher.ptr,
+            trimmed_cypher.len,
+            if (c_params.len > 0) c_params.ptr else null,
+            c_params.len,
+            &packed_res,
+        );
+        defer if (packed_res) |pr| c.lattice_packed_result_free(pr);
+        try check(rc);
+
+        var data_ptr: [*c]const u8 = null;
+        var data_len: usize = 0;
+        try check(c.lattice_packed_result_data(packed_res.?, &data_ptr, &data_len));
+        return storage.decodeLpr1PackedResult(allocator, if (data_len == 0) &.{} else data_ptr[0..data_len]);
+    }
+
+    fn queryCypherVtable(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        cypher: []const u8,
+        params: []const storage.CypherParam,
+    ) !storage.CypherResult {
+        return ctx(context).executeCypherPacked(allocator, cypher, params);
+    }
+
     fn embedText(context: *anyopaque, allocator: std.mem.Allocator, text: []const u8) ![]f32 {
         const self = ctx(context);
         // A prefetched vector embeds this exact text with the same model.
@@ -2513,10 +2679,15 @@ pub const LatticeAdapter = struct {
             try check(c.lattice_edge_result_get(result, index, &source, &target, &type_ptr, &type_len));
             var edge_id: c.lattice_edge_id = 0;
             try check(c.lattice_edge_result_get_id(result, index, &edge_id));
-            const edge_qid = (try readEdgeString(allocator, tx, edge_id, "qid")) orelse {
+            const edge_qid_opt = try readEdgeString(allocator, tx, edge_id, "qid");
+            if (edge_qid_opt == null) {
+                if (!self.node_to_qid.contains(source) and !self.node_to_qid.contains(target)) {
+                    continue;
+                }
                 try appendIssueFmt(allocator, issues, "missing_edge_qid", "lattice edge has no qid", "lattice-edge:{d}", .{edge_id});
                 continue;
-            };
+            }
+            const edge_qid = edge_qid_opt.?;
             defer allocator.free(edge_qid);
             try verifyEdgeEndpoint(self, allocator, tx, issues, edge_id, edge_qid, source, "fromQid", "missing_edge_source", "edge source node is missing");
             try verifyEdgeEndpoint(self, allocator, tx, issues, edge_id, edge_qid, target, "toQid", "missing_edge_target", "edge target node is missing");
@@ -2816,7 +2987,7 @@ pub const LatticeAdapter = struct {
 
         const state = try readOptionalString(allocator, properties_json, "state");
         defer if (state) |value| allocator.free(value);
-        if (state == null or (!std.mem.eql(u8, state.?, "current") and !std.mem.eql(u8, state.?, "superseded") and !std.mem.eql(u8, state.?, "historical"))) {
+        if (state == null or (!std.mem.eql(u8, state.?, "current") and !std.mem.eql(u8, state.?, "superseded") and !std.mem.eql(u8, state.?, "historical") and !std.mem.eql(u8, state.?, "suspect"))) {
             try appendIssue(allocator, issues, "invalid_derived_state", "active derived node has invalid state", qid);
         }
 
@@ -3380,6 +3551,8 @@ pub const LatticeAdapter = struct {
         .retrieve_graph_context = retrieveGraphContext,
         .detect_communities = detectCommunities,
         .resolve_entity = resolveEntity,
+        .index_directory = indexDirectoryVtable,
+        .query_cypher = queryCypherVtable,
         .engine_metrics_json = engineMetricsJson,
         .backing_allocator = backingAllocator,
         .fork_adapter = forkAdapter,
@@ -3805,6 +3978,99 @@ fn writeIndexedProperties(allocator: std.mem.Allocator, tx: *c.lattice_txn, node
         if (std.mem.eql(u8, current orelse "", wanted)) continue;
         try setNodeString(tx, node_id, name.ptr, wanted);
     }
+}
+
+fn writeTypedProperties(
+    tx: *c.lattice_txn,
+    node_id: u64,
+    typed: aggregation.TypedNodeProperties,
+    existed: bool,
+) !void {
+    try setOrClearNodeInt(tx, node_id, "eventStartMs", typed.event_start_ms, existed);
+    try setOrClearNodeInt(tx, node_id, "eventEndMs", typed.event_end_ms, existed);
+    try setOrClearNodeFloat(tx, node_id, "numericValue", typed.numeric_value, existed);
+    try setOrClearNodeOptionalString(tx, node_id, "numericUnit", typed.numeric_unit, existed);
+    try setOrClearNodeOptionalString(tx, node_id, "predicateKey", typed.predicate_key, existed);
+    try setOrClearNodeOptionalString(tx, node_id, "speakerRole", typed.speaker_role, existed);
+}
+
+fn setOrClearNodeInt(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, val_opt: ?i64, existed: bool) !void {
+    if (val_opt) |iv| {
+        var prop = c.lattice_value{
+            .type = c.LATTICE_VALUE_INT,
+            .data = .{ .int_val = iv },
+        };
+        try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &prop));
+    } else if (existed) {
+        var clear_val: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        clear_val.type = c.LATTICE_VALUE_NULL;
+        try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &clear_val));
+    }
+}
+
+fn setOrClearNodeFloat(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, val_opt: ?f64, existed: bool) !void {
+    if (val_opt) |fv| {
+        var prop = c.lattice_value{
+            .type = c.LATTICE_VALUE_FLOAT,
+            .data = .{ .float_val = fv },
+        };
+        try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &prop));
+    } else if (existed) {
+        var clear_val: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        clear_val.type = c.LATTICE_VALUE_NULL;
+        try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &clear_val));
+    }
+}
+
+fn setOrClearNodeOptionalString(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, val_opt: ?[]const u8, existed: bool) !void {
+    if (val_opt) |sv| {
+        try setNodeString(tx, node_id, key, sv);
+    } else if (existed) {
+        var clear_val: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        clear_val.type = c.LATTICE_VALUE_NULL;
+        try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &clear_val));
+    }
+}
+
+fn containsMutatingCypherClause(cypher: []const u8) bool {
+    var i: usize = 0;
+    while (i < cypher.len) {
+        const ch = cypher[i];
+        // Skip string literals (`'...'`, `"..."`) and backtick-quoted identifiers.
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            const quote = ch;
+            i += 1;
+            while (i < cypher.len) : (i += 1) {
+                if (cypher[i] == '\\' and i + 1 < cypher.len) {
+                    i += 1;
+                    continue;
+                }
+                if (cypher[i] == quote) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        // Skip `$parameter` names and `.property` names.
+        if ((ch == '$' or ch == '.') and i + 1 < cypher.len and (std.ascii.isAlphabetic(cypher[i + 1]) or cypher[i + 1] == '_')) {
+            i += 1;
+            while (i < cypher.len and (std.ascii.isAlphanumeric(cypher[i]) or cypher[i] == '_')) : (i += 1) {}
+            continue;
+        }
+        if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            const start = i;
+            i += 1;
+            while (i < cypher.len and (std.ascii.isAlphanumeric(cypher[i]) or cypher[i] == '_')) : (i += 1) {}
+            const word = cypher[start..i];
+            for ([_][]const u8{ "CREATE", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "DROP" }) |kw| {
+                if (std.ascii.eqlIgnoreCase(word, kw)) return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn setNodeString(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, value: []const u8) !void {
@@ -6474,4 +6740,164 @@ test "LatticeDB 0.24.0 conjunctive match_all_terms FTS and scoped 4-tier resolve
         if (std.mem.eql(u8, ch.qid, "q_msg_hop2")) saw_hop2 = true;
     }
     try std.testing.expect(saw_hop2);
+}
+
+test "lattice cypher: LPR1 packed decoder, typed numericValue and eventStartMs properties, indexDirectory, and native Cypher aggregation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct unit test of LPR1 binary wire format decoding across NULL, BOOL, INT, FLOAT, STRING, LIST, MAP.
+    {
+        var lpr = std.ArrayList(u8).empty;
+        defer lpr.deinit(allocator);
+        var u32_buf: [4]u8 = undefined;
+        var i64_buf: [8]u8 = undefined;
+        var u64_buf: [8]u8 = undefined;
+
+        std.mem.writeInt(u32, &u32_buf, storage.lpr1_magic, .little);
+        try lpr.appendSlice(allocator, &u32_buf);
+        std.mem.writeInt(u32, &u32_buf, storage.lpr1_version, .little);
+        try lpr.appendSlice(allocator, &u32_buf);
+        std.mem.writeInt(u32, &u32_buf, 5, .little); // 5 columns
+        try lpr.appendSlice(allocator, &u32_buf);
+        std.mem.writeInt(u32, &u32_buf, 1, .little); // 1 row
+        try lpr.appendSlice(allocator, &u32_buf);
+
+        for ([_][]const u8{ "n", "flag", "ms", "amt", "tags" }) |col_name| {
+            std.mem.writeInt(u32, &u32_buf, @intCast(col_name.len), .little);
+            try lpr.appendSlice(allocator, &u32_buf);
+            try lpr.appendSlice(allocator, col_name);
+        }
+
+        // Cell 0: NULL (tag 0)
+        try lpr.append(allocator, 0);
+        // Cell 1: BOOL true (tag 1, 1)
+        try lpr.appendSlice(allocator, &.{ 1, 1 });
+        // Cell 2: INT 1700000000000 (tag 2)
+        try lpr.append(allocator, 2);
+        std.mem.writeInt(i64, &i64_buf, 1_700_000_000_000, .little);
+        try lpr.appendSlice(allocator, &i64_buf);
+        // Cell 3: FLOAT 42.75 (tag 3)
+        try lpr.append(allocator, 3);
+        std.mem.writeInt(u64, &u64_buf, @bitCast(@as(f64, 42.75)), .little);
+        try lpr.appendSlice(allocator, &u64_buf);
+        // Cell 4: LIST of 1 STRING "usd" (tag 7)
+        try lpr.append(allocator, 7);
+        std.mem.writeInt(u32, &u32_buf, 1, .little);
+        try lpr.appendSlice(allocator, &u32_buf);
+        try lpr.append(allocator, 4);
+        std.mem.writeInt(u32, &u32_buf, 3, .little);
+        try lpr.appendSlice(allocator, &u32_buf);
+        try lpr.appendSlice(allocator, "usd");
+
+        const decoded = try storage.decodeLpr1PackedResult(allocator, lpr.items);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 5), decoded.columns.len);
+        try std.testing.expectEqual(@as(usize, 1), decoded.rows.len);
+        try std.testing.expect(decoded.rows[0][0] == .null);
+        try std.testing.expectEqual(true, decoded.rows[0][1].bool);
+        try std.testing.expectEqual(@as(i64, 1_700_000_000_000), decoded.rows[0][2].int);
+        try std.testing.expectApproxEqAbs(@as(f64, 42.75), decoded.rows[0][3].float, 0.0001);
+        try std.testing.expectEqualStrings("usd", decoded.rows[0][4].list[0].string);
+    }
+
+    // 2. Live LatticeAdapter typed node properties + LPR1 Cypher query execution + mutating Cypher rejection.
+    var store = try TestStore.init("cypher_typed_props.lattice");
+    defer store.deinit();
+    var lattice_state = try store.open();
+    defer lattice_state.deinit();
+    const adapter = lattice_state.adapter();
+
+    try testPut(
+        adapter,
+        "q_msg_c1",
+        "Message",
+        "{\"kind\":\"message\",\"role\":\"user\",\"sessionId\":\"sc1\",\"createdAt\":\"2026-04-10T00:00:00Z\",\"content\":\"Paid $120 for staging load balancer\",\"projectId\":\"p_cypher\",\"deleted\":false}",
+    );
+    try testPut(
+        adapter,
+        "q_fact_c1",
+        "Fact",
+        "{\"kind\":\"fact\",\"slotKey\":\"infra.lb_cost\",\"text\":\"Staging load balancer cost $120\",\"value\":\"$120\",\"numericValue\":120,\"unit\":\"USD\",\"state\":\"current\",\"validFrom\":\"2026-04-10T00:00:00Z\",\"evidenceQid\":\"q_msg_c1\",\"projectId\":\"p_cypher\",\"deleted\":false}",
+    );
+    try testEdge(adapter, "q_e_c1", "q_fact_c1", "q_msg_c1", "EVIDENCED_BY", "{}");
+
+    try testPut(
+        adapter,
+        "q_msg_c2",
+        "Message",
+        "{\"kind\":\"message\",\"role\":\"user\",\"sessionId\":\"sc2\",\"createdAt\":\"2026-04-12T00:00:00Z\",\"content\":\"Paid $80 for staging load balancer\",\"projectId\":\"p_cypher\",\"deleted\":false}",
+    );
+
+    // Reject mutating Cypher through read-only `queryCypher`.
+    try std.testing.expectError(
+        error.InvalidRequest,
+        adapter.queryCypher(allocator, "CREATE (x:Rogue {name: 'bad'}) RETURN x", &.{}),
+    );
+
+    const min_ms = aggregation.parseTimestampToEpochMs("2026-04-01T00:00:00Z").?;
+    const cypher_res = try adapter.queryCypher(
+        allocator,
+        "MATCH (n:QuipuNode) WHERE n.projectId = $pid AND n.eventStartMs >= $minMs RETURN n.qid, n.numericValue, n.numericUnit, n.eventStartMs, n.predicateKey, n.speakerRole",
+        &.{
+            .{ .name = "pid", .value = .{ .string = "p_cypher" } },
+            .{ .name = "minMs", .value = .{ .int = min_ms } },
+        },
+    );
+    defer cypher_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), cypher_res.rows.len);
+
+    var saw_fact = false;
+    var saw_extracted_msg = false;
+    for (cypher_res.rows) |row| {
+        const qid = row[0].string;
+        if (std.mem.eql(u8, qid, "q_fact_c1")) {
+            saw_fact = true;
+            try std.testing.expectApproxEqAbs(@as(f64, 120.0), row[1].float, 0.0001);
+            try std.testing.expectEqualStrings("usd", row[2].string);
+            try std.testing.expect(row[3].int >= min_ms);
+            try std.testing.expectEqualStrings("infra.lb_cost", row[4].string);
+        } else if (std.mem.eql(u8, qid, "q_msg_c2")) {
+            saw_extracted_msg = true;
+            try std.testing.expectApproxEqAbs(@as(f64, 80.0), row[1].float, 0.0001);
+            try std.testing.expectEqualStrings("usd", row[2].string);
+            try std.testing.expectEqualStrings("user", row[5].string);
+        }
+    }
+    try std.testing.expect(saw_fact);
+    try std.testing.expect(saw_extracted_msg);
+
+    // Verify `aggregation.aggregate` uses native Cypher on `LatticeAdapter` (`usedNativeCypher == true`)
+    // and deduplicates `q_fact_c1` + `q_msg_c1` (`120 + 80 = 200`, NOT `120 + 120 + 80 = 320`)!
+    const agg_res = try aggregation.aggregate(allocator, .{
+        .store = adapter,
+        .scope = .{ .project_id = "p_cypher" },
+        .query = "Total staging load balancer spend",
+    });
+    defer agg_res.deinit(allocator);
+    try std.testing.expect(agg_res.usedNativeCypher);
+    try std.testing.expectEqual(@as(usize, 2), agg_res.matchedCount);
+    try std.testing.expectEqual(@as(usize, 2), agg_res.sessionCount);
+    try std.testing.expectApproxEqAbs(@as(f64, 200.0), agg_res.numericSum, 0.0001);
+
+    // 3. Native `indexDirectory` indexes a workspace directory cleanly while preserving `adapter.verify()`.
+    const ws_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/codebase", .{store.tmp.sub_path[0..]});
+    defer allocator.free(ws_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ws_dir);
+    const code_file_path = try std.fmt.allocPrint(allocator, "{s}/engine.zig", .{ws_dir});
+    defer allocator.free(code_file_path);
+    {
+        const cf = try std.Io.Dir.cwd().createFile(io, code_file_path, .{ .truncate = true });
+        defer cf.close(io);
+        try cf.writeStreamingAll(io, "pub fn computeChecksum(data: []const u8) u32 { return @intCast(data.len); }\n");
+    }
+
+    const idx_stats = try adapter.indexDirectory(allocator, ws_dir, .{});
+    try std.testing.expect(idx_stats.files_scanned >= 1);
+    try std.testing.expect(idx_stats.files_added >= 1);
+
+    const verify_issues = try adapter.verify(allocator);
+    defer freeIssues(allocator, verify_issues);
+    defer allocator.free(verify_issues);
+    try std.testing.expectEqual(@as(usize, 0), verify_issues.len);
 }
