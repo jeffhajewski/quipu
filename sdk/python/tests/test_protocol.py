@@ -117,6 +117,11 @@ class ProtocolFixtureTests(unittest.TestCase):
             "system.verify",
             "memory.core.consolidate",
             "memory.sleep.run",
+            "memory.metathink.run",
+            "memory.world.sync",
+            "memory.aggregate",
+            "memory.cartridge.export",
+            "memory.cartridge.list",
             "memory.preflight",
             "memory.zoom",
             "memory.branch.create",
@@ -873,6 +878,115 @@ class QuipuClientTests(unittest.TestCase):
             ro_client.remember(messages=[{"role": "user", "content": "blocked"}])
         with self.assertRaises(QuipuProtocolError):
             ro_client.sleep_run()
+
+    def test_metathink_world_sync_aggregate_cartridge_options_and_mounts(self):
+        opts = QuipuLaunchOptions(
+            binary="quipu-custom",
+            db_path="/tmp/main.lattice",
+            mounts=["/tmp/c1.lattice", "/tmp/c2.lattice"],
+            workspace_root="/workspace/repo",
+        )
+        self.assertEqual(
+            build_local_command(launch_options=opts),
+            [
+                "quipu-custom",
+                "--db",
+                "/tmp/main.lattice",
+                "--mount",
+                "/tmp/c1.lattice",
+                "--mount",
+                "/tmp/c2.lattice",
+                "--workspace-root",
+                "/workspace/repo",
+                "serve-stdio",
+            ],
+        )
+        self.assertEqual(
+            build_dashboard_command(
+                binary="quipu",
+                db_path="/tmp/main.lattice",
+                mounts=["/tmp/c1.lattice"],
+                workspace_root="/workspace/repo",
+                read_only=True,
+                port=7338,
+            ),
+            [
+                "quipu",
+                "--db",
+                "/tmp/main.lattice",
+                "--mount",
+                "/tmp/c1.lattice",
+                "--workspace-root",
+                "/workspace/repo",
+                "dashboard",
+                "--read-only",
+                "--port",
+                "7338",
+            ],
+        )
+
+        calls = []
+
+        def fake_transport(req):
+            calls.append(req)
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True, "method": req["method"]}}
+
+        client = Quipu(transport=fake_transport)
+        client.metathink_run(scope={"projectId": "repo:quipu"}, mode="auto", limit=15)
+        client.sleep_run(scope={"projectId": "repo:quipu"}, waves=2, metathink=True)
+        client.world_sync(scope={"projectId": "repo:quipu"}, workspace_root="/workspace/repo", dry_run=True)
+        client.aggregate(scope={"projectId": "repo:quipu"}, slot_key="project.dep", include_evidence=True)
+        client.cartridge_export(output_path="/tmp/pack.lattice", name="pack", include_raw=False)
+        client.cartridge_list()
+        client.retrieve(
+            query="Aggregate dependencies",
+            thinking_mode="aggregative",
+            options={"cacheLayout": "two_tier", "salienceThreshold": 0.4, "twoHop": True},
+        )
+
+        self.assertEqual(
+            [c["method"] for c in calls],
+            [
+                "memory.metathink.run",
+                "memory.sleep.run",
+                "memory.world.sync",
+                "memory.aggregate",
+                "memory.cartridge.export",
+                "memory.cartridge.list",
+                "memory.retrieve",
+            ],
+        )
+        self.assertTrue(calls[1]["params"]["metathink"])
+        self.assertEqual(calls[2]["params"]["workspaceRoot"], "/workspace/repo")
+        self.assertTrue(calls[2]["params"]["dryRun"])
+        self.assertEqual(calls[6]["params"]["options"]["thinkingMode"], "aggregative")
+        self.assertEqual(calls[6]["params"]["options"]["cacheLayout"], "two_tier")
+        self.assertEqual(calls[6]["params"]["options"]["salienceThreshold"], 0.4)
+        self.assertTrue(calls[6]["params"]["options"]["twoHop"])
+
+        for bad_method, bad_params in (
+            ("memory.metathink.run", {"mode": "bad"}),
+            ("memory.metathink.run", {"limit": 0}),
+            ("memory.cartridge.export", {}),
+            ("memory.retrieve", {"query": "q", "options": {"cacheLayout": "bad"}}),
+            ("memory.retrieve", {"query": "q", "options": {"salienceThreshold": 1.2}}),
+            ("memory.retrieve", {"query": "q", "options": {"salienceThreshold": True}}),
+            ("memory.retrieve", {"query": "q", "options": {"twoHop": "yes"}}),
+        ):
+            with self.subTest(method=bad_method, params=bad_params):
+                with self.assertRaises(QuipuProtocolError):
+                    validate_rpc_params(bad_method, bad_params)
+
+        ro_client = Quipu(transport=fake_transport, read_only=True)
+        ro_client.aggregate(query="all facts")
+        ro_client.cartridge_list()
+        ro_client.world_sync(dry_run=True)
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.metathink_run()
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.world_sync(dry_run=False)
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.cartridge_export(output_path="/tmp/pack.lattice")
 
 
 if __name__ == "__main__":

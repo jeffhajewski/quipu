@@ -4,7 +4,7 @@ See [../SPEC.md](../SPEC.md) for the full design. This file tracks implemented p
 
 ## Methods
 
-The daemon dispatches twenty public JSON-RPC methods (`Runtime.dispatch`)
+The daemon dispatches twenty-five public JSON-RPC methods (`Runtime.dispatch`)
 wrapped by the TypeScript SDK (`@quipu/memory`), Python SDK (`quipu-memory`),
 and MCP server (`quipu-mcp`), alongside six operational job-runner methods and
 internal Quipu Studio dashboard endpoints.
@@ -23,7 +23,12 @@ internal Quipu Studio dashboard endpoints.
 | `memory.core.get` | reads the core memory blocks of a scope | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
 | `memory.core.update` | writes, appends, or replaces a core memory block | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
 | `memory.core.consolidate` | deterministically compiles a core block from a scope's live memories | [Core Consolidation](#core-consolidation) |
-| `memory.sleep.run` | runs multi-wave sleep-time rumination, contradiction resolution, playbook compilation, Leiden community synthesis, and synaptic decay | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.sleep.run` | runs multi-wave sleep-time rumination, contradiction resolution, playbook compilation, Leiden community synthesis, synaptic decay, and optional `metathink` | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.metathink.run` | runs second-order retrieval autopsy (`searchCues`), abstraction hygiene (`scope_qualified`), and `Inquiry` ("Lines of Thought") synthesis | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.world.sync` | audits workspace file/git state against anchored beliefs and flags drifted claims as `state: "suspect"` | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.aggregate` | runs exhaustive set-level, slot, and quantitative aggregation over scoped memories | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.cartridge.export` | exports a scope-filtered portable `.lattice` knowledge cartridge | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.cartridge.list` | lists read-only `.lattice` knowledge cartridges mounted via `--mount` | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
 | `memory.preflight` | sub-5ms pre-action guardrail check returning landmines, dead-ends, playbooks, wakeups, and contradictions | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
 | `memory.zoom` | multi-resolution provenance drill-down (`depth: 1..3`) from abstract memories to raw evidence | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
 | `memory.branch.create` | creates an instant Copy-on-Write speculative memory branch | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
@@ -87,15 +92,18 @@ forgets the block. It makes no model call.
 
 ## MCP Adapter
 
-`mcp/src/server.mjs` (`quipu-mcp`) exposes all twenty public methods as MCP
+`mcp/src/server.mjs` (`quipu-mcp`) exposes all twenty-five public methods as MCP
 tools (`quipu_health`, `quipu_verify`, `quipu_remember`, `quipu_retrieve`,
 `quipu_answer`, `quipu_search`, `quipu_inspect`, `quipu_forget`,
 `quipu_feedback`, `quipu_core_get`, `quipu_core_update`,
-`quipu_core_consolidate`, `quipu_sleep`, `quipu_preflight`, `quipu_zoom`,
+`quipu_core_consolidate`, `quipu_sleep`, `quipu_metathink_run`,
+`quipu_world_sync`, `quipu_aggregate`, `quipu_cartridge_export`,
+`quipu_cartridge_list`, `quipu_preflight`, `quipu_zoom`,
 `quipu_branch_create`, `quipu_branch_list`, `quipu_branch_diff`,
 `quipu_branch_merge`, `quipu_branch_abort`) along with turn-0 working-memory
 resources, automatic workspace scoping, and LatticeDB 0.24.0 daemon flag
-passthrough:
+passthrough (`--mount` / `QUIPU_MOUNTS`, `--workspace-root` /
+`QUIPU_WORKSPACE_ROOT`):
 
 - **Default & git auto-scoping:** At CLI startup, `quipu-mcp` resolves a default
   scope from `--project` / `--user` / `--tenant` / `--agent` flags,
@@ -161,24 +169,31 @@ passthrough:
   `query_expansion_failed` warning. `memory.answer` accepts it too. The trace
   and `answerTrace` gain a `queryExpansion` block. See
   [algorithms.md](algorithms.md#query-expansion).
-- `options.thinkingMode` (`auto` by default, `convergent`, `continuation`, or
-  `expansive`; also accepted at top-level in the TypeScript/Python SDKs and MCP
-  tools), accepted by both `memory.retrieve` and `memory.answer`, selects the
-  cognitive retrieval mode:
+- `options.thinkingMode` (`auto` by default, `convergent`, `continuation`,
+  `expansive`, or `aggregative`; also accepted at top-level in the
+  TypeScript/Python SDKs and MCP tools), accepted by both `memory.retrieve` and
+  `memory.answer`, selects the cognitive retrieval mode:
   - `auto` classifies the query intent automatically and routes to the matching
     cognitive strategy without manual tuning.
   - `convergent` optimizes for high-precision facts, constraints, and
     procedures.
   - `continuation` reconstructs the active reasoning frontier, open or falsified
-    hypotheses, prospective clues, and recent execution trajectory (`observation`
-    and `tool` items).
+    hypotheses, open `inquiry` Lines of Thought, prospective clues, and recent
+    execution trajectory (`observation` and `tool` items).
   - `expansive` surfaces cross-domain structural analogies, bridges distinct
-    topic clusters, and reserves budget for boundary anomalies and
-    counter-constraints.
+    topic clusters, surfaces open `inquiry` Lines of Thought, and reserves
+    budget for boundary anomalies and counter-constraints.
+  - `aggregative` gathers exhaustive set-level and multi-slot enumerations across
+    the scope rather than top-k needle truncation.
   - Cognitive retrieval can surface derived cognitive item types `mechanism`,
-    `hypothesis`, `causal_rule`, `playbook`, and `contradiction` (alongside
-    `pattern`, `observation`, and `tool`), and `context.patterns` may carry
-    multiple pattern or cognitive items in `continuation` and `expansive` modes.
+    `hypothesis`, `causal_rule`, `playbook`, `contradiction`, and `inquiry`
+    (alongside `pattern`, `observation`, and `tool`), and `context.patterns` may
+    carry multiple pattern or cognitive items in `continuation` and `expansive`
+    modes.
+- `options.cacheLayout` (`"single"` or prefix-stable `"two_tier"`),
+  `options.salienceThreshold` (`0..1`), and `options.twoHop` (`boolean`) allow
+  host runtimes and `quipu hook` integrations to preserve KV-cache prefixes,
+  gate low-salience prompt injections, and control 2-hop graph bridge expansion.
 
 The prompt is assembled from the structured context sections, so callers that need typed memory should use `result.context` and callers that need direct model input can use `result.prompt`. Derived memory renders in its own sections with state and validity dates. Raw evidence is grouped by session in chronological order, with dated session headers and `[qid] speaker: text` lines. When `time.validAt` is set, the prompt starts with `Current date: YYYY-MM-DD (Weekday)`. See [algorithms.md](algorithms.md#context-rendering).
 
@@ -408,14 +423,44 @@ Quipu learns associative co-utility links (`SYNAPSE` directed edges, QID prefix
 
 - **`memory.sleep.run`:** Runs iterative multi-wave offline consolidation
   (`scope?`, `mode?: "auto" | "llm_only" | "deterministic"`, `waves?: 1..5`,
-  `owner?`, `branchId?`). Wave 1 drains pending entity, extract, consolidate,
-  summary, pattern, and cognitive jobs. Waves 2–3 detect and resolve
-  `Contradiction` nodes, compile procedural `Playbook` nodes, and run a
-  **topological CSR Leiden community wave** (`CALL algo.leiden`, stored with
-  `synthesisMethod: "leiden_community"`) that discovers non-local multi-session
-  clusters connected across shared entities, provenance, or `SYNAPSE` edges and
-  distills grounded cross-session `Fact` / `Preference` insights (`q_ins_...`).
-  Wave 4 calibrates outcome reliability and decays `SYNAPSE` posteriors.
+  `metathink?: boolean`, `owner?`, `branchId?`). Wave 1 drains pending entity,
+  extract, consolidate, summary, pattern, and cognitive jobs. Waves 2–3 detect
+  and resolve `Contradiction` nodes, compile procedural `Playbook` nodes, and
+  run a **topological CSR Leiden community wave** (`CALL algo.leiden`, stored
+  with `synthesisMethod: "leiden_community"`) that discovers non-local
+  multi-session clusters connected across shared entities, provenance, or
+  `SYNAPSE` edges and distills grounded cross-session `Fact` / `Preference`
+  insights (`q_ins_...`). Wave 4 calibrates outcome reliability, decays
+  `SYNAPSE` posteriors, and—when `metathink: true`—runs `memory.metathink.run`.
+- **`memory.metathink.run`:** Runs second-order cognitive metathinking (`scope?`,
+  `mode?: "auto" | "llm" | "deterministic"`, `limit?`, `branchId?`) returning
+  `{ mode, retrievalsAudited, searchCuesAdded, factsAudited, factsQualified,
+  inquiriesWritten, inquiriesOpen, inquiryQids }`:
+  1. *Retrieval Autopsy:* Enriches missed or budget-truncated target memories
+     with up to 6 compact `searchCues` phrases while preserving raw
+     `content`/`text` verbatim.
+  2. *Abstraction Hygiene:* Audits `current` `Fact` / `Preference` / `Procedure`
+     nodes against `EVIDENCED_BY` raw `Message` quotes (batched up to 12 pairs
+     per JSON LLM call plus structural speaker/qualifier checks), marking
+     decontextualized claims with `metathinkAudit: "scope_qualified"`,
+     `auditNote`, and `confidence <= 0.55`.
+  3. *Generative Lines of Thought (`Inquiry` nodes, `q_inq_...`):* Synthesizes
+     idempotent open `Inquiry` nodes (`question`, `rationale`,
+     `suggestedQueries`, `priority`, `status: "open"`, `EVIDENCED_BY` edges;
+     deduplicated at Jaccard `>= 0.55`) across unresolved `Contradiction`s,
+     near-promotion `Hypothesis` nodes, and disconnected high-degree `Entity` /
+     `Mechanism` clusters.
+- **`memory.world.sync`:** Audits workspace files and git state (`scope?`,
+  `workspaceRoot?`, `paths?`, `gitHead?`, `dryRun?`) against anchored claims,
+  transitioning drifted claims to `state: "suspect"`.
+- **`memory.aggregate`:** Executes exhaustive set-level, slot, and quantitative
+  aggregations (`query?`, `scope?`, `slotKey?`, `operation?`, `groupBy?`,
+  `time?`, `includeEvidence?`) without top-k prompt truncation.
+- **`memory.cartridge.export` & `memory.cartridge.list` (`quipu cartridge`,
+  `--mount <path>`):** Exports portable `.lattice` knowledge cartridges
+  (`outputPath`, `name?`, `scope?`, `labels?`, `includeRaw?`,
+  `maxPrivacyClass?`) and lists read-only cartridges mounted via repeatable
+  `--mount <path>`.
 - **`memory.preflight`:** Sub-5ms zero-LLM pre-action check (`scope?`,
   `intent?`, `toolName?`, `command?`, `filePaths?`, `stateTags?`, `limit?`,
   `branchId?`) returning matching `landmines` (hazardous `CausalRule`s),

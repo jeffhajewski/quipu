@@ -13,6 +13,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const MAX_STDERR_CHARS = 8_192;
 
 const SEARCH_MODES = ["fts", "vector", "hybrid", "graph"];
+const THINKING_MODES_ENUM = ["auto", "convergent", "continuation", "expansive", "aggregative"];
 const NEEDS_ENUM = ["core", "current_facts", "preferences", "procedural", "recent_episodes", "raw"];
 const SCOPE_FIELDS = ["tenantId", "userId", "agentId", "projectId"];
 const SCOPED_TOOLS = new Set([
@@ -24,6 +25,10 @@ const SCOPED_TOOLS = new Set([
   "quipu_core_update",
   "quipu_core_consolidate",
   "quipu_sleep",
+  "quipu_metathink_run",
+  "quipu_world_sync",
+  "quipu_aggregate",
+  "quipu_cartridge_export",
   "quipu_preflight",
   "quipu_branch_abort",
 ]);
@@ -119,7 +124,7 @@ const TOOL_DEFINITIONS = [
           items: { type: "string", enum: NEEDS_ENUM },
         },
         time: { $ref: "#/$defs/time" },
-        thinkingMode: { type: "string", enum: ["auto", "convergent", "continuation", "expansive"] },
+        thinkingMode: { type: "string", enum: THINKING_MODES_ENUM },
         options: { $ref: "#/$defs/retrieveOptions" },
         branchId: { type: "string" },
       },
@@ -330,8 +335,119 @@ const TOOL_DEFINITIONS = [
         scope: { $ref: "#/$defs/scope" },
         mode: { type: "string", enum: ["auto", "llm_only", "llm-only", "deterministic"] },
         waves: { type: "integer", minimum: 1, maximum: 5 },
+        metathink: { type: "boolean" },
         owner: { type: "string" },
         branchId: { type: "string" },
+      },
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_metathink_run",
+    method: "memory.metathink.run",
+    description:
+      "Run second-order metathinking over the memory graph: retrieval autopsy & self-healing searchCues, abstraction hygiene audit, and epistemic Inquiry ('Lines of Thought') synthesis.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { $ref: "#/$defs/scope" },
+        mode: { type: "string", enum: ["auto", "llm", "llm_only", "llm-only", "deterministic"] },
+        limit: { type: "integer", minimum: 1 },
+        branchId: { type: "string" },
+      },
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_world_sync",
+    method: "memory.world.sync",
+    description:
+      "Synchronize memory beliefs against workspace file/git changes and flag potentially drifted claims with state 'suspect'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { $ref: "#/$defs/scope" },
+        workspaceRoot: { type: ["string", "null"] },
+        paths: { type: "array", items: { type: "string" } },
+        filePaths: { type: "array", items: { type: "string" } },
+        gitHead: { type: ["string", "null"] },
+        commitSha: { type: ["string", "null"] },
+        mode: { type: "string" },
+        dryRun: { type: "boolean" },
+        limit: { type: "integer", minimum: 1 },
+        branchId: { type: "string" },
+      },
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_aggregate",
+    method: "memory.aggregate",
+    description:
+      "Run exhaustive set-level, temporal, or quantitative aggregation over scoped memories without top-k truncation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        scope: { $ref: "#/$defs/scope" },
+        slotKey: { type: "string" },
+        subject: { type: "string" },
+        attribute: { type: "string" },
+        label: { type: "string" },
+        labels: { type: "array", items: { type: "string" } },
+        operation: { type: "string" },
+        op: { type: "string" },
+        groupBy: { type: "string" },
+        time: { $ref: "#/$defs/time" },
+        mode: { type: "string", enum: SEARCH_MODES },
+        limit: { type: "integer", minimum: 1 },
+        includeEvidence: { type: "boolean" },
+        includeSuperseded: { type: "boolean" },
+        includeDebug: { type: "boolean" },
+        branchId: { type: "string" },
+      },
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_cartridge_export",
+    method: "memory.cartridge.export",
+    description:
+      "Export a portable, scope-filtered `.lattice` knowledge cartridge suitable for read-only `--mount` attachment.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        outputPath: { type: "string", minLength: 1 },
+        path: { type: "string", minLength: 1 },
+        name: { type: "string" },
+        description: { type: "string" },
+        version: { type: "string" },
+        scope: { $ref: "#/$defs/scope" },
+        labels: { type: "array", items: { type: "string" } },
+        includeRaw: { type: "boolean" },
+        includeEpisodes: { type: "boolean" },
+        maxPrivacyClass: { type: "string", enum: ["public", "normal", "private", "secret"] },
+        privacyMax: { type: "string", enum: ["public", "normal", "private", "secret"] },
+        encryptionKey: { type: "string" },
+        overwrite: { type: "boolean" },
+        branchId: { type: "string" },
+      },
+      additionalProperties: false,
+      $defs: sharedDefs(),
+    },
+  },
+  {
+    name: "quipu_cartridge_list",
+    method: "memory.cartridge.list",
+    description: "List read-only knowledge cartridges currently mounted in the Quipu runtime.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { $ref: "#/$defs/scope" },
       },
       additionalProperties: false,
       $defs: sharedDefs(),
@@ -555,7 +671,10 @@ function sharedDefs() {
     factKeys: { type: "boolean" },
     facts: { type: "boolean" },
     queryExpansion: { type: "string", enum: ["off", "rules", "llm"] },
-    thinkingMode: { type: "string", enum: ["auto", "convergent", "continuation", "expansive"] },
+    thinkingMode: { type: "string", enum: THINKING_MODES_ENUM },
+    cacheLayout: { type: "string", enum: ["single", "two_tier"] },
+    salienceThreshold: { type: "number", minimum: 0, maximum: 1 },
+    twoHop: { type: "boolean" },
     format: { type: "string", enum: ["prompt", "json"] },
   };
   return {
@@ -723,6 +842,16 @@ export function buildCoreStdioArgs(options = {}) {
   }
   if (options.background) args.push("--background", options.background);
   if (options.consolidate) args.push("--consolidate", options.consolidate);
+  if (Array.isArray(options.mounts)) {
+    for (const mountPath of options.mounts) {
+      if (typeof mountPath === "string" && mountPath.trim().length > 0) {
+        args.push("--mount", mountPath.trim());
+      }
+    }
+  }
+  if (typeof options.workspaceRoot === "string" && options.workspaceRoot.trim().length > 0) {
+    args.push("--workspace-root", options.workspaceRoot.trim());
+  }
   args.push("serve-stdio");
   return args;
 }
@@ -748,6 +877,8 @@ export function resolveCliMcpOptions({ argv = [], env = process.env, cwd = proce
   let cognitionMode;
   let background;
   let consolidate;
+  const cliMounts = [];
+  let workspaceRoot;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -793,6 +924,16 @@ export function resolveCliMcpOptions({ argv = [], env = process.env, cwd = proce
       background = argv[++i];
     } else if (arg === "--consolidate" && i + 1 < argv.length) {
       consolidate = argv[++i];
+    } else if (arg === "--mount" && i + 1 < argv.length) {
+      const mp = nonEmptyTrimmed(argv[++i]);
+      if (mp) cliMounts.push(mp);
+    } else if (arg.startsWith("--mount=")) {
+      const mp = nonEmptyTrimmed(arg.slice("--mount=".length));
+      if (mp) cliMounts.push(mp);
+    } else if (arg === "--workspace-root" && i + 1 < argv.length) {
+      workspaceRoot = argv[++i];
+    } else if (arg.startsWith("--workspace-root=")) {
+      workspaceRoot = arg.slice("--workspace-root=".length);
     }
   }
 
@@ -812,6 +953,15 @@ export function resolveCliMcpOptions({ argv = [], env = process.env, cwd = proce
   const resolvedCognitionMode = nonEmptyTrimmed(cognitionMode) ?? nonEmptyTrimmed(env?.QUIPU_COGNITION_MODE);
   const resolvedBackground = nonEmptyTrimmed(background) ?? nonEmptyTrimmed(env?.QUIPU_BACKGROUND);
   const resolvedConsolidate = nonEmptyTrimmed(consolidate) ?? nonEmptyTrimmed(env?.QUIPU_CONSOLIDATE);
+  const envMountsRaw = nonEmptyTrimmed(env?.QUIPU_MOUNTS) ?? nonEmptyTrimmed(env?.QUIPU_MOUNT);
+  const envMounts = envMountsRaw
+    ? envMountsRaw
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+    : [];
+  const resolvedMounts = cliMounts.length > 0 ? cliMounts : envMounts;
+  const resolvedWorkspaceRoot = nonEmptyTrimmed(workspaceRoot) ?? nonEmptyTrimmed(env?.QUIPU_WORKSPACE_ROOT);
 
   const autoScope = cliAutoScope ?? !isAutoScopeDisabled(env?.QUIPU_MCP_AUTO_SCOPE);
   const envScope = sanitizeScope({
@@ -836,6 +986,8 @@ export function resolveCliMcpOptions({ argv = [], env = process.env, cwd = proce
   if (resolvedRerankerUrl) coreEnv.QUIPU_RERANKER_URL = resolvedRerankerUrl;
   if (resolvedRerankerModel) coreEnv.QUIPU_RERANKER_MODEL = resolvedRerankerModel;
   if (resolvedEncryptionKey) coreEnv.QUIPU_ENCRYPTION_KEY = resolvedEncryptionKey;
+  if (resolvedWorkspaceRoot) coreEnv.QUIPU_WORKSPACE_ROOT = resolvedWorkspaceRoot;
+  if (resolvedMounts.length > 0) coreEnv.QUIPU_MOUNTS = resolvedMounts.join(",");
 
   const launchConfig = {
     dbPath: resolvedDbPath,
@@ -852,6 +1004,8 @@ export function resolveCliMcpOptions({ argv = [], env = process.env, cwd = proce
     cognitionMode: resolvedCognitionMode,
     background: resolvedBackground,
     consolidate: resolvedConsolidate,
+    mounts: resolvedMounts,
+    workspaceRoot: resolvedWorkspaceRoot,
   };
 
   return {

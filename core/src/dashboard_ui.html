@@ -328,6 +328,53 @@
   .pill-patterns { background: var(--warn-soft); color: var(--warn); border-color: rgba(180, 105, 14, 0.22); }
   .pill-episodes { background: var(--bg-well); color: var(--ink-muted); border-color: var(--line); }
   .pill-danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(197, 48, 48, 0.25); }
+  .pill-inquiry { background: rgba(14, 116, 144, 0.11); color: #0E7490; border-color: rgba(14, 116, 144, 0.28); }
+  .pill-suspect { background: rgba(217, 119, 6, 0.13); color: #B45309; border-color: rgba(217, 119, 6, 0.34); }
+  .pill-qualified { background: rgba(71, 85, 105, 0.12); color: #334155; border-color: rgba(71, 85, 105, 0.28); }
+  [data-theme="dark"] .pill-inquiry { background: rgba(34, 211, 238, 0.14); color: #67E8F9; border-color: rgba(34, 211, 238, 0.32); }
+  [data-theme="dark"] .pill-suspect { background: rgba(251, 191, 36, 0.15); color: #FCD34D; border-color: rgba(251, 191, 36, 0.34); }
+  [data-theme="dark"] .pill-qualified { background: rgba(148, 163, 184, 0.16); color: #CBD5E1; border-color: rgba(148, 163, 184, 0.30); }
+
+  .inquiry-queries-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+
+  .inquiry-query-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(14, 116, 144, 0.28);
+    background: rgba(14, 116, 144, 0.07);
+    color: #0E7490;
+    font-size: 11px;
+    font-weight: 560;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+  }
+  .inquiry-query-btn:hover { background: #0E7490; border-color: #0E7490; color: #FFFFFF; }
+  .inquiry-query-btn:active { transform: translateY(1px) scale(0.98); }
+  [data-theme="dark"] .inquiry-query-btn {
+    border-color: rgba(34, 211, 238, 0.30);
+    background: rgba(34, 211, 238, 0.09);
+    color: #67E8F9;
+  }
+  [data-theme="dark"] .inquiry-query-btn:hover { background: #0891B2; border-color: #22D3EE; color: #FFFFFF; }
+
+  .audit-inline-note {
+    font-size: 11.2px;
+    line-height: 1.4;
+    padding: 4px 8px;
+    border-radius: 5px;
+    background: var(--bg-well);
+    border-left: 2px solid var(--warn);
+    color: var(--ink-secondary);
+  }
 
   .qid-chip {
     display: inline-flex;
@@ -1418,6 +1465,11 @@
         <span>Sleep Cycle</span>
       </button>
 
+      <button id="btnHeaderMetathink" class="btn btn-sm write-only" title="Run second-order Metathinking: retrieval autopsy, abstraction hygiene, and Lines of Thought">
+        <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><polygon points="8,4.2 9.4,8 8,11.8 6.6,8"/></svg>
+        <span>Run Metathink</span>
+      </button>
+
       <button id="btnQuickRemember" class="btn btn-sm btn-primary write-only" title="Store a new memory">
         <svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
         <span>Add Memory</span>
@@ -1489,6 +1541,7 @@
             <button class="facet-btn" data-cat="entities"><span>Entities &amp; People</span><span class="facet-count mono" id="cnt-entities">0</span></button>
             <button class="facet-btn" data-cat="summaries"><span>Topic Summaries</span><span class="facet-count mono" id="cnt-summaries">0</span></button>
             <button class="facet-btn" data-cat="patterns"><span>Patterns &amp; Insights</span><span class="facet-count mono" id="cnt-patterns">0</span></button>
+            <button class="facet-btn" data-cat="inquiries"><span>Lines of Thought</span><span class="facet-count mono" id="cnt-inquiries">0</span></button>
             <button class="facet-btn" data-cat="episodes"><span>Raw Turns</span><span class="facet-count mono" id="cnt-episodes">0</span></button>
             <button class="facet-btn" data-cat="tombstones"><span>Forgotten / Redacted</span><span class="facet-count mono" id="cnt-tombstones">0</span></button>
           </div>
@@ -1502,8 +1555,9 @@
               <select id="filterStateSelect" class="select">
                 <option value="">All States</option>
                 <option value="current">Current / Active</option>
+                <option value="suspect">Suspect (World Drift)</option>
                 <option value="superseded">Superseded (Historical)</option>
-                <option value="open">Open Threads</option>
+                <option value="open">Open Lines / Threads</option>
                 <option value="paused">Paused Threads</option>
               </select>
               <div class="field-help"><strong>Current</strong> = active truth; <strong>Superseded</strong> = older beliefs kept for history.</div>
@@ -1978,10 +2032,15 @@
                     </select>
                   </div>
                 </div>
-                <div style="display:flex;justify-content:flex-end">
+                <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+                  <button id="btnRunMetathink" class="btn" type="button" title="Run Retrieval Autopsy, Abstraction Hygiene, and Inquiry Lines of Thought (`memory.metathink.run`)">
+                    <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><polygon points="8,4.2 9.4,8 8,11.8 6.6,8"/></svg>
+                    <span>Run Metathink</span>
+                  </button>
                   <button id="btnRunSleepCycle" class="btn btn-primary" type="button">Run Sleep &amp; Rumination Cycle</button>
                 </div>
                 <div id="sleepOutputBox" class="study-content-box mono" style="font-size:11px;max-height:210px;overflow:auto;display:none"></div>
+                <div id="metathinkOutputBox" class="study-content-box mono" style="font-size:11px;max-height:220px;overflow:auto;display:none;margin-top:6px"></div>
               </div>
             </div>
 
@@ -2595,6 +2654,7 @@
       CausalRule: "Operational Rule",
       Playbook: "Compiled Playbook",
       Contradiction: "Belief Tension",
+      Inquiry: "Line of Thought",
       Message: "Conversation Turn",
       Observation: "Observation",
       ToolCall: "Tool Call",
@@ -2611,6 +2671,7 @@
       entities: "pill-entities",
       summaries: "pill-summaries",
       patterns: "pill-patterns",
+      inquiries: "pill-inquiry",
       episodes: "pill-episodes",
     };
     return map[cat] || "pill-summaries";
@@ -3003,9 +3064,15 @@
     },
     patterns: {
       title: "Patterns, Playbooks & Belief Tensions — Sleep-Time Cognition",
-      what: "Advanced cognitive artifacts synthesized across episodes: procedural `Playbooks`, `Operational Rules`, `Mechanisms`, `Open Hypotheses` (including `falsified` dead-ends), and `Contradictions`.",
+      what: "Advanced cognitive artifacts synthesized across episodes: procedural `Playbooks`, `Operational Rules`, `Mechanisms`, `Open Hypotheses` (including `falsified` dead-ends), `Contradictions`, and `Inquiry` Lines of Thought.",
       why: "Transforms passive chat storage into procedural intelligence — giving agents step-by-step checklists, reliability scores (`alpha/beta`), and pre-action hazard warnings.",
-      how: "Click any Playbook or Belief Tension to study its trigger pattern, steps, avoidance notes, or conflicting claims; generate new ones via Sleep Cycle in Write & Ops.",
+      how: "Click any Playbook, Line of Thought, or Belief Tension to study its rationale or click a suggested query to test it in Studio Q&A.",
+    },
+    inquiries: {
+      title: "Lines of Thought (`Inquiry`) — Second-Order Metathinking",
+      what: "Open investigative questions (`q_inq_...`) synthesized by `memory.metathink.run` over unresolved `Contradictions`, near-promotion `Hypotheses`, and disconnected high-degree `Entity` / `Mechanism` clusters.",
+      why: "Surfaces what the memory graph does NOT yet know or reconcile — guiding agents under `expansive` and `continuation` thinking modes toward highest-leverage questions.",
+      how: "Click any suggested query pill directly on a Line of Thought card to launch it immediately in the Studio Q&A workbench.",
     },
     episodes: {
       title: "Raw Turns — Immutable Ground-Truth Evidence",
@@ -3154,7 +3221,7 @@
       });
       const data = await api("/api/memories?" + qs);
       const cc = data.categoryCounts || {};
-      ["all", "core", "facts", "entities", "summaries", "patterns", "episodes", "tombstones"].forEach((k) => {
+      ["all", "core", "facts", "entities", "summaries", "patterns", "inquiries", "episodes", "tombstones"].forEach((k) => {
         const el = $(`cnt-${k}`);
         if (el) el.textContent = (cc[k] ?? 0).toLocaleString();
       });
@@ -3337,12 +3404,27 @@
 
     listEl.innerHTML = items.map((it) => {
       const selected = it.qid === state.selectedMemoryQid ? " selected" : "";
-      const pillCls = pillClassForCategory(it.category, it.deleted);
-      const stateBadge = it.state === "superseded"
-        ? '<span class="pill pill-summaries">superseded</span>'
-        : (it.state === "paused" || it.state === "open")
-          ? `<span class="pill pill-patterns">${escapeHtml(it.state)}</span>`
-          : "";
+      const isInquiry = it.label === "Inquiry";
+      const pillCls = isInquiry ? "pill-inquiry" : pillClassForCategory(it.category, it.deleted);
+      const badgeIcon = isInquiry
+        ? '<svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><polygon points="8,4.2 9.4,8 8,11.8 6.6,8"/></svg>'
+        : "";
+      const stateBadge = it.state === "suspect"
+        ? '<span class="pill pill-suspect" title="Flagged as suspect by World-Drift Sync"><svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><polygon points="8,2.2 14.2,13.2 1.8,13.2"/><line x1="8" y1="6.2" x2="8" y2="9.6"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/></svg><span>world drift: suspect</span></span>'
+        : it.state === "superseded"
+          ? '<span class="pill pill-summaries">superseded</span>'
+          : (it.state === "paused" || it.state === "open" || (isInquiry && (it.status || "open") === "open"))
+            ? `<span class="pill ${isInquiry ? "pill-inquiry" : "pill-patterns"}">${escapeHtml(isInquiry ? (it.status || "open") : it.state)}</span>`
+            : "";
+      const auditBadge = it.metathinkAudit === "scope_qualified"
+        ? `<span class="pill pill-qualified" title="${escapeHtml(it.auditNote || "Decontextualized claim scope-qualified by Metathink")}"><svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><path d="M8 2.2L13 4.4v3.8c0 3.1-2.1 5.1-5 6-2.9-.9-5-2.9-5-6V4.4L8 2.2z"/></svg><span>scope qualified</span></span>`
+        : "";
+      const cuesBadge = Array.isArray(it.searchCues) && it.searchCues.length > 0
+        ? `<span class="pill pill-entities mono" title="Self-healing latent searchCues: ${escapeHtml(it.searchCues.join(", "))}">+${it.searchCues.length} cue${it.searchCues.length === 1 ? "" : "s"}</span>`
+        : "";
+      const prioBadge = isInquiry && typeof it.priority === "number"
+        ? `<span class="pill pill-inquiry mono">p=${it.priority.toFixed(2)}</span>`
+        : "";
       const privBadge = it.privacyClass && it.privacyClass !== "normal"
         ? `<span class="pill ${it.privacyClass === "secret" ? "pill-danger" : "pill-patterns"}">${escapeHtml(it.privacyClass)}</span>`
         : "";
@@ -3352,19 +3434,38 @@
       const scoreBadge = typeof it.score === "number"
         ? `<span class="pill pill-entities mono">score ${it.score.toFixed(3)}</span>`
         : "";
+      const suggested = isInquiry && Array.isArray(it.suggestedQueries) ? it.suggestedQueries : [];
+      const auditInlineHtml = (it.metathinkAudit === "scope_qualified" && it.auditNote)
+        ? `<div class="audit-inline-note"><strong>Metathink Hygiene:</strong> ${escapeHtml(it.auditNote)}${typeof it.confidence === "number" ? ` <span class="mono">(conf ${it.confidence.toFixed(2)})</span>` : ""}</div>`
+        : (it.state === "suspect" && it.driftReason)
+          ? `<div class="audit-inline-note"><strong>World Drift:</strong> ${escapeHtml(it.driftReason)}</div>`
+          : "";
+      const suggestedHtml = suggested.length
+        ? `<div class="inquiry-queries-bar">${suggested.slice(0, 3).map((sq) => `
+            <button type="button" class="inquiry-query-btn" data-ask-query="${escapeHtml(sq)}" title="Ask this Line of Thought directly in Studio Q&amp;A">
+              <svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><line x1="3" y1="8" x2="12.5" y2="8"/><polyline points="8.8,4.2 12.8,8 8.8,11.8"/></svg>
+              <span>${escapeHtml(sq)}</span>
+            </button>
+          `).join("")}</div>`
+        : "";
 
       return `
         <div class="memory-row${selected}" data-qid="${escapeHtml(it.qid)}">
           <div class="memory-row-top">
             <div class="memory-row-badges">
-              <span class="pill ${pillCls}">${escapeHtml(humanLabel(it.label))}</span>
+              <span class="pill ${pillCls}">${badgeIcon}<span>${escapeHtml(humanLabel(it.label))}</span></span>
               ${stateBadge}
+              ${auditBadge}
+              ${cuesBadge}
+              ${prioBadge}
               ${privBadge}
-              <span class="memory-row-title">${escapeHtml(it.title || it.qid)}</span>
+              <span class="memory-row-title">${escapeHtml(it.question || it.title || it.qid)}</span>
             </div>
             <div style="display:flex;gap:5px;flex-shrink:0">${scoreBadge}${hitsBadge}</div>
           </div>
-          <div class="memory-row-text">${escapeHtml(it.text)}</div>
+          <div class="memory-row-text">${escapeHtml(isInquiry ? (it.rationale || it.text) : it.text)}</div>
+          ${auditInlineHtml}
+          ${suggestedHtml}
           <div class="memory-row-foot mono">
             <span>${escapeHtml(it.qid)}</span>
             ${it.projectId ? `<span>· ${escapeHtml(it.projectId)}</span>` : ""}
@@ -3380,6 +3481,12 @@
 
     listEl.querySelectorAll(".memory-row").forEach((row) => {
       row.addEventListener("click", (e) => {
+        const askBtn = e.target.closest("[data-ask-query]");
+        if (askBtn) {
+          e.stopPropagation();
+          launchStudioQaQuery(askBtn.dataset.askQuery);
+          return;
+        }
         const sidChip = e.target.closest("[data-jump-sid]");
         if (sidChip) {
           e.stopPropagation();
@@ -3405,7 +3512,7 @@
       const prov = data.provenance || [];
       const deps = data.dependents || [];
       const rawMsgs = data.rawMessages || [];
-      const fullText = props.text || props.content || props.summary || props.abstractPattern || props.canonicalName || node.qid;
+      const fullText = props.question || props.text || props.content || props.summary || props.abstractPattern || props.canonicalName || node.qid;
 
       if (targetBodyId === "studyDrawerBody") {
         $("studyDrawerTitle").textContent = node.label === "Entity" ? "Entity Dossier" : "Memory Study Inspector";
@@ -3749,6 +3856,38 @@
             </div>
           </div>
         `;
+      } else if (node.label === "Inquiry") {
+        const sq = Array.isArray(props.suggestedQueries) ? props.suggestedQueries : [];
+        const st = props.status || "open";
+        const prio = typeof props.priority === "number" ? props.priority.toFixed(2) : "0.75";
+        cognitiveDetailHtml = `
+          <div class="study-block">
+            <div class="study-block-title">Epistemic Line of Thought · <span class="pill pill-inquiry">${escapeHtml(st)}</span> <span class="mono" style="font-size:11px;color:var(--ink-muted)">priority ${prio}</span></div>
+            ${props.rationale ? `<div style="font-size:12px;line-height:1.5;margin-bottom:8px;color:var(--ink-secondary)"><strong>Rationale:</strong> ${escapeHtml(props.rationale)}</div>` : ""}
+            ${sq.length ? `
+              <div style="font-size:11px;font-weight:600;color:var(--ink-muted);margin-bottom:4px">Suggested Studio Q&amp;A Probes</div>
+              <div class="inquiry-queries-bar">
+                ${sq.map((q) => `
+                  <button type="button" class="inquiry-query-btn" data-ask-query="${escapeHtml(q)}">
+                    <svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><line x1="3" y1="8" x2="12.5" y2="8"/><polyline points="8.8,4.2 12.8,8 8.8,11.8"/></svg>
+                    <span>${escapeHtml(q)}</span>
+                  </button>
+                `).join("")}
+              </div>
+            ` : ""}
+          </div>
+        `;
+      }
+      if (props.metathinkAudit === "scope_qualified" || props.state === "suspect" || (Array.isArray(props.searchCues) && props.searchCues.length > 0)) {
+        const cues = Array.isArray(props.searchCues) ? props.searchCues : [];
+        cognitiveDetailHtml += `
+          <div class="study-block">
+            <div class="study-block-title">Metathink &amp; World-Drift Diagnostics</div>
+            ${props.state === "suspect" ? `<div style="margin-bottom:6px"><span class="pill pill-suspect">world drift: suspect</span> ${props.driftReason || props.suspectReason ? `<span style="font-size:12px;margin-left:6px">${escapeHtml(props.driftReason || props.suspectReason)}</span>` : ""}</div>` : ""}
+            ${props.metathinkAudit === "scope_qualified" ? `<div style="margin-bottom:6px"><span class="pill pill-qualified">scope qualified</span> ${props.auditNote ? `<div style="font-size:12px;color:var(--ink-secondary);margin-top:4px">${escapeHtml(props.auditNote)}</div>` : ""}</div>` : ""}
+            ${cues.length ? `<div style="font-size:11.5px;margin-top:4px"><strong>Self-Healing Latent Search Cues:</strong> <span class="mono">${cues.map(escapeHtml).join(" · ")}</span></div>` : ""}
+          </div>
+        `;
       }
 
       bodyEl.innerHTML = `
@@ -3821,6 +3960,9 @@
         switchWorkspace("memories");
         openSessionTranscript(sid);
       });
+    });
+    container.querySelectorAll("[data-ask-query]").forEach((btn) => {
+      btn.addEventListener("click", () => launchStudioQaQuery(btn.dataset.askQuery));
     });
     container.querySelectorAll("[data-timetravel-iso]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4082,6 +4224,14 @@
     }
 
     return restoreMarkdownTokens(out.join("\n"), tokenBank);
+  }
+
+  function launchStudioQaQuery(queryText) {
+    const q = String(queryText || "").trim();
+    if (!q) return;
+    switchWorkspace("qa");
+    $("qaQueryInput").value = q;
+    submitQaQuery();
   }
 
   async function submitQaQuery() {
@@ -4671,6 +4821,14 @@
         stroke: "#DC2626", tag: "TENSION",
       };
     }
+    if (n.label === "Inquiry") {
+      return {
+        fill: "#F0FAFC", darkFill: "#0F2630",
+        badgeBg: "#CFFAFE", darkBadgeBg: "#153E4D",
+        badgeInk: "#0E7490", darkBadgeInk: "#67E8F9",
+        stroke: "#0891B2", tag: "INQUIRY",
+      };
+    }
     if (["Pattern", "Mechanism", "Hypothesis", "CausalRule"].includes(n.label)) {
       const shortMap = { Pattern: "PATTERN", Mechanism: "INSIGHT", Hypothesis: "HYPOTHESIS", CausalRule: "RULE" };
       return {
@@ -4707,7 +4865,7 @@
   function orbRadius(n) {
     const degBoost = Math.min(8, Math.sqrt(n.degree || 0) * 1.8);
     if (n.label === "Core" || n.label === "Entity") return 18 + degBoost;
-    if (["CausalRule", "Mechanism", "Playbook", "Contradiction", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
+    if (["CausalRule", "Mechanism", "Playbook", "Contradiction", "Inquiry", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
     return 12.5 + degBoost * 0.6;
   }
 
@@ -5224,7 +5382,7 @@
         },
       ];
       state.graphNodes.forEach((n) => {
-        if (["Core", "Playbook", "Contradiction", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
+        if (["Core", "Playbook", "Contradiction", "Inquiry", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
         else if (["Fact", "Preference", "Procedure", "Assertion", "Entity"].includes(n.label)) tiers[1].nodes.push(n);
         else tiers[2].nodes.push(n);
       });
@@ -6477,6 +6635,50 @@
   $("btnHeaderSleep").addEventListener("click", () => {
     switchWorkspace("interact");
     triggerSleepRumination($("sleepWavesSelect").value, $("sleepModeSelect").value);
+  });
+
+  async function triggerMetathinkCycle(rawMode) {
+    const out = $("metathinkOutputBox");
+    out.style.display = "block";
+    const mode = rawMode === "llm_only" ? "llm" : (rawMode || "auto");
+    out.textContent = `Running Metathink observer (${mode}): retrieval autopsy, abstraction hygiene, and Lines of Thought...`;
+    try {
+      const scope = activeScopeObject();
+      const body = { mode, limit: 24 };
+      if (Object.keys(scope).length) body.scope = scope;
+      const res = await api("/api/metathink", { method: "POST", body });
+      const inqQids = Array.isArray(res.inquiryQids) ? res.inquiryQids : [];
+      out.innerHTML = `
+        <div style="font-weight:700;margin-bottom:4px">Metathink cycle completed (${escapeHtml(res.mode || mode)})</div>
+        <div>Autopsy: ${res.retrievalsAudited || 0} retrievals audited · +${res.searchCuesAdded || 0} latent searchCues</div>
+        <div>Hygiene: ${res.factsAudited || 0} claims audited · ${res.factsQualified || 0} scope-qualified</div>
+        <div>Lines of Thought: +${res.inquiriesWritten || 0} written (${res.inquiriesOpen || 0} open)</div>
+        ${inqQids.length ? `<div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">${inqQids.map((iq) => `<span class="qid-chip" data-mt-jump="${escapeHtml(iq)}">${escapeHtml(iq)}</span>`).join("")}</div>` : ""}
+      `;
+      out.querySelectorAll("[data-mt-jump]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          state.selectedMemoryQid = chip.dataset.mtJump;
+          state.catalogCategory = "inquiries";
+          switchWorkspace("memories");
+          inspectMemoryNode(chip.dataset.mtJump, "studyDrawerBody", "studyQuickActions");
+        });
+      });
+      toast(`Metathink complete: +${res.searchCuesAdded || 0} cues, ${res.factsQualified || 0} qualified, +${res.inquiriesWritten || 0} lines of thought`);
+      await refreshGlobalHeader();
+      if (state.activeWorkspace === "memories") loadMemoriesWorkspace();
+      else if (state.activeWorkspace === "graph") loadGraphSnapshot(true);
+    } catch (err) {
+      out.textContent = `Metathink error: ${err.message}`;
+      toast(err.message, true);
+    }
+  }
+
+  $("btnRunMetathink").addEventListener("click", () => {
+    triggerMetathinkCycle($("sleepModeSelect").value);
+  });
+  $("btnHeaderMetathink").addEventListener("click", () => {
+    switchWorkspace("interact");
+    triggerMetathinkCycle($("sleepModeSelect").value);
   });
 
   async function loadActiveBranches() {

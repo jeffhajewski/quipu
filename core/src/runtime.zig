@@ -12,6 +12,7 @@ const hooks = @import("hooks.zig");
 const in_memory_storage = if (build_options.enable_lattice) struct {} else @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
+const metathink = @import("metathink.zig");
 const patterns = @import("patterns.zig");
 const summaries = @import("summaries.zig");
 const synapses = @import("synapses.zig");
@@ -1220,6 +1221,7 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, method, "memory.summaries.run")) return self.memorySummariesRun(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.cognition.run")) return self.memoryCognitionRun(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.sleep.run")) return self.memorySleepRun(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.metathink.run")) return self.memoryMetathinkRun(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.branch.create")) return self.memoryBranchCreate(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.branch.list")) return self.memoryBranchList(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.branch.diff")) return self.memoryBranchDiff(allocator, id, params);
@@ -2745,6 +2747,15 @@ pub const Runtime = struct {
             }
         }
 
+        var run_metathink = false;
+        if (params.get("metathink")) |mv| {
+            switch (mv) {
+                .null => {},
+                .bool => |b| run_metathink = b,
+                else => return errorResponse(allocator, id, "invalid_request", "metathink must be a boolean"),
+            }
+        }
+
         const owner = optionalStringField(params, "owner") orelse "sleep-runner";
         const has_scope = params.get("scope") != null and params.get("scope").? != .null;
         const filter_scope: ?Scope = if (has_scope) parseScope(params) else null;
@@ -2863,9 +2874,20 @@ pub const Runtime = struct {
         try self.runOutcomeCalibrationWave(arena, filter_scope, &rumination);
         try self.decaySynapsesDuringSleep(arena, filter_scope);
 
+        var sleep_metathink_res: ?metathink.RunResult = null;
+        defer if (sleep_metathink_res) |mr| mr.deinit(allocator);
+        if (run_metathink) {
+            const mt_mode = metathink.MetathinkMode.fromCognitionMode(effective_mode);
+            sleep_metathink_res = self.runMetathinkCycle(allocator, filter_scope, mt_mode, 24) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.ProviderUnavailable => return errorResponse(allocator, id, "provider_error", "memory.sleep.run metathink stage in llm_only mode requires an active LLM provider"),
+                else => return err,
+            };
+        }
+
         // Include notable cognitive artifacts in `highlights` if room remains.
         if (highlights.items.len < 8) {
-            for ([_][]const u8{ "Playbook", "Contradiction", "CausalRule", "Mechanism", "Hypothesis" }) |hl_lbl| {
+            for ([_][]const u8{ "Playbook", "Contradiction", "Inquiry", "CausalRule", "Mechanism", "Hypothesis" }) |hl_lbl| {
                 var it = self.store.iterateNodes(arena, .{ .label = hl_lbl });
                 defer it.deinit();
                 while (try it.next()) |qid| {
@@ -2877,10 +2899,35 @@ pub const Runtime = struct {
                     if (filter_scope) |fs| {
                         if (!fs.matchesObject(&props)) continue;
                     }
-                    const txt = stringField(&props, "text") orelse continue;
+                    const txt = stringField(&props, "text") orelse stringField(&props, "question") orelse continue;
                     try appendSleepHighlight(arena, &highlights, node.qid, node.label, txt);
                 }
             }
+        }
+
+        if (sleep_metathink_res) |mr| {
+            return stringifyAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = id,
+                .result = .{
+                    .status = "completed",
+                    .mode = effective_mode.asString(),
+                    .wavesRun = waves,
+                    .drains = drains,
+                    .rumination = rumination,
+                    .metathink = .{
+                        .mode = mr.mode,
+                        .retrievalsAudited = mr.retrievalsAudited,
+                        .searchCuesAdded = mr.searchCuesAdded,
+                        .factsAudited = mr.factsAudited,
+                        .factsQualified = mr.factsQualified,
+                        .inquiriesWritten = mr.inquiriesWritten,
+                        .inquiriesOpen = mr.inquiriesOpen,
+                        .inquiryQids = mr.inquiryQids,
+                    },
+                    .highlights = highlights.items,
+                },
+            });
         }
 
         return stringifyAlloc(allocator, .{
@@ -2893,6 +2940,105 @@ pub const Runtime = struct {
                 .drains = drains,
                 .rumination = rumination,
                 .highlights = highlights.items,
+            },
+        });
+    }
+
+    fn metathinkEndpoint(self: *const Runtime) providers.ProviderEndpoint {
+        const pat = self.patternProvider();
+        if (extractProviderUsable(pat)) return pat;
+        if (extractProviderUsable(self.options.extract_provider)) return self.options.extract_provider;
+        const exp = self.expansionEndpoint();
+        if (extractProviderUsable(exp)) return exp;
+        if (extractProviderUsable(self.options.answer_provider)) return self.options.answer_provider;
+        return .{};
+    }
+
+    fn runMetathinkCycle(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        filter_scope: ?Scope,
+        mode: metathink.MetathinkMode,
+        limit: usize,
+    ) !metathink.RunResult {
+        const mt_scope: ?metathink.ScopeFilter = if (filter_scope) |fs| .{
+            .tenant_id = fs.tenant_id,
+            .user_id = fs.user_id,
+            .agent_id = fs.agent_id,
+            .project_id = fs.project_id,
+        } else null;
+        return metathink.run(allocator, self.store, .{
+            .scope = mt_scope,
+            .mode = mode,
+            .limit = limit,
+            .io = self.options.io,
+            .llm_endpoint = self.metathinkEndpoint(),
+        });
+    }
+
+    fn memoryMetathinkRun(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: protocol.RpcId,
+        params: *const ObjectMap,
+    ) ![]u8 {
+        if (params.get("scope")) |sv| {
+            if (sv != .null and sv != .object) {
+                return errorResponse(allocator, id, "invalid_request", "scope must be an object");
+            }
+        }
+        const effective_mode: metathink.MetathinkMode = if (params.get("mode")) |mv| switch (mv) {
+            .null => metathink.MetathinkMode.fromCognitionMode(self.options.cognition_mode),
+            .string => |raw_mode| metathink.MetathinkMode.parse(raw_mode) orelse {
+                return errorResponse(allocator, id, "invalid_request", "mode must be auto, llm, or deterministic");
+            },
+            else => return errorResponse(allocator, id, "invalid_request", "mode must be auto, llm, or deterministic"),
+        } else metathink.MetathinkMode.fromCognitionMode(self.options.cognition_mode);
+
+        var limit: usize = 24;
+        if (params.get("limit")) |lv| {
+            switch (lv) {
+                .null => {},
+                .integer => |li| {
+                    if (li < 1) {
+                        return errorResponse(allocator, id, "invalid_request", "limit must be a positive integer");
+                    }
+                    limit = @intCast(@min(li, 200));
+                },
+                else => return errorResponse(allocator, id, "invalid_request", "limit must be a positive integer"),
+            }
+        }
+
+        const has_scope = params.get("scope") != null and params.get("scope").? != .null;
+        const filter_scope: ?Scope = if (has_scope) parseScope(params) else null;
+
+        const res = self.runMetathinkCycle(allocator, filter_scope, effective_mode, limit) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.ProviderUnavailable,
+            error.MissingProviderApiKey,
+            error.ProviderUnauthorized,
+            error.ProviderRequestFailed,
+            error.ProviderClientError,
+            error.ProviderTimeout,
+            error.InvalidProviderConfig,
+            error.InvalidProviderResponse,
+            => return errorResponse(allocator, id, "provider_error", "memory.metathink.run in llm mode requires an active LLM provider"),
+            else => return err,
+        };
+        defer res.deinit(allocator);
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .mode = res.mode,
+                .retrievalsAudited = res.retrievalsAudited,
+                .searchCuesAdded = res.searchCuesAdded,
+                .factsAudited = res.factsAudited,
+                .factsQualified = res.factsQualified,
+                .inquiriesWritten = res.inquiriesWritten,
+                .inquiriesOpen = res.inquiriesOpen,
+                .inquiryQids = res.inquiryQids,
             },
         });
     }
@@ -7283,6 +7429,7 @@ pub const Runtime = struct {
         }
         if (outcome_label) |ol| {
             try obj.put(arena, "attributedOutcome", .{ .string = ol });
+            try obj.put(arena, "followupOutcome", .{ .string = ol });
         }
         if (attributed_msg_qid) |mq| {
             try obj.put(arena, "attributedByMessageQid", .{ .string = mq });
@@ -14742,6 +14889,19 @@ pub const Runtime = struct {
                     results,
                     &supp,
                 );
+                try self.collectOpenInquiries(
+                    allocator,
+                    query,
+                    auto_mode,
+                    scope,
+                    valid_at,
+                    include_evidence,
+                    include_debug,
+                    needs_value,
+                    budget,
+                    results,
+                    &supp,
+                );
             },
             .expansive => {
                 try self.collectExpansiveSynthesis(
@@ -14754,6 +14914,19 @@ pub const Runtime = struct {
                     event_window,
                     include_evidence,
                     include_debug,
+                    budget,
+                    results,
+                    &supp,
+                );
+                try self.collectOpenInquiries(
+                    allocator,
+                    query,
+                    auto_mode,
+                    scope,
+                    valid_at,
+                    include_evidence,
+                    include_debug,
+                    needs_value,
                     budget,
                     results,
                     &supp,
@@ -14905,6 +15078,144 @@ pub const Runtime = struct {
             supp.tokens_used += item_toks;
         }
         removeDuplicateItems(results, &supp.items);
+    }
+
+    fn collectOpenInquiries(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        auto_mode: bool,
+        scope: Scope,
+        valid_at: ?[]const u8,
+        include_evidence: bool,
+        include_debug: bool,
+        needs_value: ?Value,
+        budget: usize,
+        results: *OwnedItems,
+        supp: *CognitiveRetrievalSupplement,
+    ) !void {
+        if (needsCount(needs_value) > 0 and
+            !needsIncludes(needs_value, "current_facts") and
+            !needsIncludes(needs_value, "procedural") and
+            !needsIncludes(needs_value, "recent_episodes") and
+            !needsIncludes(needs_value, "raw"))
+        {
+            return;
+        }
+        const remaining = budget -| supp.tokens_used;
+        if (remaining < 48) return;
+        const cap = if (auto_mode)
+            @min(remaining, @max((budget *| 18) / 100, 120))
+        else
+            @min(remaining, @max((budget *| 26) / 100, 220));
+        if (cap == 0) return;
+
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const q_tokens = try cognition.contentTokenSet(arena, query);
+        const ScoredInquiry = struct {
+            qid: []const u8,
+            score: f32,
+        };
+        var cands = std.ArrayList(ScoredInquiry).empty;
+        var total_in_scope: usize = 0;
+
+        var it = self.store.iterateNodes(arena, .{ .label = "Inquiry" });
+        defer it.deinit();
+        while (try it.next()) |qid| {
+            const node = (try self.store.getNode(arena, qid)) orelse continue;
+            const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch continue;
+            const props = objectValue(parsed) orelse continue;
+            if (boolField(&props, "deleted") orelse false) continue;
+            if (!scope.matchesObject(&props)) continue;
+
+            const status_str = stringField(&props, "status") orelse "open";
+            if (!std.mem.eql(u8, status_str, "open")) continue;
+            if (valid_at) |ts| {
+                if (optionalStringField(&props, "createdAt")) |ca| {
+                    if (validAtBefore(ts, ca)) continue;
+                }
+            }
+            total_in_scope += 1;
+
+            const question = stringField(&props, "question") orelse stringField(&props, "text") orelse continue;
+            const rationale = stringField(&props, "rationale") orelse "";
+            const combined = try std.fmt.allocPrint(arena, "{s} {s}", .{ question, rationale });
+            const n_tokens = try cognition.contentTokenSet(arena, combined);
+            var shared: usize = 0;
+            for (q_tokens) |qt| {
+                if (stringListContains(n_tokens, qt)) shared += 1;
+            }
+            const jacc = cognition.jaccardSortedSets(q_tokens, n_tokens);
+            const open_sim = try cognition.scoreOpenStructuralSimilarity(arena, query, combined);
+            const prio: f32 = @floatCast(std.math.clamp(floatField(&props, "priority") orelse 0.70, 0.10, 1.0));
+
+            // In `auto` mode require query overlap; in explicit `continuation`/`expansive` mode
+            // surface high-priority open Lines of Thought in focused scopes even at low lexical overlap.
+            if (auto_mode and shared < 1 and open_sim < 0.30) continue;
+            if (!auto_mode and total_in_scope > 4 and shared < 1 and open_sim < 0.24) continue;
+
+            const score: f32 = 0.75 + prio * 0.45 + jacc + 0.40 * open_sim + @as(f32, @floatFromInt(shared)) * 0.15;
+            try cands.append(arena, .{
+                .qid = try arena.dupe(u8, node.qid),
+                .score = score,
+            });
+        }
+
+        if (cands.items.len == 0) return;
+        std.sort.insertion(ScoredInquiry, cands.items, {}, struct {
+            fn before(_: void, l: ScoredInquiry, r: ScoredInquiry) bool {
+                return l.score > r.score;
+            }
+        }.before);
+
+        var section_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer section_buf.deinit();
+        var used_here: usize = 0;
+        var packed_count: usize = 0;
+
+        for (cands.items) |cand| {
+            if (packed_count >= 3) break;
+            if (supp.items.containsQid(cand.qid)) continue;
+            const node = (try self.store.getNode(allocator, cand.qid)) orelse continue;
+            defer self.store.freeNode(allocator, node);
+
+            const before_len = supp.items.items.items.len;
+            if (!try appendNodeItem(allocator, &supp.items, node, cand.score, .{
+                .store = self.store,
+                .scope = scope,
+                .valid_at = valid_at,
+                .include_evidence = include_evidence,
+                .include_debug = include_debug,
+                .allow_hidden = true,
+            })) continue;
+            const added = supp.items.items.items[before_len];
+            const item_toks = estimateFactTokens(added) + 8;
+            if (used_here + item_toks > cap or supp.tokens_used + item_toks >= budget) {
+                supp.items.freeItem(supp.items.items.pop().?);
+                continue;
+            }
+            if (packed_count == 0) {
+                try section_buf.writer.writeAll("\n## Open Lines of Thought");
+            }
+            try section_buf.writer.print("\n- [{s}] (inquiry) {s}", .{ added.qid, added.text });
+            used_here += item_toks;
+            supp.tokens_used += item_toks;
+            packed_count += 1;
+        }
+
+        if (packed_count > 0) {
+            if (supp.leading_prompt) |prev_lead| {
+                const combined_lead = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prev_lead, section_buf.written() });
+                allocator.free(prev_lead);
+                supp.leading_prompt = combined_lead;
+            } else {
+                supp.leading_prompt = try section_buf.toOwnedSlice();
+            }
+            removeDuplicateItems(results, &supp.items);
+        }
     }
 
     fn collectMatchingCausalRules(
@@ -16102,6 +16413,15 @@ pub const Runtime = struct {
             subtitle: []const u8,
             text: []const u8,
             state: ?[]const u8 = null,
+            status: ?[]const u8 = null,
+            question: ?[]const u8 = null,
+            rationale: ?[]const u8 = null,
+            suggestedQueries: []const []const u8 = &.{},
+            priority: ?f64 = null,
+            metathinkAudit: ?[]const u8 = null,
+            auditNote: ?[]const u8 = null,
+            searchCues: []const []const u8 = &.{},
+            driftReason: ?[]const u8 = null,
             slotKey: ?[]const u8 = null,
             validFrom: ?[]const u8 = null,
             validTo: ?[]const u8 = null,
@@ -16181,6 +16501,7 @@ pub const Runtime = struct {
             mechanisms: usize = 0,
             causalRules: usize = 0,
             patterns: usize = 0,
+            inquiries: usize = 0,
             summaries: usize = 0,
             sessions: usize = 0,
             rawEpisodes: usize = 0,
@@ -16202,6 +16523,7 @@ pub const Runtime = struct {
         var hypotheses_out = std.ArrayList(DashNode).empty;
         var rules_out = std.ArrayList(DashNode).empty;
         var patterns_out = std.ArrayList(DashNode).empty;
+        var inquiries_out = std.ArrayList(DashNode).empty;
 
         var slot_claims_map: std.StringHashMapUnmanaged(std.ArrayList(DashSlotClaim)) = .empty;
         var session_summary_by_sqid: std.StringHashMapUnmanaged(struct { title: []const u8, summary: []const u8 }) = .empty;
@@ -16300,8 +16622,28 @@ pub const Runtime = struct {
                     if (stringValue(wv)) |ws| try triggers.append(arena, ws);
                 }
             }
+            var suggested_queries = std.ArrayList([]const u8).empty;
+            if (arrayValue(props.get("suggestedQueries"))) |sarr| {
+                for (sarr.items) |sv| {
+                    if (stringValue(sv)) |ss| try suggested_queries.append(arena, ss);
+                }
+            }
+            var search_cues = std.ArrayList([]const u8).empty;
+            if (arrayValue(props.get("searchCues"))) |carr| {
+                for (carr.items) |cv| {
+                    if (stringValue(cv)) |cs| try search_cues.append(arena, cs);
+                }
+            }
+            const inq_question = optionalStringField(&props, "question");
+            const inq_rationale = optionalStringField(&props, "rationale");
+            const inq_status = optionalStringField(&props, "status");
+            const inq_priority = floatField(&props, "priority");
+            const mt_audit = optionalStringField(&props, "metathinkAudit");
+            const mt_note = optionalStringField(&props, "auditNote");
+            const drift_reason = optionalStringField(&props, "driftReason") orelse optionalStringField(&props, "suspectReason");
 
             const body_text = optionalStringField(&props, "text") orelse
+                inq_question orelse
                 optionalStringField(&props, "content") orelse
                 optionalStringField(&props, "summary") orelse
                 optionalStringField(&props, "canonicalName") orelse
@@ -16369,6 +16711,7 @@ pub const Runtime = struct {
                 std.mem.eql(u8, node.label, "CausalRule") or
                 std.mem.eql(u8, node.label, "Playbook") or
                 std.mem.eql(u8, node.label, "Contradiction") or
+                std.mem.eql(u8, node.label, "Inquiry") or
                 std.mem.eql(u8, node.label, "Pattern"))
                 "cognition"
             else if (std.mem.eql(u8, node.label, "Core") or
@@ -16398,6 +16741,15 @@ pub const Runtime = struct {
                 .subtitle = subtitle,
                 .text = clamped_text,
                 .state = state_str,
+                .status = inq_status,
+                .question = inq_question,
+                .rationale = inq_rationale,
+                .suggestedQueries = try suggested_queries.toOwnedSlice(arena),
+                .priority = inq_priority,
+                .metathinkAudit = mt_audit,
+                .auditNote = mt_note,
+                .searchCues = try search_cues.toOwnedSlice(arena),
+                .driftReason = drift_reason,
                 .slotKey = slot_key,
                 .validFrom = valid_from,
                 .validTo = valid_to,
@@ -16435,6 +16787,9 @@ pub const Runtime = struct {
             } else if (std.mem.eql(u8, node.label, "Pattern")) {
                 totals.patterns += 1;
                 if (!is_del) try patterns_out.append(arena, dnode);
+            } else if (std.mem.eql(u8, node.label, "Inquiry")) {
+                totals.inquiries += 1;
+                if (!is_del) try inquiries_out.append(arena, dnode);
             } else if (std.mem.eql(u8, node.label, "Summary")) {
                 totals.summaries += 1;
                 if (!is_del) {
@@ -16749,6 +17104,7 @@ pub const Runtime = struct {
                     .hypotheses = hypotheses_out.items,
                     .rules = rules_out.items,
                     .patterns = patterns_out.items,
+                    .inquiries = inquiries_out.items,
                 },
                 .sessions = sessions_out.items,
                 .jobs = job_types_out.items,
@@ -16854,6 +17210,7 @@ pub const Runtime = struct {
             entities: usize = 0,
             summaries: usize = 0,
             patterns: usize = 0,
+            inquiries: usize = 0,
             episodes: usize = 0,
             tombstones: usize = 0,
         };
@@ -16866,6 +17223,15 @@ pub const Runtime = struct {
             text: []const u8,
             fullTextLen: usize,
             state: ?[]const u8 = null,
+            status: ?[]const u8 = null,
+            question: ?[]const u8 = null,
+            rationale: ?[]const u8 = null,
+            suggestedQueries: []const []const u8 = &.{},
+            priority: ?f64 = null,
+            metathinkAudit: ?[]const u8 = null,
+            auditNote: ?[]const u8 = null,
+            searchCues: []const []const u8 = &.{},
+            driftReason: ?[]const u8 = null,
             slotKey: ?[]const u8 = null,
             canonicalName: ?[]const u8 = null,
             entityType: ?[]const u8 = null,
@@ -16950,6 +17316,8 @@ pub const Runtime = struct {
                 "entities"
             else if (std.mem.eql(u8, node.label, "Summary"))
                 "summaries"
+            else if (std.mem.eql(u8, node.label, "Inquiry"))
+                "inquiries"
             else if (std.mem.eql(u8, node.label, "Pattern") or
                 std.mem.eql(u8, node.label, "Mechanism") or
                 std.mem.eql(u8, node.label, "Hypothesis") or
@@ -16969,6 +17337,10 @@ pub const Runtime = struct {
                 if (std.mem.eql(u8, category, "entities")) cat_counts.entities += 1;
                 if (std.mem.eql(u8, category, "summaries")) cat_counts.summaries += 1;
                 if (std.mem.eql(u8, category, "patterns")) cat_counts.patterns += 1;
+                if (std.mem.eql(u8, category, "inquiries")) {
+                    cat_counts.inquiries += 1;
+                    cat_counts.patterns += 1;
+                }
                 if (std.mem.eql(u8, category, "episodes")) cat_counts.episodes += 1;
             }
 
@@ -16976,7 +17348,10 @@ pub const Runtime = struct {
                 if (!is_del) continue;
             } else {
                 if (is_del) continue;
-                if (!std.mem.eql(u8, category_filter, "all") and !std.mem.eql(u8, category_filter, category)) continue;
+                const cat_matches = std.mem.eql(u8, category_filter, "all") or
+                    std.mem.eql(u8, category_filter, category) or
+                    (std.mem.eql(u8, category_filter, "patterns") and std.mem.eql(u8, category, "inquiries"));
+                if (!cat_matches) continue;
             }
 
             if (label_filter) |lf| {
@@ -16989,8 +17364,33 @@ pub const Runtime = struct {
             }
 
             const state_str = optionalStringField(&props, "state");
+            const status_str = optionalStringField(&props, "status");
             if (state_filter) |sf| {
-                if (sf.len > 0 and !std.mem.eql(u8, state_str orelse "", sf)) continue;
+                if (sf.len > 0 and
+                    !std.mem.eql(u8, state_str orelse "", sf) and
+                    !std.mem.eql(u8, status_str orelse "", sf))
+                {
+                    continue;
+                }
+            }
+
+            const inq_question = optionalStringField(&props, "question");
+            const inq_rationale = optionalStringField(&props, "rationale");
+            const inq_priority = floatField(&props, "priority");
+            const mt_audit = optionalStringField(&props, "metathinkAudit");
+            const mt_note = optionalStringField(&props, "auditNote");
+            const drift_reason = optionalStringField(&props, "driftReason") orelse optionalStringField(&props, "suspectReason");
+            var suggested_queries = std.ArrayList([]const u8).empty;
+            if (arrayValue(props.get("suggestedQueries"))) |sarr| {
+                for (sarr.items) |sv| {
+                    if (stringValue(sv)) |ss| try suggested_queries.append(arena, ss);
+                }
+            }
+            var search_cues = std.ArrayList([]const u8).empty;
+            if (arrayValue(props.get("searchCues"))) |carr| {
+                for (carr.items) |cv| {
+                    if (stringValue(cv)) |cs| try search_cues.append(arena, cs);
+                }
             }
 
             const slot_key = optionalStringField(&props, "slotKey") orelse optionalStringField(&props, "key");
@@ -17020,6 +17420,8 @@ pub const Runtime = struct {
             }
 
             const body_text = optionalStringField(&props, "text") orelse
+                inq_rationale orelse
+                inq_question orelse
                 optionalStringField(&props, "content") orelse
                 optionalStringField(&props, "summary") orelse
                 optionalStringField(&props, "abstractPattern") orelse
@@ -17027,6 +17429,7 @@ pub const Runtime = struct {
                 optionalStringField(&props, "title") orelse
                 node.qid;
             const title_raw = optionalStringField(&props, "title") orelse
+                inq_question orelse
                 canonical_name orelse
                 block_key orelse
                 slot_key orelse
@@ -17060,6 +17463,15 @@ pub const Runtime = struct {
                 .text = clamped_text,
                 .fullTextLen = body_text.len,
                 .state = state_str,
+                .status = status_str,
+                .question = inq_question,
+                .rationale = inq_rationale,
+                .suggestedQueries = suggested_queries.items,
+                .priority = inq_priority,
+                .metathinkAudit = mt_audit,
+                .auditNote = mt_note,
+                .searchCues = search_cues.items,
+                .driftReason = drift_reason,
                 .slotKey = slot_key,
                 .canonicalName = canonical_name,
                 .entityType = entity_type,
@@ -22446,6 +22858,8 @@ fn appendNodeItem(allocator: std.mem.Allocator, owned: *OwnedItems, node: storag
         } else if (std.mem.eql(u8, node.label, "Contradiction")) {
             if (!std.mem.eql(u8, state_raw orelse "current", "current")) return false;
             if (std.mem.eql(u8, optionalStringField(&props, "resolutionState") orelse "unresolved", "resolved")) return false;
+        } else if (std.mem.eql(u8, node.label, "Inquiry")) {
+            if (!std.mem.eql(u8, optionalStringField(&props, "status") orelse "open", "open")) return false;
         }
         if (valid_at) |timestamp| {
             if (bitemporal_derived) {
@@ -22576,7 +22990,8 @@ fn eventTimestampFromObject(label: []const u8, props: *const ObjectMap) ?[]const
         std.mem.eql(u8, label, "Assertion") or std.mem.eql(u8, label, "Observation") or
         std.mem.eql(u8, label, "ToolCall") or
         std.mem.eql(u8, label, "Mechanism") or std.mem.eql(u8, label, "Hypothesis") or
-        std.mem.eql(u8, label, "Playbook") or std.mem.eql(u8, label, "Contradiction"))
+        std.mem.eql(u8, label, "Playbook") or std.mem.eql(u8, label, "Contradiction") or
+        std.mem.eql(u8, label, "Inquiry"))
     {
         return optionalStringField(props, "createdAt");
     }
@@ -22625,6 +23040,18 @@ fn itemTextFromObject(allocator: std.mem.Allocator, label: []const u8, props: *c
     }
     if (std.mem.eql(u8, label, "Chunk") or std.mem.eql(u8, label, "Message") or std.mem.eql(u8, label, "Observation")) {
         const s = stringField(props, "content") orelse return error.MissingProperty;
+        return allocator.dupe(u8, s);
+    }
+    if (std.mem.eql(u8, label, "Inquiry")) {
+        if (optionalStringField(props, "question")) |q| {
+            if (q.len > 0) {
+                if (optionalStringField(props, "rationale")) |r| {
+                    if (r.len > 0) return std.fmt.allocPrint(allocator, "{s} — {s}", .{ q, r });
+                }
+                return allocator.dupe(u8, q);
+            }
+        }
+        const s = stringField(props, "text") orelse return error.MissingProperty;
         return allocator.dupe(u8, s);
     }
     if (std.mem.eql(u8, label, "Core") or std.mem.eql(u8, label, "MemoryCard") or
@@ -22914,7 +23341,8 @@ const OwnedContextPacket = struct {
             } else if (std.mem.eql(u8, item.type, "pattern") or
                 std.mem.eql(u8, item.type, "causal_rule") or
                 std.mem.eql(u8, item.type, "mechanism") or
-                std.mem.eql(u8, item.type, "hypothesis"))
+                std.mem.eql(u8, item.type, "hypothesis") or
+                std.mem.eql(u8, item.type, "inquiry"))
             {
                 try context.patterns.append(allocator, item);
             } else {
@@ -23403,6 +23831,21 @@ fn textForNode(allocator: std.mem.Allocator, node: storage.Node) ![]u8 {
     {
         return readPropertyString(allocator, node.properties_json, "text");
     }
+    if (std.mem.eql(u8, node.label, "Inquiry")) {
+        const q_opt = try readOptionalPropertyString(allocator, node.properties_json, "question");
+        defer if (q_opt) |q| allocator.free(q);
+        const r_opt = try readOptionalPropertyString(allocator, node.properties_json, "rationale");
+        defer if (r_opt) |r| allocator.free(r);
+        if (q_opt) |q| {
+            if (q.len > 0) {
+                if (r_opt) |r| {
+                    if (r.len > 0) return std.fmt.allocPrint(allocator, "{s} — {s}", .{ q, r });
+                }
+                return allocator.dupe(u8, q);
+            }
+        }
+        return readPropertyString(allocator, node.properties_json, "text");
+    }
     if (isDerivedLabel(node.label) or isCognitiveLabel(node.label)) {
         return readPropertyString(allocator, node.properties_json, "text");
     }
@@ -23473,8 +23916,13 @@ fn labelType(label: []const u8) []const u8 {
     if (std.mem.eql(u8, label, "CausalRule")) return "causal_rule";
     if (std.mem.eql(u8, label, "Playbook")) return "playbook";
     if (std.mem.eql(u8, label, "Contradiction")) return "contradiction";
+    if (std.mem.eql(u8, label, "Inquiry")) return "inquiry";
     if (std.mem.eql(u8, label, "Feedback")) return "raw";
     return "raw";
+}
+
+fn itemTypeForLabel(label: []const u8) []const u8 {
+    return labelType(label);
 }
 
 fn isDerivedLabel(label: []const u8) bool {
@@ -23486,7 +23934,8 @@ fn isCognitiveLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Hypothesis") or
         std.mem.eql(u8, label, "CausalRule") or
         std.mem.eql(u8, label, "Playbook") or
-        std.mem.eql(u8, label, "Contradiction");
+        std.mem.eql(u8, label, "Contradiction") or
+        std.mem.eql(u8, label, "Inquiry");
 }
 
 fn isSlotMemoryLabel(label: []const u8) bool {
@@ -23525,6 +23974,9 @@ fn isActiveConsolidatableState(label: []const u8, state: ?[]const u8) bool {
 fn consolidateTextFromObject(label: []const u8, props: *const ObjectMap) ?[]const u8 {
     if (std.mem.eql(u8, label, "Episode")) {
         return stringField(props, "summary") orelse stringField(props, "text");
+    }
+    if (std.mem.eql(u8, label, "Inquiry")) {
+        return stringField(props, "question") orelse stringField(props, "text");
     }
     return stringField(props, "text");
 }
@@ -23573,7 +24025,8 @@ fn isHiddenSearchLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Update") or
         std.mem.eql(u8, label, "Mechanism") or
         std.mem.eql(u8, label, "Hypothesis") or
-        std.mem.eql(u8, label, "CausalRule");
+        std.mem.eql(u8, label, "CausalRule") or
+        std.mem.eql(u8, label, "Inquiry");
 }
 
 fn labelRequestedExplicitly(label: []const u8, labels_value: ?Value) bool {
@@ -24106,7 +24559,8 @@ fn isEpisodeContextItem(item: MessageResult) bool {
         std.mem.eql(u8, item.type, "pattern") or
         std.mem.eql(u8, item.type, "causal_rule") or
         std.mem.eql(u8, item.type, "mechanism") or
-        std.mem.eql(u8, item.type, "hypothesis"));
+        std.mem.eql(u8, item.type, "hypothesis") or
+        std.mem.eql(u8, item.type, "inquiry"));
 }
 
 fn collectItemQidsOwned(allocator: std.mem.Allocator, items: []const MessageResult) ![][]u8 {
@@ -24151,7 +24605,8 @@ fn filterLeadingRenderedPatterns(
     for (items) |item| {
         const is_cognitive = std.mem.eql(u8, item.type, "causal_rule") or
             std.mem.eql(u8, item.type, "mechanism") or
-            std.mem.eql(u8, item.type, "hypothesis");
+            std.mem.eql(u8, item.type, "hypothesis") or
+            std.mem.eql(u8, item.type, "inquiry");
         if (is_cognitive and std.mem.indexOf(u8, leading, item.qid) != null) continue;
         try kept.append(arena, item);
     }
@@ -32987,7 +33442,90 @@ test "dual-channel provenance back-projection, post-rerank 2-hop IDF bridge, and
     try std.testing.expect(std.mem.indexOf(u8, hop_resp, "subtract each numeral from eleven") != null);
 }
 
+test "metathink RPC runs retrieval autopsy, abstraction hygiene, and Inquiry lines of thought surfaced under expansive and continuation thinkingMode" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{ .io = std.testing.io });
+    defer runtime.deinit();
+    const store = harness.adapter();
+
+    try std.testing.expectEqualStrings("inquiry", itemTypeForLabel("Inquiry"));
+
+    // Seed raw messages + a misattributed Fact + an open Hypothesis near promotion.
+    try store.putNode(.{
+        .qid = "q_msg_mt_asst",
+        .label = "Message",
+        .properties_json = "{\"role\":\"assistant\",\"content\":\"Consider switching your local shell theme to Solarized Light.\",\"projectId\":\"repo:mt\",\"deleted\":false}",
+    });
+    try store.putNode(.{
+        .qid = "q_pref_mt_bad",
+        .label = "Preference",
+        .properties_json = "{\"kind\":\"preference\",\"state\":\"current\",\"slotKey\":\"user.shell_theme\",\"text\":\"User prefers Solarized Light shell theme.\",\"confidence\":0.91,\"evidenceQid\":\"q_msg_mt_asst\",\"projectId\":\"repo:mt\",\"deleted\":false}",
+    });
+    try store.putEdge(.{ .qid = "q_emt_1", .from_qid = "q_pref_mt_bad", .to_qid = "q_msg_mt_asst", .edge_type = "EVIDENCED_BY", .properties_json = "{}" });
+
+    try store.putNode(.{
+        .qid = "q_msg_mt_ep",
+        .label = "Message",
+        .properties_json = "{\"role\":\"user\",\"content\":\"Compactor thread latency spiked when background fsync batch exceeded 64 MiB.\",\"importance\":0.92,\"projectId\":\"repo:mt\",\"deleted\":false}",
+    });
+    try store.putNode(.{
+        .qid = "q_hyp_mt_open",
+        .label = "Hypothesis",
+        .properties_json = "{\"kind\":\"hypothesis\",\"state\":\"current\",\"hypothesisState\":\"open\",\"text\":\"Capping background fsync batch at 16 MiB eliminates compactor tail spikes\",\"supportCount\":2,\"contrastCount\":0,\"wakeTriggers\":[\"compactor_tail\"],\"evidenceQids\":[\"q_msg_mt_ep\"],\"projectId\":\"repo:mt\",\"deleted\":false}",
+    });
+    try store.putEdge(.{ .qid = "q_emt_2", .from_qid = "q_hyp_mt_open", .to_qid = "q_msg_mt_ep", .edge_type = "EVIDENCED_BY", .properties_json = "{}" });
+
+    // Seed a zero-item Retrieval warning to exercise Loop 1 searchCues healing.
+    try store.putNode(.{
+        .qid = "q_retr_mt_miss",
+        .label = "Retrieval",
+        .properties_json = "{\"kind\":\"retrieval\",\"query\":\"dirty page flush batch ceiling\",\"itemQids\":[],\"candidateQids\":[],\"citedQids\":[],\"warnings\":[\"no_memory_items\"],\"projectId\":\"repo:mt\",\"searchable\":false,\"deleted\":false}",
+    });
+
+    const mt_res = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"mt1\",\"method\":\"memory.metathink.run\",\"params\":{\"scope\":{\"projectId\":\"repo:mt\"},\"mode\":\"deterministic\",\"limit\":20}}",
+    );
+    defer allocator.free(mt_res);
+    try std.testing.expect(std.mem.indexOf(u8, mt_res, "\"mode\":\"deterministic\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_res, "\"retrievalsAudited\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_res, "\"factsQualified\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_res, "\"inquiriesWritten\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_res, "\"q_inq_") != null);
+
+    // Retrieve under `expansive` and `continuation` thinkingMode: open Inquiry surfaces in `items` (`type: "inquiry"`) and prompt!
+    for ([_][]const u8{ "expansive", "continuation" }) |tm| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"ret_{s}\",\"method\":\"memory.retrieve\",\"params\":{{\"query\":\"Investigate compactor tail spikes and fsync batch behavior\",\"scope\":{{\"projectId\":\"repo:mt\"}},\"budgetTokens\":1200,\"options\":{{\"thinkingMode\":\"{s}\",\"logRetrieval\":false,\"logAudit\":false}}}}}}",
+            .{ tm, tm },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        defer allocator.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"type\":\"inquiry\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "## Open Lines of Thought") != null);
+    }
+
+    // Forgetting `q_msg_mt_ep` cascades cleanly to `q_hyp_mt_open` and the derived `Inquiry`, passing `system.verify` with `leaks: true`!
+    const fgt = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"fgt_mt\",\"method\":\"memory.forget\",\"params\":{\"mode\":\"hard_delete\",\"propagate\":true,\"selector\":{\"qids\":[\"q_msg_mt_ep\"]}}}",
+    );
+    defer allocator.free(fgt);
+    const ver = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ver_mt\",\"method\":\"system.verify\",\"params\":{\"leaks\":true}}",
+    );
+    defer allocator.free(ver);
+    try std.testing.expect(std.mem.indexOf(u8, ver, "\"status\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ver, "\"issueCount\":0") != null);
+}
+
 test {
     _ = cognition;
     _ = synapses;
+    _ = metathink;
 }

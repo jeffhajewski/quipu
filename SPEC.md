@@ -2203,11 +2203,37 @@ orchestrates iterative multi-wave offline consolidation (`mode`: `auto`,
   playbook/item reliability from execution outcomes and decays `SYNAPSE`
   posteriors toward the `(1.0, 1.0)` prior (`gamma = 0.97`).
 
-Complementing `memory.sleep.run`, the runtime exposes `memory.preflight`
-(sub-5ms pre-action guardrail checks), `memory.zoom` (`depth: 1..3` provenance
-drill-down), `system.verify` (invariant & leak verification), and Copy-on-Write
-speculative branches (`memory.branch.create`, `list`, `diff`, `merge`, and
-`abort` with `distillFailure` falsified-hypothesis distillation).
+Complementing `memory.sleep.run` (which also accepts `metathink: true` to run a
+final metathinking pass), the runtime exposes:
+
+- **`memory.metathink.run`** (`core/src/metathink.zig`): Second-order cognitive
+  observer (`mode`: `auto`, `llm`, or `deterministic`; `limit?`) executing three
+  loops: (1) retrieval autopsy & self-healing latent `searchCues` on missed or
+  budget-truncated memories without mutating raw `content`/`text`; (2)
+  abstraction hygiene & decontextualization audit (`metathinkAudit:
+  "scope_qualified"`, `auditNote`, `confidence <= 0.55` on misattributed or
+  qualifier-stripped claims); and (3) idempotent `:Inquiry` ("Lines of Thought",
+  `q_inq_...`) synthesis across open `:Contradiction` tensions, near-promotion
+  `:Hypothesis` nodes (`1..2` supporting episodes, `0` counter-evidence), and
+  disconnected high-degree `:Entity` / `:Mechanism` clusters, surfaced under
+  `thinkingMode: "expansive"` or `"continuation"`.
+- **`memory.world.sync` & `--workspace-root <dir>`:** Detects workspace file and
+  git state drift against anchored beliefs, marking drifted claims with
+  `state: "suspect"` (`dryRun` supported).
+- **`memory.aggregate` & `thinkingMode: "aggregative"`:** Exhaustive set-level,
+  slot, and quantitative aggregation over scoped memories without top-k prompt
+  truncation.
+- **`memory.cartridge.export`, `memory.cartridge.list`, `quipu cartridge`, &
+  `--mount <path>`:** Exports scope-filtered portable `.lattice` knowledge
+  cartridges and mounts read-only cartridges alongside the primary read-write
+  database.
+- **`quipu hook` & prefix-stable `cacheLayout: "two_tier"`:** Sub-second
+  coding-agent lifecycle hook integration (`UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, `Stop`) paired with `options.cacheLayout` (`"single"` or
+  `"two_tier"`), `options.salienceThreshold`, and `options.twoHop`.
+- **`memory.preflight`, `memory.zoom`, `system.verify`, & `memory.branch.*`:**
+  Sub-5ms pre-action guardrails, `depth: 1..3` provenance drill-down, invariant
+  & leak verification, and Copy-on-Write speculative branches.
 
 ### 10.8 Retrieval planner
 
@@ -3596,16 +3622,19 @@ Never retrieve another tenant/user scope without explicit authorization.
 
 ## 16. MCP adapter & Live Session Tap
 
-The MCP adapter (`mcp/src/server.mjs`) exposes all twenty public Quipu methods to
-MCP-compatible hosts (`quipu_health`, `quipu_verify`, `quipu_remember`,
-`quipu_retrieve`, `quipu_answer`, `quipu_search`, `quipu_inspect`,
-`quipu_forget`, `quipu_feedback`, `quipu_core_get`, `quipu_core_update`,
-`quipu_core_consolidate`, `quipu_sleep`, `quipu_preflight`, `quipu_zoom`,
-`quipu_branch_create`, `quipu_branch_list`, `quipu_branch_diff`,
+The MCP adapter (`mcp/src/server.mjs`) exposes all twenty-five public Quipu
+methods to MCP-compatible hosts (`quipu_health`, `quipu_verify`,
+`quipu_remember`, `quipu_retrieve`, `quipu_answer`, `quipu_search`,
+`quipu_inspect`, `quipu_forget`, `quipu_feedback`, `quipu_core_get`,
+`quipu_core_update`, `quipu_core_consolidate`, `quipu_sleep`,
+`quipu_metathink_run`, `quipu_world_sync`, `quipu_aggregate`,
+`quipu_cartridge_export`, `quipu_cartridge_list`, `quipu_preflight`,
+`quipu_zoom`, `quipu_branch_create`, `quipu_branch_list`, `quipu_branch_diff`,
 `quipu_branch_merge`, `quipu_branch_abort`), defaults `options.logRetrieval: true`
 on `quipu_retrieve` / `quipu_answer` whenever `sessionId` is provided, and
-forwards `QUIPU_EMBEDDING_PROVIDER=local`, `QUIPU_RERANKER_URL=local`, and
-`QUIPU_ENCRYPTION_KEY` to `quipu serve-stdio`.
+forwards `QUIPU_EMBEDDING_PROVIDER=local`, `QUIPU_RERANKER_URL=local`,
+`QUIPU_ENCRYPTION_KEY`, `--mount` (`QUIPU_MOUNTS`), and `--workspace-root`
+(`QUIPU_WORKSPACE_ROOT`) to `quipu serve-stdio`.
 
 For zero-friction dogfooding of coding-agent transcripts (Claude Code, OpenCode,
 Codex, and OpenAI-style JSONL), `python3 -m quipu.tap` tails session logs using

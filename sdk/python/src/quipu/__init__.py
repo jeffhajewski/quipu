@@ -17,10 +17,34 @@ from urllib.request import Request, urlopen
 
 JsonRpcTransport = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
-ThinkingMode = Literal["auto", "convergent", "continuation", "expansive"]
+ThinkingMode = Literal["auto", "convergent", "continuation", "expansive", "aggregative"]
+CacheLayout = Literal["single", "two_tier"]
 QueryExpansionMode = Literal["off", "rules", "llm"]
 EmbeddingProvider = Literal["hash", "local", "ollama", "openai", "openrouter", "openai-compatible"]
 CognitionMode = Literal["auto", "llm_only", "llm-only", "deterministic"]
+MetathinkMode = Literal["auto", "llm", "llm_only", "llm-only", "deterministic"]
+MemoryItemType = Literal[
+    "raw",
+    "message",
+    "episode",
+    "memory_card",
+    "fact",
+    "preference",
+    "procedure",
+    "core",
+    "summary",
+    "entity",
+    "assertion",
+    "pattern",
+    "mechanism",
+    "hypothesis",
+    "causal_rule",
+    "playbook",
+    "contradiction",
+    "inquiry",
+    "observation",
+    "tool",
+]
 
 
 class QuipuScope(TypedDict, total=False):
@@ -76,6 +100,9 @@ class RetrieveOptions(TypedDict, total=False):
     rerankCandidates: int
     queryExpansion: QueryExpansionMode
     thinkingMode: ThinkingMode
+    cacheLayout: CacheLayout
+    salienceThreshold: float
+    twoHop: bool
 
 
 class AnswerOptions(RetrieveOptions, total=False):
@@ -95,8 +122,70 @@ class SleepRunParams(TypedDict, total=False):
     scope: QuipuScope
     mode: CognitionMode
     waves: int
+    metathink: bool
     owner: str
     branchId: str
+
+
+class MetathinkRunParams(TypedDict, total=False):
+    scope: QuipuScope
+    mode: MetathinkMode
+    limit: int
+    branchId: str
+
+
+class WorldSyncParams(TypedDict, total=False):
+    scope: QuipuScope
+    workspaceRoot: Optional[str]
+    paths: list[str]
+    filePaths: list[str]
+    gitHead: Optional[str]
+    commitSha: Optional[str]
+    mode: str
+    dryRun: bool
+    limit: int
+    branchId: str
+
+
+class AggregateParams(TypedDict, total=False):
+    query: str
+    scope: QuipuScope
+    slotKey: str
+    subject: str
+    attribute: str
+    label: str
+    labels: list[str]
+    operation: str
+    op: str
+    groupBy: str
+    time: TimeFilter
+    mode: Literal["fts", "vector", "hybrid", "graph"]
+    limit: int
+    includeEvidence: bool
+    includeSuperseded: bool
+    includeDebug: bool
+    branchId: str
+
+
+class CartridgeExportParams(TypedDict, total=False):
+    outputPath: str
+    path: str
+    name: str
+    description: str
+    version: str
+    scope: QuipuScope
+    labels: list[str]
+    includeRaw: bool
+    includeEpisodes: bool
+    maxPrivacyClass: Literal["public", "normal", "private", "secret"]
+    privacyMax: Literal["public", "normal", "private", "secret"]
+    encryptionKey: str
+    overwrite: bool
+    branchId: str
+
+
+class CartridgeListParams(TypedDict, total=False):
+    scope: QuipuScope
 
 
 class PreflightParams(TypedDict, total=False):
@@ -170,6 +259,8 @@ class QuipuLaunchOptions:
     cognition_mode: Optional[str] = None
     background: Optional[bool] = None
     consolidate: Optional[bool] = None
+    mounts: Optional[Sequence[str]] = None
+    workspace_root: Optional[str] = None
     read_only: bool = False
 
 MAX_SOCKET_PATH_BYTES = 100
@@ -208,6 +299,11 @@ SUPPORTED_METHODS = {
     "memory.core.update",
     "memory.core.consolidate",
     "memory.sleep.run",
+    "memory.metathink.run",
+    "memory.world.sync",
+    "memory.aggregate",
+    "memory.cartridge.export",
+    "memory.cartridge.list",
     "memory.preflight",
     "memory.zoom",
     "memory.branch.create",
@@ -539,7 +635,8 @@ def _validate_rerank_candidates(options: Mapping[str, Any]) -> None:
 
 
 QUERY_EXPANSION_MODES = {"off", "rules", "llm"}
-THINKING_MODES = {"auto", "convergent", "continuation", "expansive"}
+THINKING_MODES = {"auto", "convergent", "continuation", "expansive", "aggregative"}
+CACHE_LAYOUTS = {"single", "two_tier"}
 
 
 def _validate_query_expansion(options: Mapping[str, Any]) -> None:
@@ -555,7 +652,19 @@ def _validate_thinking_mode(options: Mapping[str, Any], label: str = "options.th
         return
     mode = options["thinkingMode"]
     if not isinstance(mode, str) or mode not in THINKING_MODES:
-        raise QuipuProtocolError(f"{label} must be auto, convergent, continuation, or expansive")
+        raise QuipuProtocolError(f"{label} must be auto, convergent, continuation, expansive, or aggregative")
+
+
+def _validate_cache_and_salience_options(options: Mapping[str, Any]) -> None:
+    if "cacheLayout" in options:
+        layout = options["cacheLayout"]
+        if not isinstance(layout, str) or layout not in CACHE_LAYOUTS:
+            raise QuipuProtocolError("options.cacheLayout must be single or two_tier")
+    if "salienceThreshold" in options:
+        thr = options["salienceThreshold"]
+        if isinstance(thr, bool) or not isinstance(thr, (int, float)) or not math.isfinite(thr) or thr < 0 or thr > 1:
+            raise QuipuProtocolError("options.salienceThreshold must be a number between 0 and 1")
+    _optional_bool(options, "twoHop", "options")
 
 
 def _validate_scope(value: Any, label: str = "scope") -> None:
@@ -693,6 +802,9 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
                 "facts",
                 "queryExpansion",
                 "thinkingMode",
+                "cacheLayout",
+                "salienceThreshold",
+                "twoHop",
             },
             "options",
         )
@@ -714,6 +826,7 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
         _validate_rerank_candidates(options)
         _validate_query_expansion(options)
         _validate_thinking_mode(options)
+        _validate_cache_and_salience_options(options)
 
 
 def _validate_answer(params: Mapping[str, Any]) -> None:
@@ -777,6 +890,9 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
                 "facts",
                 "queryExpansion",
                 "thinkingMode",
+                "cacheLayout",
+                "salienceThreshold",
+                "twoHop",
             },
             "options",
         )
@@ -802,6 +918,7 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
         _validate_rerank_candidates(options)
         _validate_query_expansion(options)
         _validate_thinking_mode(options)
+        _validate_cache_and_salience_options(options)
 
 
 def _validate_search(params: Mapping[str, Any]) -> None:
@@ -922,7 +1039,7 @@ def _validate_core_consolidate(params: Mapping[str, Any]) -> None:
 
 
 def _validate_sleep_run(params: Mapping[str, Any]) -> None:
-    allowed = {"scope", "mode", "waves", "owner", "branchId"}
+    allowed = {"scope", "mode", "waves", "metathink", "owner", "branchId"}
     _reject_extra(params, allowed, "memory.sleep.run params")
     if "scope" in params:
         _validate_scope(params["scope"])
@@ -932,8 +1049,143 @@ def _validate_sleep_run(params: Mapping[str, Any]) -> None:
         waves = params["waves"]
         if isinstance(waves, bool) or not isinstance(waves, int) or waves < 1 or waves > 5:
             raise QuipuProtocolError("waves must be an integer between 1 and 5")
+    _optional_bool(params, "metathink", "memory.sleep.run params")
     _optional_string(params, "owner", "memory.sleep.run params")
     _optional_string(params, "branchId", "memory.sleep.run params")
+
+
+def _validate_metathink_run(params: Mapping[str, Any]) -> None:
+    allowed = {"scope", "mode", "limit", "branchId"}
+    _reject_extra(params, allowed, "memory.metathink.run params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    if "mode" in params and params["mode"] not in {"auto", "llm", "llm_only", "llm-only", "deterministic"}:
+        raise QuipuProtocolError("mode must be auto, llm, or deterministic")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise QuipuProtocolError("limit must be a positive integer")
+    _optional_string(params, "branchId", "memory.metathink.run params")
+
+
+def _validate_world_sync(params: Mapping[str, Any]) -> None:
+    allowed = {
+        "scope",
+        "workspaceRoot",
+        "paths",
+        "filePaths",
+        "gitHead",
+        "commitSha",
+        "mode",
+        "dryRun",
+        "limit",
+        "branchId",
+    }
+    _reject_extra(params, allowed, "memory.world.sync params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    for key in ("workspaceRoot", "gitHead", "commitSha", "mode", "branchId"):
+        _optional_string(params, key, "memory.world.sync params")
+    for list_key in ("paths", "filePaths"):
+        if list_key in params:
+            val = params[list_key]
+            if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+                raise QuipuProtocolError(f"{list_key} must be a list of strings")
+    _optional_bool(params, "dryRun", "memory.world.sync params")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise QuipuProtocolError("limit must be a positive integer")
+
+
+def _validate_aggregate(params: Mapping[str, Any]) -> None:
+    allowed = {
+        "query",
+        "scope",
+        "slotKey",
+        "subject",
+        "attribute",
+        "label",
+        "labels",
+        "operation",
+        "op",
+        "groupBy",
+        "time",
+        "mode",
+        "limit",
+        "includeEvidence",
+        "includeSuperseded",
+        "includeDebug",
+        "branchId",
+    }
+    _reject_extra(params, allowed, "memory.aggregate params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    for key in ("query", "slotKey", "subject", "attribute", "label", "operation", "op", "groupBy", "branchId"):
+        _optional_string(params, key, "memory.aggregate params")
+    if "labels" in params:
+        val = params["labels"]
+        if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+            raise QuipuProtocolError("labels must be a list of strings")
+    if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
+        raise QuipuProtocolError("mode is invalid")
+    if "time" in params:
+        time = _ensure_object(params["time"], "time")
+        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"}, "time")
+        for key in ("validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"):
+            _optional_string(time, key, "time")
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise QuipuProtocolError("limit must be a positive integer")
+    for key in ("includeEvidence", "includeSuperseded", "includeDebug"):
+        _optional_bool(params, key, "memory.aggregate params")
+
+
+def _validate_cartridge_export(params: Mapping[str, Any]) -> None:
+    allowed = {
+        "outputPath",
+        "path",
+        "name",
+        "description",
+        "version",
+        "scope",
+        "labels",
+        "includeRaw",
+        "includeEpisodes",
+        "maxPrivacyClass",
+        "privacyMax",
+        "encryptionKey",
+        "overwrite",
+        "branchId",
+    }
+    _reject_extra(params, allowed, "memory.cartridge.export params")
+    out_path = params.get("outputPath") if "outputPath" in params else params.get("path")
+    if not isinstance(out_path, str) or not out_path.strip():
+        raise QuipuProtocolError("outputPath or path must be a non-empty string")
+    if "outputPath" in params:
+        _require_non_empty_string(params["outputPath"], "outputPath")
+    if "path" in params:
+        _require_non_empty_string(params["path"], "path")
+    if "scope" in params:
+        _validate_scope(params["scope"])
+    for key in ("name", "description", "version", "encryptionKey", "branchId"):
+        _optional_string(params, key, "memory.cartridge.export params")
+    if "labels" in params:
+        val = params["labels"]
+        if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+            raise QuipuProtocolError("labels must be a list of strings")
+    for p_key in ("maxPrivacyClass", "privacyMax"):
+        if p_key in params and params[p_key] not in {"public", "normal", "private", "secret"}:
+            raise QuipuProtocolError(f"{p_key} is invalid")
+    for b_key in ("includeRaw", "includeEpisodes", "overwrite"):
+        _optional_bool(params, b_key, "memory.cartridge.export params")
+
+
+def _validate_cartridge_list(params: Mapping[str, Any]) -> None:
+    _reject_extra(params, {"scope"}, "memory.cartridge.list params")
+    if "scope" in params:
+        _validate_scope(params["scope"])
 
 
 def _validate_preflight(params: Mapping[str, Any]) -> None:
@@ -1016,6 +1268,11 @@ VALIDATORS = {
     "memory.core.update": _validate_core_update,
     "memory.core.consolidate": _validate_core_consolidate,
     "memory.sleep.run": _validate_sleep_run,
+    "memory.metathink.run": _validate_metathink_run,
+    "memory.world.sync": _validate_world_sync,
+    "memory.aggregate": _validate_aggregate,
+    "memory.cartridge.export": _validate_cartridge_export,
+    "memory.cartridge.list": _validate_cartridge_list,
     "memory.preflight": _validate_preflight,
     "memory.zoom": _validate_zoom,
     "memory.branch.create": _validate_branch_create,
@@ -1074,6 +1331,8 @@ _READ_ONLY_MUTATING_METHODS = {
     "memory.core.update",
     "memory.core.consolidate",
     "memory.sleep.run",
+    "memory.metathink.run",
+    "memory.cartridge.export",
     "memory.branch.create",
     "memory.branch.merge",
     "memory.branch.abort",
@@ -1169,6 +1428,8 @@ class Quipu:
         cognition_mode: Optional[str] = None,
         background: Optional[bool] = None,
         consolidate: Optional[bool] = None,
+        mounts: Optional[Sequence[str]] = None,
+        workspace_root: Optional[str] = None,
         read_only: bool = False,
         launch_options: Optional[QuipuLaunchOptions] = None,
     ) -> "Quipu":
@@ -1194,6 +1455,8 @@ class Quipu:
             cognition_mode=cognition_mode,
             background=background,
             consolidate=consolidate,
+            mounts=mounts,
+            workspace_root=workspace_root,
             read_only=read_only,
         )
         return cls(
@@ -1255,7 +1518,8 @@ class Quipu:
         validate_rpc_params(method, checked)
         if self.read_only:
             is_non_dry_forget = method == "memory.forget" and checked.get("dryRun") is not True
-            if method in _READ_ONLY_MUTATING_METHODS or is_non_dry_forget:
+            is_non_dry_world_sync = method == "memory.world.sync" and checked.get("dryRun") is not True
+            if method in _READ_ONLY_MUTATING_METHODS or is_non_dry_forget or is_non_dry_world_sync:
                 raise QuipuProtocolError(f"Cannot call mutating method {method} on a read-only Quipu client")
         wire_params = (
             _normalize_retrieval_wire_params(checked, self.read_only)
@@ -1424,6 +1688,59 @@ class Quipu:
         params = _apply_snake_aliases(kwargs, {"branch_id": "branchId"}, "sleep_run")
         return self.call("memory.sleep.run", params)
 
+    def metathink_run(self, **kwargs: Any) -> Mapping[str, Any]:
+        params = _apply_snake_aliases(kwargs, {"branch_id": "branchId"}, "metathink_run")
+        return self.call("memory.metathink.run", params)
+
+    def world_sync(self, **kwargs: Any) -> Mapping[str, Any]:
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "workspace_root": "workspaceRoot",
+                "file_paths": "filePaths",
+                "git_head": "gitHead",
+                "commit_sha": "commitSha",
+                "dry_run": "dryRun",
+                "branch_id": "branchId",
+            },
+            "world_sync",
+        )
+        return self.call("memory.world.sync", params)
+
+    def aggregate(self, **kwargs: Any) -> Mapping[str, Any]:
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "slot_key": "slotKey",
+                "group_by": "groupBy",
+                "include_evidence": "includeEvidence",
+                "include_superseded": "includeSuperseded",
+                "include_debug": "includeDebug",
+                "branch_id": "branchId",
+            },
+            "aggregate",
+        )
+        return self.call("memory.aggregate", params)
+
+    def cartridge_export(self, **kwargs: Any) -> Mapping[str, Any]:
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "output_path": "outputPath",
+                "include_raw": "includeRaw",
+                "include_episodes": "includeEpisodes",
+                "max_privacy_class": "maxPrivacyClass",
+                "privacy_max": "privacyMax",
+                "encryption_key": "encryptionKey",
+                "branch_id": "branchId",
+            },
+            "cartridge_export",
+        )
+        return self.call("memory.cartridge.export", params)
+
+    def cartridge_list(self, **kwargs: Any) -> Mapping[str, Any]:
+        return self.call("memory.cartridge.list", dict(kwargs))
+
     def preflight(self, **kwargs: Any) -> Mapping[str, Any]:
         params = _apply_snake_aliases(
             kwargs,
@@ -1492,6 +1809,8 @@ def build_local_command(
     cognition_mode: Optional[str] = None,
     background: Optional[bool] = None,
     consolidate: Optional[bool] = None,
+    mounts: Optional[Sequence[str]] = None,
+    workspace_root: Optional[str] = None,
     read_only: bool = False,
     launch_options: Optional[QuipuLaunchOptions] = None,
 ) -> list[str]:
@@ -1515,6 +1834,8 @@ def build_local_command(
             cognition_mode=launch_options.cognition_mode,
             background=launch_options.background,
             consolidate=launch_options.consolidate,
+            mounts=launch_options.mounts,
+            workspace_root=launch_options.workspace_root,
             read_only=launch_options.read_only,
         )
 
@@ -1562,6 +1883,12 @@ def build_local_command(
         command.extend(["--background", "on" if background else "off"])
     if consolidate is not None:
         command.extend(["--consolidate", "on" if consolidate else "off"])
+    if mounts:
+        for mount_path in mounts:
+            if mount_path and mount_path.strip():
+                command.extend(["--mount", mount_path.strip()])
+    if workspace_root and workspace_root.strip():
+        command.extend(["--workspace-root", workspace_root.strip()])
     command.append("serve-stdio")
     if read_only:
         command.append("--read-only")
@@ -1573,6 +1900,8 @@ def build_dashboard_command(
     binary: Optional[str] = None,
     db_path: Optional[str] = None,
     encryption_key: Optional[str] = None,
+    mounts: Optional[Sequence[str]] = None,
+    workspace_root: Optional[str] = None,
     host: Optional[str] = None,
     port: Optional[int] = 7338,
     open_browser: bool = False,
@@ -1591,6 +1920,12 @@ def build_dashboard_command(
         command.extend(["--db", resolved_db_path])
     if encryption_key:
         command.extend(["--encryption-key", encryption_key])
+    if mounts:
+        for mount_path in mounts:
+            if mount_path and mount_path.strip():
+                command.extend(["--mount", mount_path.strip()])
+    if workspace_root and workspace_root.strip():
+        command.extend(["--workspace-root", workspace_root.strip()])
     command.append("dashboard")
     if read_only:
         command.append("--read-only")
@@ -1608,13 +1943,20 @@ def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[st
 
 
 __all__ = [
+    "AggregateParams",
     "AnswerOptions",
     "BranchAbortParams",
     "BranchCreateParams",
+    "CacheLayout",
+    "CartridgeExportParams",
+    "CartridgeListParams",
     "CognitionMode",
     "EmbeddingProvider",
     "FeedbackCorrection",
+    "MemoryItemType",
     "MessageInput",
+    "MetathinkMode",
+    "MetathinkRunParams",
     "ObservationRecord",
     "PreflightParams",
     "QueryExpansionMode",
@@ -1634,6 +1976,7 @@ __all__ = [
     "TimeFilter",
     "ToolCallRecord",
     "VerifyParams",
+    "WorldSyncParams",
     "ZoomParams",
     "build_dashboard_command",
     "build_local_command",

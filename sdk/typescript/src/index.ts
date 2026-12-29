@@ -36,6 +36,11 @@ export type QuipuMethod =
   | "memory.core.update"
   | "memory.core.consolidate"
   | "memory.sleep.run"
+  | "memory.metathink.run"
+  | "memory.world.sync"
+  | "memory.aggregate"
+  | "memory.cartridge.export"
+  | "memory.cartridge.list"
   | "memory.preflight"
   | "memory.zoom"
   | "memory.branch.create"
@@ -73,6 +78,8 @@ export type EmbeddingProvider =
   | (string & {});
 
 export type CognitionMode = "auto" | "llm_only" | "llm-only" | "deterministic";
+export type MetathinkMode = "auto" | "llm" | "llm_only" | "llm-only" | "deterministic";
+export type CacheLayout = "single" | "two_tier";
 
 export type QuipuLocalOptions = {
   command?: string[];
@@ -99,6 +106,10 @@ export type QuipuLocalOptions = {
   cognitionMode?: CognitionMode;
   background?: boolean;
   consolidate?: boolean;
+  /** Read-only `.lattice` knowledge cartridges mounted via repeatable `--mount <path>`. */
+  mounts?: string[];
+  /** Workspace root directory passed via `--workspace-root <dir>` for world-drift sync. */
+  workspaceRoot?: string;
   /** Open client in read-only mode (suppresses retrieval/audit writes and rejects mutating RPCs). */
   readOnly?: boolean;
 };
@@ -107,6 +118,8 @@ export type QuipuDashboardOptions = {
   binary?: string;
   dbPath?: string;
   encryptionKey?: string;
+  mounts?: string[];
+  workspaceRoot?: string;
   host?: string;
   port?: number;
   open?: boolean;
@@ -154,7 +167,7 @@ export type RememberRequest = {
 
 export type QueryExpansionMode = "off" | "rules" | "llm";
 
-export type ThinkingMode = "auto" | "convergent" | "continuation" | "expansive";
+export type ThinkingMode = "auto" | "convergent" | "continuation" | "expansive" | "aggregative";
 
 export type MemoryItemType =
   | "raw"
@@ -174,6 +187,7 @@ export type MemoryItemType =
   | "causal_rule"
   | "playbook"
   | "contradiction"
+  | "inquiry"
   | "observation"
   | "tool";
 
@@ -201,11 +215,16 @@ export type RetrieveOptions = {
    */
   queryExpansion?: QueryExpansionMode;
   /**
-   * Cognitive retrieval mode (default "convergent"): "continuation" reconstructs
-   * the active reasoning frontier, open/falsified hypotheses, and prospective clues;
-   * "expansive" surfaces cross-domain structural analogies and boundary anomalies.
+   * Cognitive retrieval mode (default "auto"): "convergent", "continuation",
+   * "expansive", or "aggregative".
    */
   thinkingMode?: ThinkingMode;
+  /** Prompt KV-cache layout ("single" or prefix-stable "two_tier"). */
+  cacheLayout?: CacheLayout;
+  /** Minimum salience threshold in [0, 1] for retrieval gating. */
+  salienceThreshold?: number;
+  /** Enable 2-hop graph/entity bridge expansion during retrieval. */
+  twoHop?: boolean;
 };
 
 export type TimeFilter = {
@@ -256,8 +275,81 @@ export type SleepRunParams = {
   scope?: QuipuScope;
   mode?: CognitionMode;
   waves?: number;
+  metathink?: boolean;
   owner?: string;
   branchId?: string;
+};
+
+export type MetathinkRunParams = {
+  scope?: QuipuScope;
+  mode?: MetathinkMode;
+  limit?: number;
+  branchId?: string;
+};
+
+export type MetathinkRunResult = {
+  mode: string;
+  retrievalsAudited: number;
+  searchCuesAdded: number;
+  factsAudited: number;
+  factsQualified: number;
+  inquiriesWritten: number;
+  inquiriesOpen: number;
+  inquiryQids: string[];
+};
+
+export type WorldSyncParams = {
+  scope?: QuipuScope;
+  workspaceRoot?: string | null;
+  paths?: string[];
+  filePaths?: string[];
+  gitHead?: string | null;
+  commitSha?: string | null;
+  mode?: string;
+  dryRun?: boolean;
+  limit?: number;
+  branchId?: string;
+};
+
+export type AggregateParams = {
+  query?: string;
+  scope?: QuipuScope;
+  slotKey?: string;
+  subject?: string;
+  attribute?: string;
+  label?: string;
+  labels?: string[];
+  operation?: string;
+  op?: string;
+  groupBy?: string;
+  time?: TimeFilter;
+  mode?: "fts" | "vector" | "hybrid" | "graph";
+  limit?: number;
+  includeEvidence?: boolean;
+  includeSuperseded?: boolean;
+  includeDebug?: boolean;
+  branchId?: string;
+};
+
+export type CartridgeExportParams = {
+  outputPath?: string;
+  path?: string;
+  name?: string;
+  description?: string;
+  version?: string;
+  scope?: QuipuScope;
+  labels?: string[];
+  includeRaw?: boolean;
+  includeEpisodes?: boolean;
+  maxPrivacyClass?: "public" | "normal" | "private" | "secret";
+  privacyMax?: "public" | "normal" | "private" | "secret";
+  encryptionKey?: string;
+  overwrite?: boolean;
+  branchId?: string;
+};
+
+export type CartridgeListParams = {
+  scope?: QuipuScope;
 };
 
 export type SleepRunResult = {
@@ -412,6 +504,11 @@ export const SUPPORTED_METHODS: QuipuMethod[] = [
   "memory.core.update",
   "memory.core.consolidate",
   "memory.sleep.run",
+  "memory.metathink.run",
+  "memory.world.sync",
+  "memory.aggregate",
+  "memory.cartridge.export",
+  "memory.cartridge.list",
   "memory.preflight",
   "memory.zoom",
   "memory.branch.create",
@@ -500,7 +597,8 @@ function validateRerankCandidates(options: Record<string, unknown>): void {
 }
 
 const QUERY_EXPANSION_MODES = new Set(["off", "rules", "llm"]);
-const THINKING_MODES = new Set(["auto", "convergent", "continuation", "expansive"]);
+const THINKING_MODES = new Set(["auto", "convergent", "continuation", "expansive", "aggregative"]);
+const CACHE_LAYOUTS = new Set(["single", "two_tier"]);
 
 function validateQueryExpansion(options: Record<string, unknown>): void {
   if (!("queryExpansion" in options)) return;
@@ -512,8 +610,23 @@ function validateQueryExpansion(options: Record<string, unknown>): void {
 function validateThinkingMode(options: Record<string, unknown>, label = "options.thinkingMode"): void {
   if (!("thinkingMode" in options)) return;
   if (typeof options.thinkingMode !== "string" || !THINKING_MODES.has(options.thinkingMode)) {
-    throw new QuipuProtocolError(`${label} must be auto, convergent, continuation, or expansive`);
+    throw new QuipuProtocolError(`${label} must be auto, convergent, continuation, expansive, or aggregative`);
   }
+}
+
+function validateCacheAndSalienceOptions(options: Record<string, unknown>): void {
+  if ("cacheLayout" in options) {
+    if (typeof options.cacheLayout !== "string" || !CACHE_LAYOUTS.has(options.cacheLayout)) {
+      throw new QuipuProtocolError("options.cacheLayout must be single or two_tier");
+    }
+  }
+  if ("salienceThreshold" in options) {
+    const thr = options.salienceThreshold;
+    if (typeof thr !== "number" || !Number.isFinite(thr) || thr < 0 || thr > 1) {
+      throw new QuipuProtocolError("options.salienceThreshold must be a number between 0 and 1");
+    }
+  }
+  optionalBoolean(options, "twoHop", "options");
 }
 
 function validateScope(value: unknown, label = "scope"): void {
@@ -680,6 +793,9 @@ function validateRetrieve(params: Record<string, unknown>): void {
         "facts",
         "queryExpansion",
         "thinkingMode",
+        "cacheLayout",
+        "salienceThreshold",
+        "twoHop",
       ]),
       "options",
     );
@@ -703,6 +819,7 @@ function validateRetrieve(params: Record<string, unknown>): void {
     validateRerankCandidates(params.options);
     validateQueryExpansion(params.options);
     validateThinkingMode(params.options);
+    validateCacheAndSalienceOptions(params.options);
   }
 }
 
@@ -781,6 +898,9 @@ function validateAnswer(params: Record<string, unknown>): void {
         "facts",
         "queryExpansion",
         "thinkingMode",
+        "cacheLayout",
+        "salienceThreshold",
+        "twoHop",
       ]),
       "options",
     );
@@ -809,6 +929,7 @@ function validateAnswer(params: Record<string, unknown>): void {
     validateRerankCandidates(params.options);
     validateQueryExpansion(params.options);
     validateThinkingMode(params.options);
+    validateCacheAndSalienceOptions(params.options);
   }
 }
 
@@ -924,7 +1045,7 @@ function validateCoreConsolidate(params: Record<string, unknown>): void {
 }
 
 function validateSleepRun(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["scope", "mode", "waves", "owner", "branchId"]), "memory.sleep.run params");
+  rejectExtra(params, new Set(["scope", "mode", "waves", "metathink", "owner", "branchId"]), "memory.sleep.run params");
   if ("scope" in params) validateScope(params.scope);
   if ("mode" in params && !["auto", "llm_only", "llm-only", "deterministic"].includes(String(params.mode))) {
     throw new QuipuProtocolError("mode must be auto, llm_only, or deterministic");
@@ -932,8 +1053,164 @@ function validateSleepRun(params: Record<string, unknown>): void {
   if ("waves" in params && (!Number.isInteger(params.waves) || Number(params.waves) < 1 || Number(params.waves) > 5)) {
     throw new QuipuProtocolError("waves must be an integer between 1 and 5");
   }
+  optionalBoolean(params, "metathink", "memory.sleep.run params");
   optionalString(params, "owner", "memory.sleep.run params");
   optionalString(params, "branchId", "memory.sleep.run params");
+}
+
+function validateMetathinkRun(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["scope", "mode", "limit", "branchId"]), "memory.metathink.run params");
+  if ("scope" in params) validateScope(params.scope);
+  if ("mode" in params && !["auto", "llm", "llm_only", "llm-only", "deterministic"].includes(String(params.mode))) {
+    throw new QuipuProtocolError("mode must be auto, llm, or deterministic");
+  }
+  if ("limit" in params && (!Number.isInteger(params.limit) || Number(params.limit) < 1)) {
+    throw new QuipuProtocolError("limit must be a positive integer");
+  }
+  optionalString(params, "branchId", "memory.metathink.run params");
+}
+
+function validateWorldSync(params: Record<string, unknown>): void {
+  rejectExtra(
+    params,
+    new Set([
+      "scope",
+      "workspaceRoot",
+      "paths",
+      "filePaths",
+      "gitHead",
+      "commitSha",
+      "mode",
+      "dryRun",
+      "limit",
+      "branchId",
+    ]),
+    "memory.world.sync params",
+  );
+  if ("scope" in params) validateScope(params.scope);
+  for (const key of ["workspaceRoot", "gitHead", "commitSha", "mode", "branchId"]) {
+    optionalString(params, key, "memory.world.sync params");
+  }
+  for (const listKey of ["paths", "filePaths"]) {
+    if (listKey in params) {
+      const val = params[listKey];
+      if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+        throw new QuipuProtocolError(`${listKey} must be a list of strings`);
+      }
+    }
+  }
+  optionalBoolean(params, "dryRun", "memory.world.sync params");
+  if ("limit" in params && (!Number.isInteger(params.limit) || Number(params.limit) < 1)) {
+    throw new QuipuProtocolError("limit must be a positive integer");
+  }
+}
+
+function validateAggregate(params: Record<string, unknown>): void {
+  rejectExtra(
+    params,
+    new Set([
+      "query",
+      "scope",
+      "slotKey",
+      "subject",
+      "attribute",
+      "label",
+      "labels",
+      "operation",
+      "op",
+      "groupBy",
+      "time",
+      "mode",
+      "limit",
+      "includeEvidence",
+      "includeSuperseded",
+      "includeDebug",
+      "branchId",
+    ]),
+    "memory.aggregate params",
+  );
+  if ("scope" in params) validateScope(params.scope);
+  for (const key of ["query", "slotKey", "subject", "attribute", "label", "operation", "op", "groupBy", "branchId"]) {
+    optionalString(params, key, "memory.aggregate params");
+  }
+  if ("labels" in params) {
+    const val = params.labels;
+    if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+      throw new QuipuProtocolError("labels must be a list of strings");
+    }
+  }
+  if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
+    throw new QuipuProtocolError("mode is invalid");
+  }
+  if ("time" in params) {
+    assertObject(params.time, "time");
+    rejectExtra(
+      params.time,
+      new Set(["validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"]),
+      "time",
+    );
+    for (const key of ["validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"]) {
+      optionalString(params.time, key, "time");
+    }
+  }
+  if ("limit" in params && (!Number.isInteger(params.limit) || Number(params.limit) < 1)) {
+    throw new QuipuProtocolError("limit must be a positive integer");
+  }
+  for (const key of ["includeEvidence", "includeSuperseded", "includeDebug"]) {
+    optionalBoolean(params, key, "memory.aggregate params");
+  }
+}
+
+function validateCartridgeExport(params: Record<string, unknown>): void {
+  rejectExtra(
+    params,
+    new Set([
+      "outputPath",
+      "path",
+      "name",
+      "description",
+      "version",
+      "scope",
+      "labels",
+      "includeRaw",
+      "includeEpisodes",
+      "maxPrivacyClass",
+      "privacyMax",
+      "encryptionKey",
+      "overwrite",
+      "branchId",
+    ]),
+    "memory.cartridge.export params",
+  );
+  const outPath = params.outputPath ?? params.path;
+  if (typeof outPath !== "string" || outPath.trim().length === 0) {
+    throw new QuipuProtocolError("outputPath or path must be a non-empty string");
+  }
+  if ("outputPath" in params) requireNonEmptyString(params.outputPath, "outputPath");
+  if ("path" in params) requireNonEmptyString(params.path, "path");
+  if ("scope" in params) validateScope(params.scope);
+  for (const key of ["name", "description", "version", "encryptionKey", "branchId"]) {
+    optionalString(params, key, "memory.cartridge.export params");
+  }
+  if ("labels" in params) {
+    const val = params.labels;
+    if (!Array.isArray(val) || val.some((item) => typeof item !== "string")) {
+      throw new QuipuProtocolError("labels must be a list of strings");
+    }
+  }
+  for (const pKey of ["maxPrivacyClass", "privacyMax"]) {
+    if (pKey in params && !["public", "normal", "private", "secret"].includes(String(params[pKey]))) {
+      throw new QuipuProtocolError(`${pKey} is invalid`);
+    }
+  }
+  for (const bKey of ["includeRaw", "includeEpisodes", "overwrite"]) {
+    optionalBoolean(params, bKey, "memory.cartridge.export params");
+  }
+}
+
+function validateCartridgeList(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["scope"]), "memory.cartridge.list params");
+  if ("scope" in params) validateScope(params.scope);
 }
 
 function validatePreflight(params: Record<string, unknown>): void {
@@ -1024,6 +1301,11 @@ const VALIDATORS: Record<QuipuMethod, (params: Record<string, unknown>) => void>
   "memory.core.update": validateCoreUpdate,
   "memory.core.consolidate": validateCoreConsolidate,
   "memory.sleep.run": validateSleepRun,
+  "memory.metathink.run": validateMetathinkRun,
+  "memory.world.sync": validateWorldSync,
+  "memory.aggregate": validateAggregate,
+  "memory.cartridge.export": validateCartridgeExport,
+  "memory.cartridge.list": validateCartridgeList,
   "memory.preflight": validatePreflight,
   "memory.zoom": validateZoom,
   "memory.branch.create": validateBranchCreate,
@@ -1123,6 +1405,16 @@ export function buildLocalCommand(options: QuipuLocalOptions = {}): string[] {
   }
   if (options.background !== undefined) command.push("--background", options.background ? "on" : "off");
   if (options.consolidate !== undefined) command.push("--consolidate", options.consolidate ? "on" : "off");
+  if (options.mounts) {
+    for (const mountPath of options.mounts) {
+      if (mountPath && mountPath.trim().length > 0) {
+        command.push("--mount", mountPath.trim());
+      }
+    }
+  }
+  if (options.workspaceRoot && options.workspaceRoot.trim().length > 0) {
+    command.push("--workspace-root", options.workspaceRoot.trim());
+  }
   command.push("serve-stdio");
   if (options.readOnly) command.push("--read-only");
   return command;
@@ -1134,6 +1426,16 @@ export function buildDashboardCommand(options: QuipuDashboardOptions = {}): stri
   const dbPath = options.dbPath ?? process.env.QUIPU_DB_PATH;
   if (dbPath) command.push("--db", dbPath);
   if (options.encryptionKey) command.push("--encryption-key", options.encryptionKey);
+  if (options.mounts) {
+    for (const mountPath of options.mounts) {
+      if (mountPath && mountPath.trim().length > 0) {
+        command.push("--mount", mountPath.trim());
+      }
+    }
+  }
+  if (options.workspaceRoot && options.workspaceRoot.trim().length > 0) {
+    command.push("--workspace-root", options.workspaceRoot.trim());
+  }
   command.push("dashboard");
   if (options.readOnly) command.push("--read-only");
   if (options.host) command.push("--host", options.host);
@@ -1152,6 +1454,8 @@ const READ_ONLY_MUTATING_METHODS = new Set<QuipuMethod>([
   "memory.core.update",
   "memory.core.consolidate",
   "memory.sleep.run",
+  "memory.metathink.run",
+  "memory.cartridge.export",
   "memory.branch.create",
   "memory.branch.merge",
   "memory.branch.abort",
@@ -1574,7 +1878,8 @@ export class Quipu {
     validateRpcParams(method, params);
     if (this.readOnly) {
       const isNonDryForget = method === "memory.forget" && params.dryRun !== true;
-      if (READ_ONLY_MUTATING_METHODS.has(method) || isNonDryForget) {
+      const isNonDryWorldSync = method === "memory.world.sync" && params.dryRun !== true;
+      if (READ_ONLY_MUTATING_METHODS.has(method) || isNonDryForget || isNonDryWorldSync) {
         throw new QuipuProtocolError(`Cannot call mutating method ${method} on a read-only Quipu client`);
       }
     }
@@ -1650,6 +1955,26 @@ export class Quipu {
 
   sleepRun(params: SleepRunParams = {}): Promise<SleepRunResult> {
     return this.call<SleepRunResult>("memory.sleep.run", compactRecord(params as Record<string, unknown>));
+  }
+
+  metathinkRun(params: MetathinkRunParams = {}): Promise<MetathinkRunResult> {
+    return this.call<MetathinkRunResult>("memory.metathink.run", compactRecord(params as Record<string, unknown>));
+  }
+
+  worldSync(params: WorldSyncParams = {}): Promise<JsonObject> {
+    return this.call("memory.world.sync", compactRecord(params as Record<string, unknown>));
+  }
+
+  aggregate(params: AggregateParams = {}): Promise<JsonObject> {
+    return this.call("memory.aggregate", compactRecord(params as Record<string, unknown>));
+  }
+
+  cartridgeExport(params: CartridgeExportParams): Promise<JsonObject> {
+    return this.call("memory.cartridge.export", compactRecord(params as Record<string, unknown>));
+  }
+
+  cartridgeList(params: CartridgeListParams = {}): Promise<JsonObject> {
+    return this.call("memory.cartridge.list", compactRecord(params as Record<string, unknown>));
   }
 
   preflight(params: PreflightParams): Promise<JsonObject> {

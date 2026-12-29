@@ -56,6 +56,19 @@ LatticeDB 0.24.0 capabilities wired through `LatticeAdapter`:
 - **Copy-on-Write speculative branches:** `memory.branch.*` forks, diffs,
   merges, and aborts isolated in-memory overlays (`forkAdapter`, `diffAdapter`,
   `mergeForkAdapter`) with single-value slot conflict reconciliation on merge.
+- **Second-order Metathinking (`core/src/metathink.zig`):** `memory.metathink.run`
+  audits missed retrievals to attach non-destructive `searchCues` indexed in FTS
+  and VSQ8 vectors, audits `current` claims against raw `Message` quotes to flag
+  `metathinkAudit: "scope_qualified"` extractions (`confidence <= 0.55`), and
+  synthesizes idempotent `Inquiry` ("Lines of Thought", `q_inq_...`) nodes
+  surfaced in `continuation` / `expansive` retrieval and Quipu Studio.
+- **World-drift sync, exhaustive aggregation, hooks, & portable cartridges:**
+  `memory.world.sync` (`--workspace-root <dir>`) marks drifted file/git-anchored
+  beliefs `state: "suspect"`; `memory.aggregate` and `thinkingMode:
+  "aggregative"` answer set-level enumerations; `quipu hook` integrates agent
+  lifecycle hooks with prefix-stable `cacheLayout: "two_tier"` and
+  `salienceThreshold`; and `quipu cartridge` / `memory.cartridge.*` exports and
+  mounts read-only `.lattice` knowledge packs via `--mount <path>`.
 
 The CLI accepts `--vector-dimensions`, `--embedding-provider`,
 `--embedding-url`, and `--embedding-model`. Vectors use cosine distance, and a

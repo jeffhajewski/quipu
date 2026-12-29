@@ -85,5 +85,5 @@ fn envLatticeLibPath(b: *std.Build) ?[]const u8 {
 
 fn localArtifactPath(b: *std.Build, rel_path: []const u8) ?[]const u8 {
     b.build_root.handle.access(b.graph.io, rel_path, .{}) catch return null;
-    return b.pathFromRoot(rel_path);
+    return b.build_root.handle.realPathFileAlloc(b.graph.io, rel_path, b.allocator) catch b.pathFromRoot(rel_path);
 }

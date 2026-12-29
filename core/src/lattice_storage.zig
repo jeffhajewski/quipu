@@ -3630,25 +3630,56 @@ fn moreSelectivePropertyMatch(_: void, left: storage.PropertyMatch, right: stora
     return storage.indexedPropertySelectivity(left.name) < storage.indexedPropertySelectivity(right.name);
 }
 
+fn hasNonBlankStringArrayOrScalar(value: ?std.json.Value) bool {
+    const present = value orelse return false;
+    return switch (present) {
+        .array => |array| blk: {
+            for (array.items) |item| {
+                const s = jsonString(item) orelse continue;
+                if (!isBlank(s)) break :blk true;
+            }
+            break :blk false;
+        },
+        .string => |s| !isBlank(s),
+        else => false,
+    };
+}
+
 fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object: std.json.ObjectMap) !?[]u8 {
     if (!isSearchableLabel(label)) return null;
     if (jsonBool(object.get("searchable")) == false) return null;
     if (jsonBool(object.get("deleted")) == true) return null;
 
     const cues_val = object.get("searchCues");
-    const rationale_val = if (std.mem.eql(u8, label, "Inquiry")) object.get("rationale") else null;
+    const has_cues = hasNonBlankStringArrayOrScalar(cues_val);
+
+    if (std.mem.eql(u8, label, "Inquiry")) {
+        const question = jsonString(object.get("question")) orelse jsonString(object.get("text"));
+        const rationale = jsonString(object.get("rationale"));
+        const has_q = if (question) |q| !isBlank(q) else false;
+        const has_r = if (rationale) |r| !isBlank(r) else false;
+        if (has_q or has_r) {
+            var writer: std.Io.Writer.Allocating = .init(allocator);
+            errdefer writer.deinit();
+            if (has_q) try writer.writer.writeAll(question.?);
+            if (has_r) {
+                if (has_q) try writer.writer.writeByte('\n');
+                try writer.writer.writeAll(rationale.?);
+            }
+            try appendStringArrayField(&writer.writer, object.get("suggestedQueries"));
+            if (has_cues) try appendStringArrayField(&writer.writer, cues_val);
+            return try writer.toOwnedSlice();
+        }
+    }
 
     for (search_text_fields) |field| {
         const value = jsonString(object.get(field)) orelse continue;
         if (isBlank(value)) continue;
-        if (cues_val == null and rationale_val == null) {
-            return try allocator.dupe(u8, value);
-        }
+        if (!has_cues) return try allocator.dupe(u8, value);
         var writer: std.Io.Writer.Allocating = .init(allocator);
         errdefer writer.deinit();
         try writer.writer.writeAll(value);
-        if (rationale_val) |rv| try appendStringArrayField(&writer.writer, rv);
-        if (cues_val) |cv| try appendStringArrayField(&writer.writer, cv);
+        try appendStringArrayField(&writer.writer, cues_val);
         return try writer.toOwnedSlice();
     }
 
@@ -3658,7 +3689,7 @@ fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object:
     errdefer writer.deinit();
     try writer.writer.writeAll(canonical_name);
     try appendStringArrayField(&writer.writer, object.get("aliases"));
-    if (cues_val) |cv| try appendStringArrayField(&writer.writer, cv);
+    if (has_cues) try appendStringArrayField(&writer.writer, cues_val);
     return try writer.toOwnedSlice();
 }
 
@@ -6900,4 +6931,45 @@ test "lattice cypher: LPR1 packed decoder, typed numericValue and eventStartMs p
     defer freeIssues(allocator, verify_issues);
     defer allocator.free(verify_issues);
     try std.testing.expectEqual(@as(usize, 0), verify_issues.len);
+}
+
+test "metathink Inquiry and searchCues index in LatticeDB FTS and VSQ8" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("metathink-inquiry-cues.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const base = state.adapter();
+
+    try testPut(
+        base,
+        "q_msg_cued",
+        "Message",
+        "{\"content\":\"We capped NAND program-erase wear at 10000 cycles.\",\"searchCues\":[\"ssd endurance ceiling\"],\"projectId\":\"repo:hw\",\"deleted\":false}",
+    );
+    try testPut(
+        base,
+        "q_inq_lat1",
+        "Inquiry",
+        "{\"kind\":\"inquiry\",\"qtype\":\"inquiry\",\"question\":\"Does direct I/O bypass apply only to WAL segments?\",\"rationale\":\"Unresolved contradiction between OS page cache prefetch and O_DIRECT flags.\",\"suggestedQueries\":[\"WAL O_DIRECT boundary\"],\"status\":\"open\",\"priority\":0.9,\"evidenceQid\":\"q_msg_cued\",\"projectId\":\"repo:hw\",\"deleted\":false}",
+    );
+    try testEdge(base, "q_e_inqlat", "q_inq_lat1", "q_msg_cued", "EVIDENCED_BY", "{}");
+
+    // 1. `searchCues` makes `q_msg_cued` discoverable via FTS while preserving raw `content`.
+    const cue_fts = try base.fullTextSearch(allocator, .{ .text = "ssd endurance ceiling", .limit = 5 });
+    defer freeTestHits(cue_fts);
+    try std.testing.expect(hitsContain(cue_fts, "q_msg_cued"));
+
+    // 2. `Inquiry` is indexed in both FTS (`question` + `rationale`) and VSQ8 content vectors.
+    const inq_fts = try base.fullTextSearch(allocator, .{ .text = "direct bypass page cache prefetch", .limit = 5, .only_label = "Inquiry" });
+    defer freeTestHits(inq_fts);
+    try std.testing.expectEqual(@as(usize, 1), inq_fts.len);
+    try std.testing.expectEqualStrings("q_inq_lat1", inq_fts[0].qid);
+
+    const inq_vec_q = try base.embedText(allocator, "Does direct I/O bypass apply only to WAL segments?");
+    defer allocator.free(inq_vec_q);
+    const inq_vec = try base.vectorSearch(allocator, .{ .vector = inq_vec_q, .limit = 5, .only_label = "Inquiry" });
+    defer freeTestHits(inq_vec);
+    try std.testing.expect(hitsContain(inq_vec, "q_inq_lat1"));
 }

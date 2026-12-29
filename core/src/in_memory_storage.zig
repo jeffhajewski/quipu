@@ -1346,9 +1346,9 @@ fn isBlankText(text: []const u8) bool {
     return std.mem.trim(u8, text, " \t\r\n").len == 0;
 }
 
-fn appendIndexedValueStrings(writer: *std.Io.Writer, val: ?std.json.Value) !void {
-    const present = val orelse return;
-    switch (present) {
+fn appendStringListOrScalar(writer: *std.Io.Writer, val_opt: ?std.json.Value) !void {
+    const val = val_opt orelse return;
+    switch (val) {
         .array => |arr| for (arr.items) |item| {
             if (item == .string and !isBlankText(item.string)) {
                 try writer.print("\n{s}", .{item.string});
@@ -1357,6 +1357,20 @@ fn appendIndexedValueStrings(writer: *std.Io.Writer, val: ?std.json.Value) !void
         .string => |s| if (!isBlankText(s)) try writer.print("\n{s}", .{s}),
         else => {},
     }
+}
+
+fn hasNonBlankListOrScalar(val_opt: ?std.json.Value) bool {
+    const val = val_opt orelse return false;
+    return switch (val) {
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (item == .string and !isBlankText(item.string)) break :blk true;
+            }
+            break :blk false;
+        },
+        .string => |s| !isBlankText(s),
+        else => false,
+    };
 }
 
 fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object: std.json.ObjectMap) !IndexedText {
@@ -1368,21 +1382,38 @@ fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object:
         if (value == .bool and !value.bool) return .{};
     }
     const cues_val = object.get("searchCues");
-    const rationale_val = if (std.mem.eql(u8, label, "Inquiry")) object.get("rationale") else null;
-    const fields = [_][]const u8{ "searchText", "content", "text", "name", "question" };
+    const has_cues = hasNonBlankListOrScalar(cues_val);
+
+    if (std.mem.eql(u8, label, "Inquiry")) {
+        const q_val = object.get("question") orelse object.get("text");
+        const r_val = object.get("rationale");
+        const q_str: ?[]const u8 = if (q_val) |qv| (if (qv == .string and !isBlankText(qv.string)) qv.string else null) else null;
+        const r_str: ?[]const u8 = if (r_val) |rv| (if (rv == .string and !isBlankText(rv.string)) rv.string else null) else null;
+        if (q_str != null or r_str != null) {
+            var writer: std.Io.Writer.Allocating = .init(allocator);
+            defer writer.deinit();
+            if (q_str) |qs| try writer.writer.writeAll(qs);
+            if (r_str) |rs| {
+                if (q_str != null) try writer.writer.writeByte('\n');
+                try writer.writer.writeAll(rs);
+            }
+            try appendStringListOrScalar(&writer.writer, object.get("suggestedQueries"));
+            if (has_cues) try appendStringListOrScalar(&writer.writer, cues_val);
+            return tokenize(allocator, writer.written());
+        }
+    }
+
+    const fields = [_][]const u8{ "searchText", "content", "text", "name" };
     for (fields) |field| {
         const value = object.get(field) orelse continue;
         switch (value) {
             .string => |text| {
                 if (isBlankText(text)) continue;
-                if (cues_val == null and rationale_val == null) {
-                    return tokenize(allocator, text);
-                }
+                if (!has_cues) return tokenize(allocator, text);
                 var writer: std.Io.Writer.Allocating = .init(allocator);
                 defer writer.deinit();
                 try writer.writer.writeAll(text);
-                try appendIndexedValueStrings(&writer.writer, rationale_val);
-                try appendIndexedValueStrings(&writer.writer, cues_val);
+                try appendStringListOrScalar(&writer.writer, cues_val);
                 return tokenize(allocator, writer.written());
             },
             else => continue,
@@ -1393,8 +1424,8 @@ fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object:
             var writer: std.Io.Writer.Allocating = .init(allocator);
             defer writer.deinit();
             try writer.writer.writeAll(cn_val.string);
-            try appendIndexedValueStrings(&writer.writer, object.get("aliases"));
-            try appendIndexedValueStrings(&writer.writer, cues_val);
+            try appendStringListOrScalar(&writer.writer, object.get("aliases"));
+            if (has_cues) try appendStringListOrScalar(&writer.writer, cues_val);
             return tokenize(allocator, writer.written());
         }
     }

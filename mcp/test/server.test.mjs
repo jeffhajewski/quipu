@@ -77,6 +77,11 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.ok(names.includes("quipu_core_update"));
   assert.ok(names.includes("quipu_core_consolidate"));
   assert.ok(names.includes("quipu_sleep"));
+  assert.ok(names.includes("quipu_metathink_run"));
+  assert.ok(names.includes("quipu_world_sync"));
+  assert.ok(names.includes("quipu_aggregate"));
+  assert.ok(names.includes("quipu_cartridge_export"));
+  assert.ok(names.includes("quipu_cartridge_list"));
   assert.ok(names.includes("quipu_preflight"));
   assert.ok(names.includes("quipu_zoom"));
   assert.ok(names.includes("quipu_branch_create"));
@@ -91,11 +96,11 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.equal((byName.get("quipu_core_consolidate").inputSchema.required ?? []).includes("scope"), false);
   assert.deepEqual(byName.get("quipu_retrieve").inputSchema.$defs.retrieveOptions.properties.thinkingMode, {
     type: "string",
-    enum: ["auto", "convergent", "continuation", "expansive"],
+    enum: ["auto", "convergent", "continuation", "expansive", "aggregative"],
   });
   assert.deepEqual(byName.get("quipu_answer").inputSchema.$defs.answerOptions.properties.thinkingMode, {
     type: "string",
-    enum: ["auto", "convergent", "continuation", "expansive"],
+    enum: ["auto", "convergent", "continuation", "expansive", "aggregative"],
   });
 });
 
@@ -823,6 +828,111 @@ test("LatticeDB 0.24.0 env and CLI passthrough for local GGUF embeddings, rerank
       "serve-stdio",
     ],
   );
+});
+
+test("MCP delegates metathink, world_sync, aggregate, cartridge tools, new retrieve options, and --mount/--workspace-root passthrough", async () => {
+  const calls = [];
+  const server = createMcpServer(
+    async (request) => {
+      calls.push(request);
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { ok: true, method: request.method, params: request.params },
+      };
+    },
+    { defaultScope: { projectId: "repo:parity" } },
+  );
+
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "mt1",
+    method: "tools/call",
+    params: { name: "quipu_metathink_run", arguments: { mode: "auto", limit: 10 } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ws1",
+    method: "tools/call",
+    params: { name: "quipu_world_sync", arguments: { workspaceRoot: "/workspace/repo", dryRun: true } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ag1",
+    method: "tools/call",
+    params: { name: "quipu_aggregate", arguments: { slotKey: "project.dep" } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ce1",
+    method: "tools/call",
+    params: { name: "quipu_cartridge_export", arguments: { outputPath: "/tmp/pack.lattice" } },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "cl1",
+    method: "tools/call",
+    params: { name: "quipu_cartridge_list", arguments: {} },
+  });
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ret_agg",
+    method: "tools/call",
+    params: {
+      name: "quipu_retrieve",
+      arguments: {
+        query: "All services",
+        thinkingMode: "aggregative",
+        options: { cacheLayout: "two_tier", salienceThreshold: 0.3, twoHop: true },
+      },
+    },
+  });
+
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    [
+      "memory.metathink.run",
+      "memory.world.sync",
+      "memory.aggregate",
+      "memory.cartridge.export",
+      "memory.cartridge.list",
+      "memory.retrieve",
+    ],
+  );
+  assert.deepEqual(calls[0].params.scope, { projectId: "repo:parity" });
+  assert.deepEqual(calls[1].params.scope, { projectId: "repo:parity" });
+  assert.deepEqual(calls[2].params.scope, { projectId: "repo:parity" });
+  assert.deepEqual(calls[3].params.scope, { projectId: "repo:parity" });
+  assert.equal(calls[5].params.options.thinkingMode, "aggregative");
+  assert.equal(calls[5].params.options.cacheLayout, "two_tier");
+  assert.equal(calls[5].params.options.salienceThreshold, 0.3);
+  assert.equal(calls[5].params.options.twoHop, true);
+
+  const cliOpts = resolveCliMcpOptions({
+    argv: [
+      "--no-auto-scope",
+      "--db",
+      "/tmp/main.lattice",
+      "--mount",
+      "/tmp/cart1.lattice",
+      "--mount",
+      "/tmp/cart2.lattice",
+      "--workspace-root",
+      "/workspace/repo",
+    ],
+    env: {},
+  });
+  assert.deepEqual(cliOpts.coreArgs, [
+    "--db",
+    "/tmp/main.lattice",
+    "--mount",
+    "/tmp/cart1.lattice",
+    "--mount",
+    "/tmp/cart2.lattice",
+    "--workspace-root",
+    "/workspace/repo",
+    "serve-stdio",
+  ]);
 });
 
 const hasZig = spawnSync("zig", ["version"], { stdio: "ignore" }).status === 0;

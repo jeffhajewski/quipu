@@ -17,6 +17,7 @@ test {
     _ = @import("query_expansion.zig");
     _ = @import("world_drift.zig");
     _ = @import("aggregation.zig");
+    _ = @import("metathink.zig");
     _ = @import("forgetting.zig");
     _ = @import("forgetting_test.zig");
     _ = @import("hooks.zig");

@@ -77,6 +77,11 @@ test("conformance fixtures cover public methods", () => {
     "system.verify",
     "memory.core.consolidate",
     "memory.sleep.run",
+    "memory.metathink.run",
+    "memory.world.sync",
+    "memory.aggregate",
+    "memory.cartridge.export",
+    "memory.cartridge.list",
     "memory.preflight",
     "memory.zoom",
     "memory.branch.create",
@@ -341,14 +346,15 @@ test("thinkingMode and cognitive item types are part of the retrieve and answer 
     assert.equal(schema.$defs[resultDef].properties.context.properties.patterns.maxItems, undefined);
   }
 
-  assert.match(dts, /export type ThinkingMode = "auto" \| "convergent" \| "continuation" \| "expansive";/);
+  assert.match(dts, /export type ThinkingMode = "auto" \| "convergent" \| "continuation" \| "expansive" \| "aggregative";/);
   assert.match(dts, /export type MemoryItemType =/);
+  assert.match(dts, /"inquiry"/);
   assert.match(dts, /export type RetrieveOptions =/);
   assert.match(dts, /export type AnswerOptions =/);
   assert.match(dts, /thinkingMode\?: ThinkingMode;/);
 
   for (const method of ["memory.retrieve", "memory.answer"]) {
-    for (const mode of ["auto", "convergent", "continuation", "expansive"]) {
+    for (const mode of ["auto", "convergent", "continuation", "expansive", "aggregative"]) {
       validateRpcParams(method, { query: "q", options: { thinkingMode: mode } });
       validateRpcParams(method, { query: "q", thinkingMode: mode });
     }
@@ -789,4 +795,112 @@ test("LatticeDB 0.24.0 spawn options, readOnly enforcement, and verify helper", 
     QuipuProtocolError,
   );
   await assert.rejects(() => roClient.sleepRun(), QuipuProtocolError);
+});
+
+test("metathinkRun, worldSync, aggregate, cartridge tools, aggregative thinkingMode, cacheLayout, and mount/workspaceRoot launch flags", async () => {
+  const cmd = buildLocalCommand({
+    binary: "quipu-bin",
+    dbPath: "/tmp/main.lattice",
+    mounts: ["/tmp/team.lattice", "/tmp/std.lattice"],
+    workspaceRoot: "/workspace/repo",
+  });
+  assert.deepEqual(cmd, [
+    "quipu-bin",
+    "--db",
+    "/tmp/main.lattice",
+    "--mount",
+    "/tmp/team.lattice",
+    "--mount",
+    "/tmp/std.lattice",
+    "--workspace-root",
+    "/workspace/repo",
+    "serve-stdio",
+  ]);
+
+  const dashCmd = buildDashboardCommand({
+    binary: "quipu",
+    dbPath: "/tmp/main.lattice",
+    mounts: ["/tmp/team.lattice"],
+    workspaceRoot: "/workspace/repo",
+    readOnly: true,
+    port: 7338,
+  });
+  assert.deepEqual(dashCmd, [
+    "quipu",
+    "--db",
+    "/tmp/main.lattice",
+    "--mount",
+    "/tmp/team.lattice",
+    "--workspace-root",
+    "/workspace/repo",
+    "dashboard",
+    "--read-only",
+    "--port",
+    "7338",
+  ]);
+
+  const calls = [];
+  const client = new Quipu((request) => {
+    calls.push(request);
+    return { jsonrpc: "2.0", id: request.id, result: { ok: true, method: request.method } };
+  });
+
+  await client.metathinkRun({ scope: { projectId: "repo:quipu" }, mode: "auto", limit: 12 });
+  await client.sleepRun({ scope: { projectId: "repo:quipu" }, waves: 2, metathink: true });
+  await client.worldSync({ scope: { projectId: "repo:quipu" }, workspaceRoot: "/workspace/repo", dryRun: true });
+  await client.aggregate({ scope: { projectId: "repo:quipu" }, slotKey: "project.dep", operation: "list" });
+  await client.cartridgeExport({ outputPath: "/tmp/out.lattice", name: "quipu-pack", scope: { projectId: "repo:quipu" } });
+  await client.cartridgeList();
+  await client.retrieve({
+    query: "List all active modules",
+    thinkingMode: "aggregative",
+    options: { cacheLayout: "two_tier", salienceThreshold: 0.35, twoHop: true },
+  });
+
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    [
+      "memory.metathink.run",
+      "memory.sleep.run",
+      "memory.world.sync",
+      "memory.aggregate",
+      "memory.cartridge.export",
+      "memory.cartridge.list",
+      "memory.retrieve",
+    ],
+  );
+  assert.equal(calls[1].params.metathink, true);
+  assert.equal(calls[6].params.options.thinkingMode, "aggregative");
+  assert.equal(calls[6].params.options.cacheLayout, "two_tier");
+  assert.equal(calls[6].params.options.salienceThreshold, 0.35);
+  assert.equal(calls[6].params.options.twoHop, true);
+
+  assert.throws(() => validateRpcParams("memory.metathink.run", { mode: "invalid" }), QuipuProtocolError);
+  assert.throws(() => validateRpcParams("memory.metathink.run", { limit: 0 }), QuipuProtocolError);
+  assert.throws(() => validateRpcParams("memory.cartridge.export", {}), QuipuProtocolError);
+  assert.throws(
+    () => validateRpcParams("memory.retrieve", { query: "q", options: { cacheLayout: "invalid" } }),
+    QuipuProtocolError,
+  );
+  assert.throws(
+    () => validateRpcParams("memory.retrieve", { query: "q", options: { salienceThreshold: 1.5 } }),
+    QuipuProtocolError,
+  );
+  assert.throws(
+    () => validateRpcParams("memory.retrieve", { query: "q", options: { twoHop: "yes" } }),
+    QuipuProtocolError,
+  );
+
+  // Read-only guard checks for new methods
+  const roClient = new Quipu(
+    (request) => ({ jsonrpc: "2.0", id: request.id, result: { ok: true } }),
+    undefined,
+    { readOnly: true },
+  );
+  await roClient.aggregate({ query: "all facts" });
+  await roClient.cartridgeList();
+  await roClient.worldSync({ dryRun: true });
+  await assert.rejects(() => roClient.metathinkRun(), QuipuProtocolError);
+  await assert.rejects(() => roClient.worldSync({ dryRun: false }), QuipuProtocolError);
+  await assert.rejects(() => roClient.cartridgeExport({ outputPath: "/tmp/out.lattice" }), QuipuProtocolError);
 });

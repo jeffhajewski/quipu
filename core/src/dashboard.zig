@@ -538,6 +538,9 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/sleep")) {
             return try handleRunSleepCycle(allocator, state, clean_body);
         }
+        if (std.mem.eql(u8, path, "/api/metathink")) {
+            return try handleRunMetathink(allocator, state, clean_body);
+        }
         if (std.mem.eql(u8, path, "/api/worker")) {
             return try handleRunWorker(allocator, state, clean_body);
         }
@@ -751,9 +754,11 @@ fn handleRunWorker(allocator: Allocator, state: *DashboardState, body: []const u
         "memory.patterns.run"
     else if (std.mem.eql(u8, worker, "cognition"))
         "memory.cognition.run"
+    else if (std.mem.eql(u8, worker, "metathink"))
+        "memory.metathink.run"
     else
-        return jsonError(allocator, 400, "Bad Request", "Unknown worker; expected extract, entity_resolve, consolidate, summaries, patterns, cognition, or all");
-    const params = if (std.mem.eql(u8, worker, "cognition")) "{}" else "{\"limit\":100}";
+        return jsonError(allocator, 400, "Bad Request", "Unknown worker; expected extract, entity_resolve, consolidate, summaries, patterns, cognition, metathink, or all");
+    const params = if (std.mem.eql(u8, worker, "cognition") or std.mem.eql(u8, worker, "metathink")) "{}" else "{\"limit\":100}";
     return forwardRpc(allocator, state, rpc_method, params);
 }
 
@@ -889,6 +894,10 @@ fn handlePostBranches(allocator: Allocator, state: *DashboardState, body: []cons
 
 fn handleRunSleepCycle(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
     return forwardRpc(allocator, state, "memory.sleep.run", body);
+}
+
+fn handleRunMetathink(allocator: Allocator, state: *DashboardState, body: []const u8) !HttpResponse {
+    return forwardRpc(allocator, state, "memory.metathink.run", body);
 }
 
 fn forwardRpc(
@@ -1209,8 +1218,75 @@ test "Quipu Studio router serves UI, snapshot, retrieval lab, dry-run forget, ve
 
     const ro_branch_create = try handleHttpRequest(arena, &state, "POST", "/api/branches", "{\"action\":\"create\",\"name\":\"ro-test\"}");
     try std.testing.expectEqual(@as(u16, 403), ro_branch_create.status_code);
+    const ro_metathink = try handleHttpRequest(arena, &state, "POST", "/api/metathink", "{}");
+    try std.testing.expectEqual(@as(u16, 403), ro_metathink.status_code);
+
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "btnRunMetathink") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "Lines of Thought") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "pill-suspect") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_resp.body, "pill-qualified") != null);
 
     state.read_only = false;
+    // Seed a suspect world-drift fact, a misattributed assistant preference, and a near-promotion hypothesis.
+    try adapter_state.adapter().putNode(.{
+        .qid = "q_fact_drift_ui",
+        .label = "Fact",
+        .properties_json = "{\"kind\":\"fact\",\"state\":\"suspect\",\"slotKey\":\"project.ci_runner\",\"text\":\"CI uses macos-13 runners.\",\"driftReason\":\"Workflow file updated to macos-15\",\"projectId\":\"repo:quipu\",\"deleted\":false}",
+    });
+    try adapter_state.adapter().putNode(.{
+        .qid = "q_msg_asst_ui",
+        .label = "Message",
+        .properties_json = "{\"role\":\"assistant\",\"content\":\"You could configure Helix as your default editor.\",\"projectId\":\"repo:quipu\",\"deleted\":false}",
+    });
+    try adapter_state.adapter().putNode(.{
+        .qid = "q_pref_asst_ui",
+        .label = "Preference",
+        .properties_json = "{\"kind\":\"preference\",\"state\":\"current\",\"slotKey\":\"user.editor\",\"text\":\"User uses Helix as default editor.\",\"confidence\":0.90,\"evidenceQid\":\"q_msg_asst_ui\",\"projectId\":\"repo:quipu\",\"deleted\":false}",
+    });
+    try adapter_state.adapter().putEdge(.{
+        .qid = "q_e_asst_ui",
+        .from_qid = "q_pref_asst_ui",
+        .to_qid = "q_msg_asst_ui",
+        .edge_type = "EVIDENCED_BY",
+        .properties_json = "{}",
+    });
+    try adapter_state.adapter().putNode(.{
+        .qid = "q_hyp_open_ui",
+        .label = "Hypothesis",
+        .properties_json = "{\"kind\":\"hypothesis\",\"state\":\"current\",\"hypothesisState\":\"open\",\"text\":\"Batching WAL fsync intervals under 8ms removes p99 jitter\",\"supportCount\":2,\"contrastCount\":0,\"wakeTriggers\":[\"wal_jitter\"],\"evidenceQids\":[\"q_msg_asst_ui\"],\"projectId\":\"repo:quipu\",\"deleted\":false}",
+    });
+    try adapter_state.adapter().putEdge(.{
+        .qid = "q_e_hyp_ui",
+        .from_qid = "q_hyp_open_ui",
+        .to_qid = "q_msg_asst_ui",
+        .edge_type = "EVIDENCED_BY",
+        .properties_json = "{}",
+    });
+
+    const mt_resp = try handleHttpRequest(
+        arena,
+        &state,
+        "POST",
+        "/api/metathink",
+        "{\"scope\":{\"projectId\":\"repo:quipu\"},\"mode\":\"deterministic\",\"limit\":20}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), mt_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, mt_resp.body, "\"factsQualified\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_resp.body, "\"inquiriesWritten\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mt_resp.body, "\"q_inq_") != null);
+
+    const inq_mem_resp = try handleHttpRequest(arena, &state, "GET", "/api/memories?projectId=repo%3Aquipu&category=inquiries", "");
+    try std.testing.expectEqual(@as(u16, 200), inq_mem_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, inq_mem_resp.body, "\"label\":\"Inquiry\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inq_mem_resp.body, "\"suggestedQueries\":") != null);
+
+    const suspect_mem_resp = try handleHttpRequest(arena, &state, "GET", "/api/memories?projectId=repo%3Aquipu&state=suspect", "");
+    try std.testing.expectEqual(@as(u16, 200), suspect_mem_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, suspect_mem_resp.body, "\"q_fact_drift_ui\"") != null);
+
+    const all_mem_after_mt = try handleHttpRequest(arena, &state, "GET", "/api/memories?projectId=repo%3Aquipu", "");
+    try std.testing.expectEqual(@as(u16, 200), all_mem_after_mt.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, all_mem_after_mt.body, "\"metathinkAudit\":\"scope_qualified\"") != null);
     const sleep_resp = try handleHttpRequest(
         arena,
         &state,

@@ -11,6 +11,8 @@ with Quipu.local(
     db_path="/tmp/quipu.lattice",
     embedding_provider="local",
     reranker_url="local",
+    mounts=["/tmp/team-handbook.lattice"],
+    workspace_root="/path/to/repo",
 ) as q:
     print(q.health()["status"])
     q.remember(
@@ -23,9 +25,22 @@ with Quipu.local(
         session_id="sess-1",
         scope={"projectId": "repo:quipu"},
         thinking_mode="auto",
-        options={"facts": True, "queryExpansion": "rules", "logRetrieval": True},
+        options={
+            "facts": True,
+            "queryExpansion": "rules",
+            "cacheLayout": "two_tier",
+            "salienceThreshold": 0.25,
+            "twoHop": True,
+            "logRetrieval": True,
+        },
     )
     print(ctx["prompt"])
+
+    # Second-order metathinking, world-drift sync, exhaustive aggregation, and cartridges:
+    mt = q.metathink_run(scope={"projectId": "repo:quipu"}, mode="auto")
+    q.world_sync(scope={"projectId": "repo:quipu"}, dry_run=True)
+    agg = q.aggregate(scope={"projectId": "repo:quipu"}, slot_key="project.package_manager")
+    carts = q.cartridge_list()
 ```
 
 ## Live Agent Session Tap (`python3 -m quipu.tap`)
