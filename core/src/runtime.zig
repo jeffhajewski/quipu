@@ -56,6 +56,11 @@ const time_anchor_items_per_window: usize = 24;
 const time_anchor_budget_percent: usize = 50;
 /// Leading candidates sent to a configured reranker (`options.rerankCandidates`).
 const default_rerank_candidates: usize = 50;
+/// Default candidate window for in-process local GGUF CPU cross-encoders when
+/// `options.rerankCandidates` is not explicitly specified (~2x typical packed items).
+const default_local_rerank_candidates: usize = 24;
+/// Maximum UTF-8 bytes of each candidate scored by the local CPU cross-encoder.
+const max_local_rerank_doc_bytes: usize = 640;
 /// Rerank scores listed in the retrieval trace.
 const rerank_trace_top_scores: usize = 10;
 /// Extract jobs whose provider calls run at once (`memory.extract.run`).
@@ -1873,16 +1878,19 @@ pub const Runtime = struct {
         defer self.store.clearPrefetchedEmbeddings();
         var temporal_arena_state = std.heap.ArenaAllocator.init(allocator);
         defer temporal_arena_state.deinit();
-        const query_named_times = try self.resolveQueryNamedTimes(
+        var pre_plan = try self.planPreRetrieval(
+            allocator,
             temporal_arena_state.allocator(),
             query,
+            scope,
             valid_at,
             temporal_hints,
             expansion_mode,
+            thinking_mode,
             null,
         );
-        var expansion = try self.expandQueryScoped(allocator, query, expansion_mode, scope);
-        defer expansion.deinit();
+        defer pre_plan.deinit(allocator);
+        const query_named_times = pre_plan.named_times;
         const search_filter = ItemFilter{
             .scope = scope,
             .valid_at = valid_at,
@@ -1893,7 +1901,7 @@ pub const Runtime = struct {
             .workspace_root = ws_root,
             .current_branch = current_branch,
         };
-        var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, search_filter, fact_keys);
+        var results = try self.collectExpandedItems(allocator, &pre_plan.expansion, retrieve_mode, retrieval_candidate_limit, search_filter, fact_keys);
         defer results.deinit();
         // A question that names a time is answered from what was said then.
         var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, query_named_times, retrieve_mode, search_filter, fact_keys, @intCast(budget));
@@ -1904,7 +1912,7 @@ pub const Runtime = struct {
         const candidate_count = results.items.items.len;
         const dropped_for_needs = results.filterByNeeds(needs_value);
         results.applyRawEvidencePolicy();
-        var rerank = try self.rerankItemsWithExpansion(allocator, query, expansion.queries.items, &results, rerank_settings);
+        var rerank = try self.rerankItemsWithExpansion(allocator, query, pre_plan.expansion.queries.items, &results, rerank_settings);
         defer if (rerank) |*stage| stage.deinit();
         try self.postRerankDualChannelAndBridges(
             allocator,
@@ -1916,7 +1924,7 @@ pub const Runtime = struct {
             retrieval_candidate_limit,
             &results,
         );
-        var cog_supp = try self.collectCognitiveSupplement(
+        var cog_supp = try self.collectCognitiveSupplementWithPlan(
             allocator,
             thinking_mode,
             query,
@@ -1928,6 +1936,8 @@ pub const Runtime = struct {
             needs_value,
             @intCast(budget),
             &results,
+            if (pre_plan.analogical) |*ap| ap else null,
+            pre_plan.suppress_extra_http_analogical,
         );
         defer cog_supp.deinit(allocator);
         const remaining_after_cog = @as(usize, @intCast(budget)) -| cog_supp.tokens_used;
@@ -1949,9 +1959,9 @@ pub const Runtime = struct {
         // raw evidence from the sessions they and the session summaries
         // point at.
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
-        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or expansion.queries.items.len > 1;
+        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or pre_plan.expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
-        var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
+        var threads = try self.collectThreadItems(allocator, query, query_named_times, pre_plan.expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .include_evidence = include_evidence,
@@ -1994,7 +2004,7 @@ pub const Runtime = struct {
         if (rerank) |*stage| {
             if (stage.failed()) try warnings.append(allocator, "rerank_failed");
         }
-        if (expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
+        if (pre_plan.expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
         try appendRetrievalWarnings(allocator, &warnings, results.items.items, include_evidence);
 
         try warnings.ensureUnusedCapacity(allocator, 8);
@@ -2036,7 +2046,7 @@ pub const Runtime = struct {
         defer allocator.free(scoring_details);
         const dropped_item_reasons = try buildDroppedItemReasons(allocator, dropped_for_needs, dropped_for_budget);
         defer allocator.free(dropped_item_reasons);
-        const expansion_trace = try expansion.traceView();
+        const expansion_trace = try pre_plan.expansion.traceView();
         const trace = RetrievalTrace{
             .query = query,
             .requestedNeedsCount = needsCount(needs_value),
@@ -2247,16 +2257,19 @@ pub const Runtime = struct {
         defer self.store.clearPrefetchedEmbeddings();
         var temporal_arena_state = std.heap.ArenaAllocator.init(allocator);
         defer temporal_arena_state.deinit();
-        const query_named_times = try self.resolveQueryNamedTimes(
+        var pre_plan = try self.planPreRetrieval(
+            allocator,
             temporal_arena_state.allocator(),
             query,
+            scope,
             valid_at,
             temporal_hints,
             expansion_mode,
+            thinking_mode,
             endpoint,
         );
-        var expansion = try self.expandQueryScoped(allocator, query, expansion_mode, scope);
-        defer expansion.deinit();
+        defer pre_plan.deinit(allocator);
+        const query_named_times = pre_plan.named_times;
         const ans_filter = ItemFilter{
             .scope = scope,
             .valid_at = valid_at,
@@ -2267,7 +2280,7 @@ pub const Runtime = struct {
             .workspace_root = ws_root,
             .current_branch = current_branch,
         };
-        var results = try self.collectExpandedItems(allocator, &expansion, retrieve_mode, retrieval_candidate_limit, ans_filter, fact_keys);
+        var results = try self.collectExpandedItems(allocator, &pre_plan.expansion, retrieve_mode, retrieval_candidate_limit, ans_filter, fact_keys);
         defer results.deinit();
         // A question that names a time is answered from what was said then.
         var time_anchors_trace: ?TimeAnchorsTrace = try self.applyTimeAnchors(allocator, &results, query, query_named_times, retrieve_mode, ans_filter, fact_keys, @intCast(budget));
@@ -2278,7 +2291,7 @@ pub const Runtime = struct {
         const candidate_count = results.items.items.len;
         const dropped_for_needs = results.filterByNeeds(needs_value);
         results.applyRawEvidencePolicy();
-        var rerank = try self.rerankItemsWithExpansion(allocator, query, expansion.queries.items, &results, rerank_settings);
+        var rerank = try self.rerankItemsWithExpansion(allocator, query, pre_plan.expansion.queries.items, &results, rerank_settings);
         defer if (rerank) |*stage| stage.deinit();
         try self.postRerankDualChannelAndBridges(
             allocator,
@@ -2290,7 +2303,7 @@ pub const Runtime = struct {
             retrieval_candidate_limit,
             &results,
         );
-        var cog_supp = try self.collectCognitiveSupplement(
+        var cog_supp = try self.collectCognitiveSupplementWithPlan(
             allocator,
             thinking_mode,
             query,
@@ -2302,6 +2315,8 @@ pub const Runtime = struct {
             needs_value,
             @intCast(budget),
             &results,
+            if (pre_plan.analogical) |*ap| ap else null,
+            pre_plan.suppress_extra_http_analogical,
         );
         defer cog_supp.deinit(allocator);
         const remaining_after_cog = @as(usize, @intCast(budget)) -| cog_supp.tokens_used;
@@ -2323,9 +2338,9 @@ pub const Runtime = struct {
         // raw evidence from the sessions they and the session summaries
         // point at.
         const evidence_budget = remaining_after_cog -| facts.trace.tokens -| owned_pattern.trace.tokens;
-        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or expansion.queries.items.len > 1;
+        const broad_raw_priority = retrieve_mode == .hybrid or thinking_mode == .expansive or thinking_mode == .continuation or thinking_mode == .aggregative or pre_plan.expansion.queries.items.len > 1;
         const session_sum_pct: usize = if (broad_raw_priority) 6 else summaries.session_summary_percent;
-        var threads = try self.collectThreadItems(allocator, query, query_named_times, expansion.queries.items, retrieve_mode, thinking_mode, .{
+        var threads = try self.collectThreadItems(allocator, query, query_named_times, pre_plan.expansion.queries.items, retrieve_mode, thinking_mode, .{
             .scope = scope,
             .valid_at = valid_at,
             .include_evidence = include_evidence,
@@ -2364,7 +2379,7 @@ pub const Runtime = struct {
         if (rerank) |*stage| {
             if (stage.failed()) try warnings.append(allocator, "rerank_failed");
         }
-        if (expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
+        if (pre_plan.expansion.failed()) try warnings.append(allocator, "query_expansion_failed");
 
         try appendRetrievalWarnings(allocator, &warnings, results.items.items, include_evidence);
 
@@ -2410,7 +2425,7 @@ pub const Runtime = struct {
         defer allocator.free(scoring_details);
         const dropped_item_reasons = try buildDroppedItemReasons(allocator, dropped_for_needs, dropped_for_budget);
         defer allocator.free(dropped_item_reasons);
-        const expansion_trace = try expansion.traceView();
+        const expansion_trace = try pre_plan.expansion.traceView();
         const trace = RetrievalTrace{
             .query = query,
             .requestedNeedsCount = needsCount(needs_value),
@@ -10339,13 +10354,19 @@ pub const Runtime = struct {
             stage.trace.status = "disabled";
             return stage;
         }
-        const window = @min(settings.window, results.items.items.len);
+        const is_local_gguf_reranker = std.mem.eql(u8, endpoint.name, "lattice-local-reranker");
+        const target_window = if (is_local_gguf_reranker and !settings.explicit_window)
+            @min(settings.window, default_local_rerank_candidates)
+        else
+            settings.window;
+        const window = @min(target_window, results.items.items.len);
         stage.trace.windowSize = window;
         if (window == 0) {
             stage.trace.status = "skipped";
             return stage;
         }
 
+        const doc_max_bytes: ?usize = if (is_local_gguf_reranker) max_local_rerank_doc_bytes else null;
         const documents = try allocator.alloc([]const u8, window);
         var built: usize = 0;
         defer {
@@ -10353,7 +10374,7 @@ pub const Runtime = struct {
             allocator.free(documents);
         }
         for (results.items.items[0..window]) |item| {
-            documents[built] = try rerankDocument(allocator, item);
+            documents[built] = try rerankDocumentClamped(allocator, item, doc_max_bytes);
             built += 1;
         }
 
@@ -10594,6 +10615,208 @@ pub const Runtime = struct {
         };
     }
 
+    const PreRetrievalPlan = struct {
+        named_times: []const temporal.NamedTime = &.{},
+        expansion: OwnedExpansion,
+        analogical: ?providers.AnalogicalQueryProjection = null,
+        suppress_extra_http_analogical: bool = false,
+
+        fn deinit(self: *PreRetrievalPlan, allocator: std.mem.Allocator) void {
+            self.expansion.deinit();
+            if (self.analogical) |a| a.deinit(allocator);
+        }
+    };
+
+    /// Fast (<0.2ms) probe checking whether any live `Hypothesis`, `Mechanism`,
+    /// or `invariant` `CausalRule` exists for cognitive mode routing.
+    fn hasCognitiveRoutingTargets(self: *Runtime, arena: std.mem.Allocator, scope: Scope) bool {
+        const where = scopeWhere(arena, scope, &.{}) catch &.{};
+        {
+            var h_it = self.store.iterateNodes(arena, .{ .label = "Hypothesis", .where = where });
+            defer h_it.deinit();
+            while (h_it.next() catch null) |hqid| {
+                const hnode = (self.store.getNode(arena, hqid) catch null) orelse continue;
+                const hparsed = std.json.parseFromSliceLeaky(Value, arena, hnode.properties_json, .{}) catch continue;
+                const hprops = objectValue(hparsed) orelse continue;
+                if (boolField(&hprops, "deleted") orelse false) continue;
+                if (scope.matchesObject(&hprops)) return true;
+            }
+        }
+        {
+            var m_it = self.store.iterateNodes(arena, .{ .label = "Mechanism" });
+            defer m_it.deinit();
+            while (m_it.next() catch null) |mqid| {
+                const mnode = (self.store.getNode(arena, mqid) catch null) orelse continue;
+                const mparsed = std.json.parseFromSliceLeaky(Value, arena, mnode.properties_json, .{}) catch continue;
+                const mprops = objectValue(mparsed) orelse continue;
+                if (!(boolField(&mprops, "deleted") orelse false)) return true;
+            }
+        }
+        {
+            var r_it = self.store.iterateNodes(arena, .{ .label = "CausalRule", .where = where });
+            defer r_it.deinit();
+            while (r_it.next() catch null) |rqid| {
+                const rnode = (self.store.getNode(arena, rqid) catch null) orelse continue;
+                const rparsed = std.json.parseFromSliceLeaky(Value, arena, rnode.properties_json, .{}) catch continue;
+                const rprops = objectValue(rparsed) orelse continue;
+                if (boolField(&rprops, "deleted") orelse false) continue;
+                if (!scope.matchesObject(&rprops)) continue;
+                if (std.mem.eql(u8, stringField(&rprops, "ruleKind") orelse "causal_law", "invariant")) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Fuses pre-retrieval HTTP LLM micro-calls (query expansion, temporal
+    /// expression grounding, and auto/expansive cognitive routing) into ONE
+    /// JSON round-trip whenever HTTP expansion or >=2 HTTP tasks are active,
+    /// while keeping in-process `.callback` endpoints on their exact individual
+    /// wire contracts.
+    fn planPreRetrieval(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        temporal_arena: std.mem.Allocator,
+        query: []const u8,
+        scope: Scope,
+        valid_at: ?[]const u8,
+        temporal_hints: bool,
+        expansion_mode: query_expansion.Mode,
+        thinking_mode: ThinkingMode,
+        override_answer_endpoint: ?providers.ProviderEndpoint,
+    ) !PreRetrievalPlan {
+        const exp_base = self.expansionEndpoint();
+        const exp_ep = if (exp_base.kind == .none and override_answer_endpoint != null)
+            override_answer_endpoint.?
+        else
+            exp_base;
+        const temp_ep = self.selectTemporalEndpoint(temporal_hints, expansion_mode, override_answer_endpoint);
+        const cog_ep = self.cognitionQueryEndpoint();
+
+        const current_civil: ?temporal.CivilDate = if (valid_at) |ts| (parseIsoDate(ts) catch null) else null;
+        const dedicated_http_er = self.options.entity_provider.kind == .http;
+        const use_http_expansion = expansion_mode == .llm and exp_ep.kind == .http;
+        const use_http_temporal = current_civil != null and temp_ep.kind == .http and !dedicated_http_er;
+        const want_cog_mode = (thinking_mode == .auto or thinking_mode == .expansive) and
+            self.options.cognition_mode != .deterministic and
+            cog_ep.kind == .http;
+        const use_http_analogical = if (want_cog_mode and (use_http_expansion or use_http_temporal))
+            self.hasCognitiveRoutingTargets(temporal_arena, scope)
+        else
+            false;
+
+        const http_task_count: usize = @as(usize, @intFromBool(use_http_expansion)) +
+            @as(usize, @intFromBool(use_http_temporal)) +
+            @as(usize, @intFromBool(use_http_analogical));
+
+        if (use_http_expansion or http_task_count >= 2) {
+            const planner_ep = if (use_http_expansion)
+                exp_ep
+            else if (use_http_analogical)
+                cog_ep
+            else
+                temp_ep;
+
+            var expansion = OwnedExpansion{ .allocator = allocator, .mode = expansion_mode };
+            errdefer expansion.deinit();
+            try expansion.append(query, query_expansion.source_original);
+            if (use_http_expansion) expansion.model = planner_ep.model;
+
+            const anchors: []const []const u8 = if (use_http_expansion)
+                (self.collectCorpusQueryAnchors(temporal_arena, query, scope) catch &.{})
+            else
+                &.{};
+
+            const started = if (self.options.io) |io| std.Io.Timestamp.now(io, .awake) else null;
+            const unified_or_err = providers.requestUnifiedQueryPlan(
+                allocator,
+                temporal_arena,
+                self.options.io,
+                planner_ep,
+                .{
+                    .query = query,
+                    .current_date = if (use_http_temporal) current_civil else null,
+                    .include_expansion = use_http_expansion,
+                    .include_temporal = use_http_temporal,
+                    .include_analogical = use_http_analogical,
+                    .corpus_anchors = anchors,
+                },
+            );
+            if (started) |timestamp| {
+                if (use_http_expansion) {
+                    const elapsed_ns: f64 = @floatFromInt(timestamp.untilNow(self.options.io.?, .awake).toNanoseconds());
+                    expansion.latency_ms = @round(elapsed_ns / 1000) / 1000;
+                }
+            }
+
+            if (unified_or_err) |unified_val| {
+                var unified = unified_val;
+                defer providers.UnifiedQueryPlan.freeQueries(allocator, unified.queries);
+                errdefer if (unified.analogical) |a| a.deinit(allocator);
+
+                if (use_http_expansion) {
+                    for (unified.queries) |sq| try expansion.append(sq, query_expansion.source_llm);
+                    if (unified.queries.len > 0) expansion.status = query_expansion.status_expanded;
+                } else if (expansion_mode == .rules) {
+                    const rqs = try query_expansion.ruleQueries(allocator, query);
+                    defer query_expansion.freeQueries(allocator, rqs);
+                    for (rqs) |rq| try expansion.append(rq, query_expansion.source_rules);
+                    if (rqs.len > 0) expansion.status = query_expansion.status_expanded;
+                }
+
+                const named_times: []const temporal.NamedTime = if (use_http_temporal)
+                    unified.named_times
+                else
+                    try self.resolveQueryNamedTimes(temporal_arena, query, valid_at, temporal_hints, expansion_mode, override_answer_endpoint);
+
+                const out_analogical = unified.analogical;
+                unified.analogical = null;
+                return .{
+                    .named_times = named_times,
+                    .expansion = expansion,
+                    .analogical = out_analogical,
+                    .suppress_extra_http_analogical = want_cog_mode,
+                };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (use_http_expansion) {
+                    expansion.status = query_expansion.status_failed;
+                    expansion.error_name = @errorName(err);
+                } else if (expansion_mode == .rules) {
+                    const rqs = try query_expansion.ruleQueries(allocator, query);
+                    defer query_expansion.freeQueries(allocator, rqs);
+                    for (rqs) |rq| try expansion.append(rq, query_expansion.source_rules);
+                    if (rqs.len > 0) expansion.status = query_expansion.status_expanded;
+                }
+                const fallback_times: []const temporal.NamedTime = if (use_http_temporal)
+                    try temporal.extractIsoLiteralNamedTimes(temporal_arena, query, current_civil.?)
+                else
+                    try self.resolveQueryNamedTimes(temporal_arena, query, valid_at, temporal_hints, expansion_mode, override_answer_endpoint);
+                return .{
+                    .named_times = fallback_times,
+                    .expansion = expansion,
+                    .analogical = null,
+                    .suppress_extra_http_analogical = want_cog_mode,
+                };
+            }
+        }
+
+        const named_times = try self.resolveQueryNamedTimes(
+            temporal_arena,
+            query,
+            valid_at,
+            temporal_hints,
+            expansion_mode,
+            override_answer_endpoint,
+        );
+        const expansion = try self.expandQueryScoped(allocator, query, expansion_mode, scope);
+        return .{
+            .named_times = named_times,
+            .expansion = expansion,
+            .analogical = null,
+            .suppress_extra_http_analogical = false,
+        };
+    }
+
     /// Candidate generation for every query of `expansion`. One query is
     /// exactly `collectItems`; several are fused by `fuseQueryItems`.
     fn collectExpandedItems(
@@ -10606,6 +10829,14 @@ pub const Runtime = struct {
         fact_keys: bool,
     ) !OwnedItems {
         const queries = expansion.queries.items;
+        if (queries.len > 1 and (mode == .vector or mode == .hybrid)) {
+            var sub_texts: [query_expansion.max_sub_queries][]const u8 = undefined;
+            const sub_count = @min(queries.len - 1, query_expansion.max_sub_queries);
+            for (queries[1 .. 1 + sub_count], 0..) |sq, si| {
+                sub_texts[si] = sq.text;
+            }
+            self.store.prefetchEmbeddings(sub_texts[0..sub_count]) catch {};
+        }
         const lists = try allocator.alloc(OwnedItems, queries.len);
         var built: usize = 0;
         defer {
@@ -10940,7 +11171,80 @@ pub const Runtime = struct {
         if (corpus_messages >= 24 and added_count < 4) {
             const max_df: usize = @min(@as(usize, 8), @max(@as(usize, 2), corpus_messages / 12));
             const scope_pushdown = mostSelectiveScopeFilter(filter.scope);
-            var candidate_bigrams = std.ArrayList([]const u8).empty;
+
+            // 1.5. Ultra-Rare Query Facet Coverage (`1 <= df <= 3` across the entire multi-session
+            //      corpus): prevents high-DF query background terms from starving ultra-rare named
+            //      concepts/identifiers explicitly mentioned in a multi-facet question.
+            {
+                var q_words = std.ArrayList([]const u8).empty;
+                var q_tok_it = std.mem.tokenizeAny(u8, query, " \t\r\n[]()|,.;:\"'`?!<>{}=/-_");
+                while (q_tok_it.next()) |qtok| {
+                    if (qtok.len < 3 or qtok.len > 40) continue;
+                    var has_alpha = false;
+                    for (qtok) |ch| {
+                        if (std.ascii.isAlphabetic(ch) or ch >= 0x80) {
+                            has_alpha = true;
+                            break;
+                        }
+                    }
+                    if (has_alpha) try q_words.append(arena, qtok);
+                }
+                if (q_words.items.len >= 2) {
+                    var q_bigrams = std.ArrayList([]const u8).empty;
+                    var qwi: usize = 0;
+                    while (qwi + 1 < q_words.items.len and q_bigrams.items.len < 24) : (qwi += 1) {
+                        const qw1 = q_words.items[qwi];
+                        const qw2 = q_words.items[qwi + 1];
+                        if (qw1.len < 4 and qw2.len < 4) continue;
+                        if (std.ascii.eqlIgnoreCase(qw1, qw2)) continue;
+                        const qbg = try std.fmt.allocPrint(arena, "{s} {s}", .{ qw1, qw2 });
+                        var dup_qbg = false;
+                        for (q_bigrams.items) |ebg| {
+                            if (std.ascii.eqlIgnoreCase(ebg, qbg)) {
+                                dup_qbg = true;
+                                break;
+                            }
+                        }
+                        if (!dup_qbg) try q_bigrams.append(arena, qbg);
+                    }
+                    const top_check = @min(results.items.items.len, 8);
+                    for (q_bigrams.items) |qbg| {
+                        if (added_count >= 3) break;
+                        const q_hits = self.store.fullTextSearch(arena, .{
+                            .text = qbg,
+                            .limit = 5,
+                            .only_label = "Message",
+                            .exclude_assertions = true,
+                            .match_all_terms = true,
+                            .scope_filter = scope_pushdown,
+                        }) catch continue;
+                        if (q_hits.len == 0 or q_hits.len > 3) continue;
+                        for (q_hits) |qh| {
+                            if (added_count >= 3) break;
+                            var already_top = false;
+                            for (results.items.items[0..top_check]) |top_it| {
+                                if (std.mem.eql(u8, top_it.qid, qh.qid) or
+                                    (if (top_it.raw_source) |trs| std.mem.eql(u8, trs.message_qid, qh.qid) else false))
+                                {
+                                    already_top = true;
+                                    break;
+                                }
+                            }
+                            if (already_top) continue;
+                            const new_score = hop2_base - @as(f32, @floatFromInt(added_count)) * hop2_step;
+                            if (try promoteOrAppendBridge(self, allocator, arena, results, qh.qid, new_score, seed_sessions.items, filter_with_store, false)) {
+                                added_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const CandidateBigram = struct {
+                text: []const u8,
+                both_in_query: bool,
+            };
+            var candidate_bigrams = std.ArrayList(CandidateBigram).empty;
             var candidate_tokens = std.ArrayList([]const u8).empty;
 
             for (results.items.items[0..scan_top]) |it| {
@@ -10984,16 +11288,18 @@ pub const Runtime = struct {
                         if (std.ascii.eqlIgnoreCase(w1, w2)) continue;
                         const w1_in_q = std.ascii.indexOfIgnoreCase(query, w1) != null;
                         const w2_in_q = std.ascii.indexOfIgnoreCase(query, w2) != null;
-                        if (w1_in_q and w2_in_q) continue;
                         const bg = try std.fmt.allocPrint(arena, "{s} {s}", .{ w1, w2 });
                         var seen_bg = false;
                         for (candidate_bigrams.items) |existing_bg| {
-                            if (std.ascii.eqlIgnoreCase(existing_bg, bg)) {
+                            if (std.ascii.eqlIgnoreCase(existing_bg.text, bg)) {
                                 seen_bg = true;
                                 break;
                             }
                         }
-                        if (!seen_bg) try candidate_bigrams.append(arena, bg);
+                        if (!seen_bg) try candidate_bigrams.append(arena, .{
+                            .text = bg,
+                            .both_in_query = w1_in_q and w2_in_q,
+                        });
                     }
                 }
             }
@@ -11001,9 +11307,10 @@ pub const Runtime = struct {
             // 2a. Probe conjunctive 2-word bigrams (`match_all_terms = true`) and rank qualifying
             //     `2 <= df <= max_df` bridges by true inverse-document-frequency specificity (`1 / df`)
             //     so exact `df == 2` cross-session pairs always beat higher-df background phrases.
-            std.sort.insertion([]const u8, candidate_bigrams.items, {}, struct {
-                fn before(_: void, l: []const u8, r: []const u8) bool {
-                    return l.len > r.len;
+            std.sort.insertion(CandidateBigram, candidate_bigrams.items, {}, struct {
+                fn before(_: void, l: CandidateBigram, r: CandidateBigram) bool {
+                    if (l.both_in_query != r.both_in_query) return !l.both_in_query;
+                    return l.text.len > r.text.len;
                 }
             }.before);
 
@@ -11014,18 +11321,19 @@ pub const Runtime = struct {
             var bridge_cands = std.ArrayList(BridgeCand).empty;
 
             const max_bg_probes = @min(candidate_bigrams.items.len, 96);
-            for (candidate_bigrams.items[0..max_bg_probes]) |bg| {
+            for (candidate_bigrams.items[0..max_bg_probes]) |bg_entry| {
+                const eff_max_df: usize = if (bg_entry.both_in_query) 3 else max_df;
                 const probe_hits = self.store.fullTextSearch(arena, .{
-                    .text = bg,
-                    .limit = max_df + 2,
+                    .text = bg_entry.text,
+                    .limit = eff_max_df + 2,
                     .only_label = "Message",
                     .exclude_assertions = true,
                     .match_all_terms = true,
                     .scope_filter = scope_pushdown,
                 }) catch continue;
-                if (probe_hits.len < 2 or probe_hits.len > max_df) continue;
+                if (probe_hits.len < 2 or probe_hits.len > eff_max_df) continue;
                 const idf_spec: f32 = (1.0 / @as(f32, @floatFromInt(probe_hits.len))) *
-                    (1.0 + 0.012 * @as(f32, @floatFromInt(@min(bg.len, 28))));
+                    (1.0 + 0.012 * @as(f32, @floatFromInt(@min(bg_entry.text.len, 28))));
 
                 for (probe_hits) |ph| {
                     if (stringListContains(seed_qids.items, ph.qid)) continue;
@@ -11094,6 +11402,104 @@ pub const Runtime = struct {
                         }
                     }
                     if (per_term_added > 0) matched_terms += 1;
+                }
+            }
+
+            // 3. Dense Vector Semantic Hop-2 Content Pivot (<3ms batched local embedding + HNSW):
+            //    embeds novel residual terms discovered in top Hop-1 hits (excluding words already
+            //    in `query`) to bridge semantically connected multi-session clues that share zero
+            //    rare exact bigrams.
+            const caps = self.store.capabilities();
+            const has_semantic_vectors = caps.vector and
+                !(caps.embedding_model != null and std.mem.eql(u8, caps.embedding_model.?, "lattice_hash_embed"));
+            if (has_semantic_vectors and added_count < 5) {
+                var pivot_texts = std.ArrayList([]const u8).empty;
+                var pivot_sessions = std.ArrayList([]const u8).empty;
+                for (results.items.items[0..scan_top]) |seed_it| {
+                    if (pivot_texts.items.len >= 3) break;
+                    if (seed_it.raw_source) |srs| {
+                        if (srs.session_qid) |ssq| {
+                            if (stringListContains(pivot_sessions.items, ssq)) continue;
+                            try pivot_sessions.append(arena, ssq);
+                        }
+                    } else continue;
+                    var res_buf = std.ArrayList(u8).empty;
+                    var novel_words: usize = 0;
+                    var p_it = std.mem.tokenizeAny(u8, seed_it.text, " \t\r\n[]");
+                    while (p_it.next()) |ptok| {
+                        if (res_buf.items.len >= 240) break;
+                        if (std.mem.startsWith(u8, ptok, "ses_") or
+                            std.mem.startsWith(u8, ptok, "pses_") or
+                            std.mem.startsWith(u8, ptok, "q_")) continue;
+                        const clean_tok = std.mem.trim(u8, ptok, "(),.;:\"'`?!<>{}");
+                        if (clean_tok.len < 3) continue;
+                        if (std.ascii.indexOfIgnoreCase(query, clean_tok) != null) continue;
+                        if (res_buf.items.len > 0) try res_buf.append(arena, ' ');
+                        try res_buf.appendSlice(arena, clean_tok);
+                        novel_words += 1;
+                    }
+                    if (novel_words >= 4 and res_buf.items.len >= 20) {
+                        try pivot_texts.append(arena, try res_buf.toOwnedSlice(arena));
+                    }
+                }
+                if (pivot_texts.items.len > 0) {
+                    self.store.prefetchEmbeddings(pivot_texts.items) catch {};
+                    const VecPivotCand = struct {
+                        qid: []const u8,
+                        best_vscore: f32,
+                        seed_hits: usize,
+                    };
+                    var vec_cands = std.ArrayList(VecPivotCand).empty;
+                    for (pivot_texts.items) |ptxt| {
+                        const pvec = self.store.embedText(arena, ptxt) catch continue;
+                        const vhits = self.store.vectorSearch(arena, .{
+                            .vector = pvec,
+                            .limit = 6,
+                            .exclude_assertions = true,
+                            .scope_filter = scope_pushdown,
+                        }) catch continue;
+                        for (vhits) |vh| {
+                            if (vh.score < 0.715) continue;
+                            if (stringListContains(seed_qids.items, vh.qid)) continue;
+                            var found_vc: ?usize = null;
+                            for (vec_cands.items, 0..) |vc, vci| {
+                                if (std.mem.eql(u8, vc.qid, vh.qid)) {
+                                    found_vc = vci;
+                                    break;
+                                }
+                            }
+                            if (found_vc) |vci| {
+                                vec_cands.items[vci].seed_hits += 1;
+                                if (vh.score > vec_cands.items[vci].best_vscore) {
+                                    vec_cands.items[vci].best_vscore = vh.score;
+                                }
+                            } else {
+                                try vec_cands.append(arena, .{
+                                    .qid = try arena.dupe(u8, vh.qid),
+                                    .best_vscore = vh.score,
+                                    .seed_hits = 1,
+                                });
+                            }
+                        }
+                    }
+                    std.sort.insertion(VecPivotCand, vec_cands.items, {}, struct {
+                        fn before(_: void, l: VecPivotCand, r: VecPivotCand) bool {
+                            const ls = l.best_vscore + 0.055 * @as(f32, @floatFromInt(l.seed_hits - 1));
+                            const rs = r.best_vscore + 0.055 * @as(f32, @floatFromInt(r.seed_hits - 1));
+                            return ls > rs;
+                        }
+                    }.before);
+
+                    var vec_added: usize = 0;
+                    for (vec_cands.items) |vc| {
+                        if (vec_added >= 2 or added_count >= 5) break;
+                        if (vc.seed_hits < 2 and vc.best_vscore < 0.745) continue;
+                        const new_score = (hop2_base - hop2_step) - @as(f32, @floatFromInt(added_count)) * hop2_step;
+                        if (try promoteOrAppendBridge(self, allocator, arena, results, vc.qid, new_score, seed_sessions.items, filter_with_store, true)) {
+                            added_count += 1;
+                            vec_added += 1;
+                        }
+                    }
                 }
             }
         }
@@ -14960,6 +15366,39 @@ pub const Runtime = struct {
         budget: usize,
         results: *OwnedItems,
     ) !CognitiveRetrievalSupplement {
+        return self.collectCognitiveSupplementWithPlan(
+            allocator,
+            thinking_mode,
+            query,
+            scope,
+            valid_at,
+            event_window,
+            include_evidence,
+            include_debug,
+            needs_value,
+            budget,
+            results,
+            null,
+            false,
+        );
+    }
+
+    fn collectCognitiveSupplementWithPlan(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        thinking_mode: ThinkingMode,
+        query: []const u8,
+        scope: Scope,
+        valid_at: ?[]const u8,
+        event_window: EventWindow,
+        include_evidence: bool,
+        include_debug: bool,
+        needs_value: ?Value,
+        budget: usize,
+        results: *OwnedItems,
+        precomputed_proj: ?*const providers.AnalogicalQueryProjection,
+        suppress_http_analogical: bool,
+    ) !CognitiveRetrievalSupplement {
         var supp = CognitiveRetrievalSupplement{ .items = .{ .allocator = allocator } };
         errdefer supp.deinit(allocator);
         if (needsCount(needs_value) > 0 and
@@ -14971,8 +15410,8 @@ pub const Runtime = struct {
             return supp;
         }
 
-        var cached_proj: ?providers.AnalogicalQueryProjection = null;
-        defer if (cached_proj) |cp| cp.deinit(allocator);
+        var local_cached_proj: ?providers.AnalogicalQueryProjection = null;
+        defer if (local_cached_proj) |cp| cp.deinit(allocator);
 
         const auto_mode = thinking_mode == .auto;
         var resolved_aggregative_in_auto = false;
@@ -15041,9 +15480,16 @@ pub const Runtime = struct {
         const effective_mode: ThinkingMode = if (thinking_mode == .aggregative or resolved_aggregative_in_auto)
             .aggregative
         else if (auto_mode)
-            try self.resolveAutoThinkingModeCached(allocator, query, scope, &cached_proj)
+            try self.resolveAutoThinkingModeWithPlan(allocator, query, scope, precomputed_proj, suppress_http_analogical, &local_cached_proj)
         else
             thinking_mode;
+
+        const effective_proj: ?*const providers.AnalogicalQueryProjection = if (precomputed_proj) |pp|
+            pp
+        else if (local_cached_proj) |*cp|
+            cp
+        else
+            null;
 
         switch (effective_mode) {
             .auto => unreachable,
@@ -15064,7 +15510,7 @@ pub const Runtime = struct {
                 );
             },
             .continuation => {
-                const is_generic_handoff = if (cached_proj) |cp| cp.is_generic_handoff else false;
+                const is_generic_handoff = if (effective_proj) |cp| cp.is_generic_handoff else false;
                 try self.collectContinuationFrontier(
                     allocator,
                     query,
@@ -15094,11 +15540,12 @@ pub const Runtime = struct {
                 );
             },
             .expansive => {
-                try self.collectExpansiveSynthesis(
+                try self.collectExpansiveSynthesisWithPlan(
                     allocator,
                     query,
                     auto_mode,
-                    if (cached_proj) |*cp| cp else null,
+                    effective_proj,
+                    suppress_http_analogical,
                     scope,
                     valid_at,
                     event_window,
@@ -15777,6 +16224,7 @@ pub const Runtime = struct {
             evidence_qids: []const []const u8,
             query_overlap: usize = 0,
             wake_matched: bool = false,
+            illumination_score: f32 = 0.0,
         };
         var open_hyps = std.ArrayList(HypEntry).empty;
         var falsified_hyps = std.ArrayList(HypEntry).empty;
@@ -15835,14 +16283,98 @@ pub const Runtime = struct {
                 .evidence_qids = try ev.toOwnedSlice(arena),
                 .query_overlap = overlap,
                 .wake_matched = wake_hit,
+                .illumination_score = if (illum.items.len > 0) 0.88 else 0.0,
             };
             if (is_open) try open_hyps.append(arena, entry) else try falsified_hyps.append(arena, entry);
         }
 
         if (open_hyps.items.len == 0 and falsified_hyps.items.len == 0) return;
 
-        // In large multi-topic corpora (`total_scope_hyps > 4`), only inject hypotheses that
-        // match the query topic unless the query classifier identified a generic handoff.
+        // Dynamic Novelty-Weighted Temporal-Vector Prospective Illumination (<8ms batched local HNSW):
+        // Discovers open/parked hypotheses whose blocking mechanism was semantically addressed by a
+        // later cross-session episode (`cand_ts > hyp_ts`) without verbatim ticket repetition (`Jaccard <= 0.42`).
+        const caps = self.store.capabilities();
+        const has_semantic_vectors = caps.vector and
+            !(caps.embedding_model != null and std.mem.eql(u8, caps.embedding_model.?, "lattice_hash_embed"));
+        if (has_semantic_vectors and open_hyps.items.len > 0) {
+            const scope_pushdown = mostSelectiveScopeFilter(scope);
+            var batch_texts = std.ArrayList([]const u8).empty;
+            for (open_hyps.items) |oh| {
+                if (batch_texts.items.len >= 40) break;
+                if (oh.illuminated_by.len == 0 and oh.text.len > 0) {
+                    try batch_texts.append(arena, oh.text);
+                }
+            }
+            if (batch_texts.items.len > 0) {
+                self.store.prefetchEmbeddings(batch_texts.items) catch {};
+            }
+            for (open_hyps.items) |*oh| {
+                if (oh.illuminated_by.len > 0 or oh.text.len == 0) continue;
+                var origin_sessions = std.ArrayList([]const u8).empty;
+                var hyp_ts: ?[]const u8 = oh.created_at;
+                for (oh.evidence_qids) |eqid| {
+                    const enode = (self.store.getNode(arena, eqid) catch null) orelse continue;
+                    if (readOptionalPropertyString(arena, enode.properties_json, "sessionQid") catch null) |esq| {
+                        if (!stringListContains(origin_sessions.items, esq)) try origin_sessions.append(arena, esq);
+                    }
+                    if (hyp_ts == null) {
+                        hyp_ts = readOptionalPropertyString(arena, enode.properties_json, "createdAt") catch null;
+                    }
+                }
+                const anchor_ts = hyp_ts orelse continue;
+                const h_vec = self.store.embedText(arena, oh.text) catch continue;
+                const vhits = self.store.vectorSearch(arena, .{
+                    .vector = h_vec,
+                    .limit = 8,
+                    .exclude_assertions = true,
+                    .scope_filter = scope_pushdown,
+                }) catch continue;
+                const h_toks = cognition.contentTokenSet(arena, oh.text) catch continue;
+                var best_illum_qid: ?[]const u8 = null;
+                var best_illum_score: f32 = 0.0;
+                for (vhits) |vh| {
+                    if (vh.score < 0.695) continue;
+                    if (stringListContains(oh.evidence_qids, vh.qid)) continue;
+                    const cnode = (self.store.getNode(arena, vh.qid) catch null) orelse continue;
+                    if (!std.mem.eql(u8, cnode.label, "Message") and
+                        !std.mem.eql(u8, cnode.label, "Chunk") and
+                        !std.mem.eql(u8, cnode.label, "Observation")) continue;
+                    const cparsed = std.json.parseFromSliceLeaky(Value, arena, cnode.properties_json, .{}) catch continue;
+                    const cprops = objectValue(cparsed) orelse continue;
+                    if (boolField(&cprops, "deleted") orelse false) continue;
+                    if (!scope.matchesObject(&cprops)) continue;
+                    if (optionalStringField(&cprops, "sessionQid")) |csq| {
+                        if (stringListContains(origin_sessions.items, csq)) continue;
+                    }
+                    const cts = optionalStringField(&cprops, "createdAt") orelse continue;
+                    if (std.mem.order(u8, cts, anchor_ts) != .gt) continue;
+                    if (valid_at) |vts| {
+                        if (validAtBefore(vts, cts)) continue;
+                    }
+                    const ctxt = stringField(&cprops, "content") orelse stringField(&cprops, "text") orelse continue;
+                    const c_toks = cognition.contentTokenSet(arena, ctxt) catch continue;
+                    const lex_jacc = cognition.jaccardSortedSets(h_toks, c_toks);
+                    // Exclude near-verbatim recurrences of the exact same recurring ticket (`Jaccard > 0.42`).
+                    if (lex_jacc > 0.42) continue;
+                    const eff_score = vh.score + (1.0 - lex_jacc) * 0.04;
+                    if (eff_score > best_illum_score) {
+                        best_illum_score = eff_score;
+                        best_illum_qid = try arena.dupe(u8, vh.qid);
+                    }
+                }
+                if (best_illum_qid) |biq| {
+                    const one = try arena.alloc([]const u8, 1);
+                    one[0] = biq;
+                    oh.illuminated_by = one;
+                    oh.illumination_score = best_illum_score;
+                }
+            }
+        }
+
+        // In large multi-topic corpora (`total_scope_hyps > 4`), keep `auto` mode focused:
+        // - Specific continuation queries keep topic-matched hypotheses (`wake_matched` or `query_overlap >= 2`).
+        // - Generic retrospective/handoff reviews across large projects prioritize genuinely
+        //   illuminated open hypotheses (`illuminated_by.len > 0`) rather than dumping un-illuminated noise.
         const require_topic_relevance = auto_mode and total_scope_hyps > 4 and !is_generic_handoff;
         if (require_topic_relevance) {
             var k_open: usize = 0;
@@ -15863,20 +16395,46 @@ pub const Runtime = struct {
             }
             falsified_hyps.items.len = k_fals;
             if (open_hyps.items.len == 0 and falsified_hyps.items.len == 0) return;
+        } else if (auto_mode and total_scope_hyps > 4 and is_generic_handoff) {
+            var has_illuminated = false;
+            for (open_hyps.items) |oh| {
+                if (oh.illuminated_by.len > 0) {
+                    has_illuminated = true;
+                    break;
+                }
+            }
+            if (has_illuminated) {
+                var k_illum: usize = 0;
+                for (open_hyps.items) |oh| {
+                    if (oh.illuminated_by.len > 0) {
+                        open_hyps.items[k_illum] = oh;
+                        k_illum += 1;
+                    }
+                }
+                open_hyps.items.len = k_illum;
+                falsified_hyps.items.len = 0;
+            }
         }
 
-        // Prioritize query-matched & illuminated open hypotheses first, then newest open hypotheses.
+        // Prioritize query-matched & strongly illuminated open hypotheses first, then newest open hypotheses.
         std.sort.insertion(HypEntry, open_hyps.items, {}, struct {
             fn before(_: void, l: HypEntry, r: HypEntry) bool {
                 if (l.wake_matched != r.wake_matched) return l.wake_matched;
                 if (l.query_overlap != r.query_overlap) return l.query_overlap > r.query_overlap;
                 if ((l.illuminated_by.len > 0) != (r.illuminated_by.len > 0)) return l.illuminated_by.len > 0;
+                if (l.illuminated_by.len > 0 and r.illuminated_by.len > 0 and @abs(l.illumination_score - r.illumination_score) > 0.001) {
+                    return l.illumination_score > r.illumination_score;
+                }
                 return std.mem.order(u8, l.created_at orelse "", r.created_at orelse "") == .gt;
             }
         }.before);
 
-        const frontier_cap = if (require_topic_relevance)
-            @min((budget *| 20) / 100, 210)
+        if (auto_mode and total_scope_hyps > 4 and is_generic_handoff and open_hyps.items.len > 2) {
+            open_hyps.items.len = 2;
+        }
+
+        const frontier_cap = if (auto_mode)
+            @min((budget *| 24) / 100, 245)
         else
             @max((budget *| 52) / 100, @min(budget, 260));
         var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -15885,7 +16443,7 @@ pub const Runtime = struct {
         var used: usize = 16;
         var packed_any = false;
 
-        // 1. Pack open hypotheses + every live raw node in `illuminatedByQids` (even at 0% query lexical overlap!).
+        // 1. Pack open hypotheses + origin episode + every live raw node in `illuminatedByQids`.
         for (open_hyps.items) |oh| {
             const h_node = (try self.store.getNode(allocator, oh.qid)) orelse continue;
             defer self.store.freeNode(allocator, h_node);
@@ -15907,6 +16465,34 @@ pub const Runtime = struct {
             used += h_toks;
             packed_any = true;
             try writer.writer.print("\n- [{s}] (open hypothesis) {s}", .{ h_item.qid, h_item.text });
+
+            if (oh.illuminated_by.len > 0 and oh.evidence_qids.len > 0) {
+                const orig_qid = oh.evidence_qids[0];
+                if (!supp.items.containsQid(orig_qid)) {
+                    if (try self.store.getNode(allocator, orig_qid)) |orig_node| {
+                        defer self.store.freeNode(allocator, orig_node);
+                        const orig_before = supp.items.items.items.len;
+                        if (try appendNodeItem(allocator, &supp.items, orig_node, 1.55, .{
+                            .store = self.store,
+                            .scope = scope,
+                            .valid_at = valid_at,
+                            .event_window = event_window,
+                            .include_evidence = include_evidence,
+                            .include_debug = include_debug,
+                            .allow_hidden = true,
+                        })) {
+                            const orig_item = supp.items.items.items[orig_before];
+                            const orig_toks = estimateItemTokens(orig_item) + 10;
+                            if (used + orig_toks <= frontier_cap) {
+                                used += orig_toks;
+                                try writer.writer.print("\n  * Parked origin [{s}]: {s}", .{ orig_item.qid, orig_item.text });
+                            } else {
+                                supp.items.freeItem(supp.items.items.pop().?);
+                            }
+                        }
+                    }
+                }
+            }
 
             for (oh.illuminated_by) |illum_qid| {
                 const raw_node = (try self.store.getNode(allocator, illum_qid)) orelse continue;
@@ -15987,6 +16573,39 @@ pub const Runtime = struct {
         results: *OwnedItems,
         supp: *CognitiveRetrievalSupplement,
     ) !void {
+        return self.collectExpansiveSynthesisWithPlan(
+            allocator,
+            query,
+            auto_mode,
+            precomputed_proj,
+            false,
+            scope,
+            valid_at,
+            event_window,
+            include_evidence,
+            include_debug,
+            budget,
+            results,
+            supp,
+        );
+    }
+
+    fn collectExpansiveSynthesisWithPlan(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        auto_mode: bool,
+        precomputed_proj: ?*const providers.AnalogicalQueryProjection,
+        suppress_http_analogical: bool,
+        scope: Scope,
+        valid_at: ?[]const u8,
+        event_window: EventWindow,
+        include_evidence: bool,
+        include_debug: bool,
+        budget: usize,
+        results: *OwnedItems,
+        supp: *CognitiveRetrievalSupplement,
+    ) !void {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16043,7 +16662,7 @@ pub const Runtime = struct {
         const focused_invariant_scope = invariant_count > 0 and invariant_count <= 4;
 
         var local_proj: ?providers.AnalogicalQueryProjection = null;
-        if (precomputed_proj == null and (has_any_mechanism or has_any_invariant) and
+        if (precomputed_proj == null and !suppress_http_analogical and (has_any_mechanism or has_any_invariant) and
             self.options.cognition_mode != .deterministic and
             extractProviderUsable(query_proj_endpoint))
         {
@@ -16534,6 +17153,18 @@ pub const Runtime = struct {
         scope: Scope,
         out_proj: *?providers.AnalogicalQueryProjection,
     ) !ThinkingMode {
+        return self.resolveAutoThinkingModeWithPlan(allocator, query, scope, null, false, out_proj);
+    }
+
+    fn resolveAutoThinkingModeWithPlan(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        scope: Scope,
+        precomputed_proj: ?*const providers.AnalogicalQueryProjection,
+        suppress_http_analogical: bool,
+        out_proj: *?providers.AnalogicalQueryProjection,
+    ) !ThinkingMode {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16619,9 +17250,22 @@ pub const Runtime = struct {
             return .continuation;
         }
 
-        // 1. Model-driven intent classification (cached across retrieval so only 1 call runs).
+        // 1. Model-driven intent classification (reusing precomputed unified QueryPlan when available).
+        if (precomputed_proj) |pq| {
+            if (has_scoped_hypothesis and std.mem.eql(u8, pq.recommended_mode, "continuation")) {
+                return .continuation;
+            }
+            if ((has_any_mechanism or has_scoped_invariant) and
+                (std.mem.eql(u8, pq.recommended_mode, "expansive") or
+                    pq.is_failure_mechanism_query or
+                    pq.is_proposal_critique_query))
+            {
+                return .expansive;
+            }
+            return .convergent;
+        }
         const cog_ep = self.cognitionQueryEndpoint();
-        if (self.options.cognition_mode != .deterministic and extractProviderUsable(cog_ep)) {
+        if (!suppress_http_analogical and self.options.cognition_mode != .deterministic and extractProviderUsable(cog_ep)) {
             if (out_proj.* == null) {
                 out_proj.* = providers.projectAnalogicalQuery(allocator, self.options.io, cog_ep, query) catch null;
             }
@@ -21885,6 +22529,7 @@ fn extractProviderUsable(endpoint: providers.ProviderEndpoint) bool {
 const RerankSettings = struct {
     enabled: bool = true,
     window: usize = default_rerank_candidates,
+    explicit_window: bool = false,
 };
 
 /// `options.rerank` (default true) and `options.rerankCandidates` (default
@@ -21898,6 +22543,7 @@ fn parseRerankSettings(options: ?ObjectMap) ?RerankSettings {
         .integer => |count| {
             if (count < 1) return null;
             settings.window = std.math.cast(usize, count) orelse return null;
+            settings.explicit_window = true;
         },
         else => return null,
     };
@@ -21908,7 +22554,15 @@ fn parseRerankSettings(options: ?ObjectMap) ?RerankSettings {
 /// `YYYY-MM-DD role: text` from its raw source, so the cross-encoder sees when
 /// and who; derived memory as its text.
 fn rerankDocument(allocator: std.mem.Allocator, item: MessageResult) ![]u8 {
-    const source = item.raw_source orelse return allocator.dupe(u8, item.text);
+    return rerankDocumentClamped(allocator, item, null);
+}
+
+fn rerankDocumentClamped(allocator: std.mem.Allocator, item: MessageResult, max_bytes: ?usize) ![]u8 {
+    const body = if (max_bytes) |cap|
+        (if (item.text.len > cap) item.text[0..utf8SafePrefixLen(item.text, cap)] else item.text)
+    else
+        item.text;
+    const source = item.raw_source orelse return allocator.dupe(u8, body);
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     if (source.created_at) |created_at| {
@@ -21917,7 +22571,7 @@ fn rerankDocument(allocator: std.mem.Allocator, item: MessageResult) ![]u8 {
         } else |_| {}
     }
     if (source.role) |role| try writer.writer.print("{s}: ", .{role});
-    try writer.writer.writeAll(item.text);
+    try writer.writer.writeAll(body);
     return writer.toOwnedSlice();
 }
 
@@ -34028,6 +34682,51 @@ test "single-DB CognitiveCheck autopsy activates selectively on matching retriev
     defer allocator.free(ver);
     try std.testing.expect(std.mem.indexOf(u8, ver, "\"status\":\"ok\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ver, "\"issueCount\":0") != null);
+}
+
+test "rare query facet rescue and two-hop twin-definition bridging recover starved multi-entity needles" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{});
+    defer runtime.deinit();
+
+    // Seed 26 background noise messages sharing common room words ("Sanctum", "Sealed", "Lock", "Corridor")
+    // so corpus_messages >= 24 and common query words crowd the top ranks.
+    var i: usize = 0;
+    while (i < 26) : (i += 1) {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"bg_{d}\",\"method\":\"memory.remember\",\"params\":{{\"sessionId\":\"bg_s_{d}\",\"scope\":{{\"projectId\":\"repo:bridge\"}},\"messages\":[{{\"role\":\"user\",\"createdAt\":\"2025-05-01T10:00:00Z\",\"content\":\"Explored the Lower Sanctum Corridor beside the Sealed Escape Lock stone archway variant {d} with damp torches.\"}}],\"extract\":false}}}}",
+            .{ i, i, i },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        allocator.free(resp);
+    }
+
+    // Seed 2 ultra-rare (`df <= 2`) definition sessions for two named facets (`Quartz-Spire` and `Amber-Helix`).
+    for ([_][2][]const u8{
+        .{ "def_1", "North mural legend: Quartz-Spire relief equals 4 chimes." },
+        .{ "def_2", "East mural legend: Amber-Helix relief equals 8 chimes." },
+    }) |pair| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"method\":\"memory.remember\",\"params\":{{\"sessionId\":\"{s}\",\"scope\":{{\"projectId\":\"repo:bridge\"}},\"messages\":[{{\"role\":\"user\",\"createdAt\":\"2025-06-01T10:00:00Z\",\"content\":\"{s}\"}}],\"extract\":false}}}}",
+            .{ pair[0], pair[0], pair[1] },
+        );
+        defer allocator.free(req);
+        const resp = try runtime.dispatch(allocator, req);
+        allocator.free(resp);
+    }
+
+    const ret = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"q_bridge\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"Standing in the Lower Sanctum Corridor at the Sealed Escape Lock marked [ Quartz-Spire | Amber-Helix ], what chime values apply?\",\"scope\":{\"projectId\":\"repo:bridge\"},\"mode\":\"hybrid\",\"budgetTokens\":900,\"options\":{\"logRetrieval\":false,\"logAudit\":false}}}",
+    );
+    defer allocator.free(ret);
+    try std.testing.expect(std.mem.indexOf(u8, ret, "Quartz-Spire relief equals 4 chimes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ret, "Amber-Helix relief equals 8 chimes") != null);
 }
 
 test {
