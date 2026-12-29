@@ -264,10 +264,55 @@ class TestEmergentZeroCrutchRunner(unittest.TestCase):
         self.assertGreater(b4_solved, b0_solved)
 
     def test_dual_reader_prompts_and_sidecar_thinking_graph_zero_leakage(self) -> None:
-        # 1. Standard prompt contains the wire JSON contract but zero confounder coaching cheat-sheets
+        # 1. Both standard and Quipu custom prompts are 100% clean of benchmark-specific scenario leaks
         self.assertIn("epistemic_status", STANDARD_READER_SYSTEM_PROMPT)
-        self.assertNotIn("gifts bought for other people", STANDARD_READER_SYSTEM_PROMPT)
-        self.assertIn("gifts bought for other people", ENGINEERED_READER_SYSTEM_PROMPT)
+        self.assertIn("epistemic_status", ENGINEERED_READER_SYSTEM_PROMPT)
+        forbidden_eval_leak_phrases = (
+            "employer mandate",
+            "client mandate",
+            "client/employer mandate",
+            "client/vendor mandate",
+            "vendor mandate",
+            "gifts bought",
+            "gifts for other",
+            "third-party gift",
+            "third-party/gift",
+            "unit-test fixture",
+            "test fixture",
+            "safety gear",
+            "safety necessities",
+            "compass bearing",
+            "compass heading",
+            "outgrown past phase",
+            "coworker quote",
+            "shelved problem",
+            "parked/shelved",
+            "spatial landmark",
+            "mixing a dye",
+        )
+        for zig_file in sorted((ROOT / "core" / "src").glob("*.zig")):
+            src = zig_file.read_text(encoding="utf-8")
+            # Strip unit-test tail (`\ntest "` onwards) so test fixtures aren't flagged as production prompts
+            prod_src = src.split('\ntest "', 1)[0].lower()
+            for phrase in forbidden_eval_leak_phrases:
+                self.assertNotIn(
+                    phrase,
+                    prod_src,
+                    f"Eval-specific scenario phrase '{phrase}' leaked into production core file {zig_file.name}",
+                )
+        for py_rel in (
+            "evals/src/quipu_evals/emergent/runner.py",
+            "evals/src/quipu_evals/emergent/thinking_graph.py",
+            "evals/src/quipu_evals/plasticity/runner.py",
+            "evals/src/quipu_evals/competitors.py",
+        ):
+            py_src = (ROOT / py_rel).read_text(encoding="utf-8").lower()
+            for phrase in forbidden_eval_leak_phrases:
+                self.assertNotIn(
+                    phrase,
+                    py_src,
+                    f"Eval-specific scenario phrase '{phrase}' leaked into {py_rel}",
+                )
 
         # 2. Zero-leakage banned word set blocks episode specifics and faculty round-robin interleaves cleanly
         c = compile_emergent_corpus(seed=42, scale="S1")

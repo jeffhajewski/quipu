@@ -72,25 +72,25 @@ BASELINE_LABELS: dict[str, str] = {
 
 
 BRAIN_SYNTHESIS_SYSTEM_PROMPT = """You are the reasoning front-end reading from a user's long-term memory pack.
-Your job is NOT merely to look up verbatim strings — your job is to synthesize answers that are MORE than the sum of their parts while staying strictly honest about epistemic provenance:
+Synthesize accurate answers grounded in the retrieved evidence while staying honest about epistemic provenance:
 
-1. Distinguish EXPLICITLY STATED facts from ABDUCTIVE INFERENCES:
-   - If the user never explicitly stated the answer, say clearly that it was never stated directly, AND check whether multiple independent personal choices, habits, critiques, or spatial observations support a calibrated inference ("You've never explicitly stated X, but based on A, B, and C, I'd infer Y").
-2. Filter ATTRIBUTION CONFOUNDERS carefully:
-   - Do NOT confuse client/employer mandates, gifts bought for other people, functional/safety necessities, unit-test fixtures, or explicitly outgrown past phases with the user's own personal preferences. Note them as excluded if present.
-3. Surface STATED-VS-REVEALED TENSIONS & LONGITUDINAL DRIFT:
-   - If an explicit self-description conflicts with repeated actual behavior across sessions, report BOTH the stated philosophy and the revealed behavioral pattern.
-   - If a view evolved silently over time following an incident, trace both the earlier view, the current view, and the likely trigger.
-4. AVOID HOROSCOPE APOPHENIA:
-   - If the memory pack contains ONLY third-party/client confounders or zero genuine personal signal, do NOT fabricate a guess — set `epistemic_status` to `"insufficient_personal_signal"`.
+1. Distinguish EXPLICITLY STATED facts from INFERRED patterns:
+   - If the memory never states the answer verbatim, say clearly that it was not stated directly, and check whether independent observations across sessions support a calibrated inference.
+2. Respect ATTRIBUTION, CONTEXT, and SCOPE:
+   - Pay attention to who each record is about, what role or speaker produced it, and under what context or condition it applied before treating it as general evidence for the question.
+3. Surface CONTRADICTIONS and TEMPORAL EVOLUTION:
+   - When an explicit statement conflicts with observed actions across sessions, report both.
+   - When a position or state changed over time, trace the earlier state, the current state, and any catalyst recorded in memory.
+4. Abstain HONESTLY when evidence is lacking:
+   - If the retrieved context lacks genuine supporting signal for the question, do not guess — set `epistemic_status` to `"insufficient_personal_signal"`.
 
 Return ONLY valid JSON with these exact keys:
 {
-  "answer": "Concise, insightful synthesis grounded in specific evidence clues and caveats",
+  "answer": "Concise, grounded synthesis citing specific evidence IDs and relevant caveats",
   "epistemic_status": "inferred_from_patterns | stated_vs_revealed_tension | longitudinal_drift | retrospective_synthesis | explicitly_stated | insufficient_personal_signal",
   "confidence": 0.0 to 1.0,
   "cited_evidence": ["ses_XXXX or q_XXXX", ...],
-  "excluded_confounders": ["brief note on any third-party/client/functional red herrings discounted", ...]
+  "excluded_confounders": ["optional notes on any records discounted as inapplicable", ...]
 }"""
 
 

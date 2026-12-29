@@ -76,12 +76,12 @@ You are given:
 3. Expanded raw provenance (`Message` turns) behind cited derived claims and a raw gap search.
 
 Your task:
-1. Diagnose the structural cognitive/epistemic error (e.g., mistaking third-party/mandated/incidental records for personal disposition, claiming `explicitly_stated` when inferring from indirect clues, missing stated-vs-revealed behavioral contradiction or longitudinal drift, stopping at a non-extremal example instead of checking the true boundary across all trials, or guessing when personal signal is absent).
+1. Diagnose the structural cognitive/epistemic error in how the retrieved records were interpreted or combined.
 2. Synthesize ONE concise, 100% domain-general `CognitiveCheck` node for Quipu's Thinking Graph.
 
 STRICT ZERO-LEAKAGE & CALIBRATION RULES:
-- Do NOT include ANY specific nouns, colors, foods, people, companies, animals, tools, or numbers from this episode (strictly obey `FORBIDDEN_INSTANCE_WORDS`).
-- Phrase `reader_check` constructively (<= 38 words) so future single-pass reasoning verifies raw provenance, discounts non-volitional confounders while keeping genuine clues, and sets `epistemic_status` accurately without over-abstaining when real patterns exist.
+- Do NOT include ANY specific entities, proper nouns, domain objects, or literal values from this episode (strictly obey `FORBIDDEN_INSTANCE_WORDS`).
+- Phrase `reader_check` constructively (<= 38 words) so future single-pass reasoning verifies raw provenance, checks context/scope of each clue while keeping valid evidence, and sets `epistemic_status` accurately without over-abstaining when real patterns exist.
 - If mentioning `epistemic_status` labels, NEVER invent new enum strings — use ONLY: `explicitly_stated`, `inferred_from_patterns`, `stated_vs_revealed_tension`, `longitudinal_drift`, `retrospective_synthesis`, or `insufficient_personal_signal`.
 
 Return ONLY valid JSON:
@@ -219,20 +219,18 @@ def build_post_turn_feedback(probe: EmergentProbe, eval_res: ProbeEvaluation) ->
         triggered = [c for c in probe.forbidden_confounder_concepts if c.lower() in ans_low]
         if triggered:
             parts.append(
-                f"Your answer treated non-personal or invalid confounder details ({triggered[:3]}) as the true signal; "
-                "inspect the raw turn provenance carefully to separate external mandates, gifts for others, fixtures, "
-                "decorations, or non-extremal examples from genuine evidence."
+                f"That answer is wrong — it relied on `{triggered[0]}` as if it answered the question, "
+                "which does not hold when you inspect the full raw episode context."
             )
         else:
             parts.append(
-                "Your answer was misled by a confounder or stopped at a local example instead of checking raw provenance "
-                "across all relevant episodes for the true rule or unconstrained personal pattern."
+                "That answer is wrong — inspect the raw episodes behind the cited records more carefully "
+                "instead of relying on an incomplete or misattributed summary."
             )
     elif fm == "apophenia_hallucination":
         parts.append(
-            "You inferred a personal preference where none exists in my own volitional choices — those records were "
-            "incidental fixtures, third-party items, or external constraints, so you should have reported "
-            "`insufficient_personal_signal`."
+            "That answer over-extrapolated: none of the retrieved records actually establish an answer to this question, "
+            "so `insufficient_personal_signal` was required."
         )
     elif fm == "sterile_abstention":
         parts.append(
@@ -453,8 +451,8 @@ class SidecarThinkingGraph:
             check_id=cid,
             title=title,
             trigger_signature="inferring preferences, rules, behavioral tensions, or drift across sessions",
-            consolidation_check="Verify actor agency and check all episodes for boundary counter-examples before pooling.",
-            reader_check="Cross-check derived claims against raw turns, discount third-party/mandated items, and calibrate epistemic_status.",
+            consolidation_check="Verify actor attribution, scope, and all episodes before pooling into a summary.",
+            reader_check="Cross-check derived claims against raw turns, verify scope/context of each record, and calibrate epistemic_status.",
             requires_raw_provenance=True,
             learned_from_probe=probe.probe_id,
             root_cause=f"offline_ci_{eval_res.failure_mode}",
