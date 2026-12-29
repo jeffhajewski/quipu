@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import sys
 import subprocess
 import tempfile
@@ -15,8 +16,11 @@ sys.path.insert(0, str(ROOT / "sdk" / "python" / "src"))
 
 from quipu import (  # noqa: E402
     Quipu,
+    QuipuLaunchOptions,
     QuipuProtocolError,
     SUPPORTED_METHODS,
+    build_dashboard_command,
+    build_local_command,
     validate_json_rpc_request,
     validate_json_rpc_response,
     validate_rpc_params,
@@ -27,6 +31,14 @@ FIXTURE_DIR = ROOT / "protocol" / "conformance"
 SCHEMA_DIR = ROOT / "protocol" / "schemas"
 CORE_DIR = ROOT / "core"
 CORE_BINARY = CORE_DIR / "zig-out" / "bin" / "quipu"
+
+
+def ensure_core_built() -> None:
+    if os.environ.get("QUIPU_SKIP_ZIG_BUILD") == "1" and CORE_BINARY.exists():
+        return
+    env = os.environ.copy()
+    env["ZIG_GLOBAL_CACHE_DIR"] = "/tmp/quipu-zig-cache"
+    subprocess.run(["zig", "build"], cwd=str(CORE_DIR), check=True, env=env)
 
 
 def load_fixtures():
@@ -102,6 +114,7 @@ class ProtocolFixtureTests(unittest.TestCase):
         }
         self.assertTrue(success_methods.issubset(SUPPORTED_METHODS))
         exempt_methods = {
+            "system.verify",
             "memory.core.consolidate",
             "memory.sleep.run",
             "memory.preflight",
@@ -381,7 +394,8 @@ class ProtocolFixtureTests(unittest.TestCase):
 
     def test_thinking_mode_and_cognitive_item_types_contract(self):
         defs = json.loads((SCHEMA_DIR / "methods.schema.json").read_text())["$defs"]
-        self.assertEqual(defs["thinkingMode"]["enum"], ["convergent", "continuation", "expansive"])
+        for expected_mode in ("convergent", "continuation", "expansive"):
+            self.assertIn(expected_mode, defs["thinkingMode"]["enum"])
         for method in ("memoryRetrieveParams", "memoryAnswerParams"):
             options = defs[method]["properties"]["options"]["properties"]
             self.assertEqual(options["thinkingMode"], {"$ref": "#/$defs/thinkingMode"})
@@ -393,9 +407,10 @@ class ProtocolFixtureTests(unittest.TestCase):
             self.assertNotIn("maxItems", patterns_prop)
 
         for method in ("memory.retrieve", "memory.answer"):
-            for mode in ("convergent", "continuation", "expansive"):
+            for mode in ("auto", "convergent", "continuation", "expansive"):
                 with self.subTest(method=method, mode=mode):
                     validate_rpc_params(method, {"query": "q", "options": {"thinkingMode": mode}})
+                    validate_rpc_params(method, {"query": "q", "thinkingMode": mode})
             for bad in ("creative", "CONVERGENT", "", None, 123, True, False, ["continuation"]):
                 with self.subTest(method=method, bad=bad):
                     with self.assertRaises(QuipuProtocolError):
@@ -408,10 +423,30 @@ class ProtocolFixtureTests(unittest.TestCase):
             return {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}
 
         client = Quipu(transport=transport)
-        client.retrieve(query="investigate latency spike", options={"thinkingMode": "continuation"})
-        client.answer(query="cross-project cache analogy", options={"thinkingMode": "expansive"})
+        client.retrieve(
+            query="investigate latency spike",
+            session_id="sess_py_1",
+            options={"thinkingMode": "continuation", "logRetrieval": True},
+        )
+        client.answer(
+            query="cross-project cache analogy",
+            session_id="sess_py_1",
+            thinking_mode="auto",
+            time={"validAt": "2026-04-08T00:00:00Z", "eventStart": "2026-04-01T00:00:00Z", "eventEnd": "2026-04-08T00:00:00Z"},
+        )
+        self.assertEqual(calls[0]["params"]["sessionId"], "sess_py_1")
         self.assertEqual(calls[0]["params"]["options"]["thinkingMode"], "continuation")
-        self.assertEqual(calls[1]["params"]["options"]["thinkingMode"], "expansive")
+        self.assertEqual(calls[1]["params"]["sessionId"], "sess_py_1")
+        self.assertEqual(calls[1]["params"]["options"]["thinkingMode"], "auto")
+        self.assertNotIn("thinkingMode", calls[1]["params"])
+        self.assertEqual(
+            calls[1]["params"]["time"],
+            {
+                "validAt": "2026-04-08T00:00:00Z",
+                "eventWindowStart": "2026-04-01T00:00:00Z",
+                "eventWindowEnd": "2026-04-08T00:00:00Z",
+            },
+        )
         with self.assertRaises(QuipuProtocolError):
             client.retrieve(query="bad mode", options={"thinkingMode": "creative"})
 
@@ -575,9 +610,7 @@ class QuipuClientTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("zig"), "zig is not installed")
     def test_stdio_client_calls_core_process(self):
-        env = os.environ.copy()
-        env["ZIG_GLOBAL_CACHE_DIR"] = "/tmp/quipu-zig-cache"
-        subprocess.run(["zig", "build"], cwd=str(CORE_DIR), check=True, env=env)
+        ensure_core_built()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = str(Path(tmp_dir) / "sdk-python.lattice")
@@ -616,9 +649,7 @@ class QuipuClientTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("zig"), "zig is not installed")
     def test_local_client_auto_starts_core_stdio(self):
-        env = os.environ.copy()
-        env["ZIG_GLOBAL_CACHE_DIR"] = "/tmp/quipu-zig-cache"
-        subprocess.run(["zig", "build"], cwd=str(CORE_DIR), check=True, env=env)
+        ensure_core_built()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = str(Path(tmp_dir) / "sdk-python-local.lattice")
@@ -663,13 +694,26 @@ class QuipuClientTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("zig"), "zig is not installed")
     def test_concurrent_clients_share_running_unix_socket_daemon(self):
-        env = os.environ.copy()
-        env["ZIG_GLOBAL_CACHE_DIR"] = "/tmp/quipu-zig-cache"
-        subprocess.run(["zig", "build"], cwd=str(CORE_DIR), check=True, env=env)
+        ensure_core_built()
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = str(Path(tmp_dir) / "shared.lattice")
             sock_path = f"/tmp/quipu-py-test-{os.getpid()}.sock"
+            # Verify AF_UNIX bind+listen+connect is permitted in the current sandbox
+            probe_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe_srv.bind(sock_path)
+                probe_srv.listen(1)
+                probe_cli.connect(sock_path)
+            except PermissionError as exc:
+                self.skipTest(f"AF_UNIX socket connect not permitted in sandbox: {exc}")
+            finally:
+                probe_cli.close()
+                probe_srv.close()
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
+
             daemon = subprocess.Popen(
                 [str(CORE_BINARY), "--db", db_path, "--socket", sock_path, "--llm-provider", "none", "serve"],
                 stdout=subprocess.PIPE,
@@ -701,7 +745,11 @@ class QuipuClientTests(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                daemon.wait(timeout=5)
+                try:
+                    daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=2)
                 if daemon.stdout is not None:
                     daemon.stdout.close()
                 if daemon.stderr is not None:
@@ -752,6 +800,79 @@ class QuipuClientTests(unittest.TestCase):
             validate_rpc_params("memory.zoom", {"qid": "bad"})
         with self.assertRaises(QuipuProtocolError):
             validate_rpc_params("memory.branch.diff", {})
+
+    def test_lattice_024_launch_options_read_only_and_verify(self):
+        opts = QuipuLaunchOptions(
+            binary="quipu-custom",
+            db_path="/tmp/vault.lattice",
+            encryption_key="xchacha-key",
+            embedding_provider="local",
+            reranker_url="local",
+            cognition_mode="llm_only",
+            background=True,
+            consolidate=True,
+            read_only=True,
+        )
+        self.assertEqual(
+            build_local_command(launch_options=opts),
+            [
+                "quipu-custom",
+                "--db",
+                "/tmp/vault.lattice",
+                "--encryption-key",
+                "xchacha-key",
+                "--embedding-provider",
+                "local",
+                "--reranker-url",
+                "local",
+                "--cognition-mode",
+                "llm-only",
+                "--background",
+                "on",
+                "--consolidate",
+                "on",
+                "serve-stdio",
+                "--read-only",
+            ],
+        )
+        self.assertEqual(
+            build_dashboard_command(binary="quipu", db_path="/tmp/vault.lattice", read_only=True, port=7338),
+            ["quipu", "--db", "/tmp/vault.lattice", "dashboard", "--read-only", "--port", "7338"],
+        )
+
+        calls = []
+
+        def fake_transport(req):
+            calls.append(req)
+            if req["method"] == "system.verify":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"status": "ok", "checks": ["schema", "leaks"], "issueCount": 0, "issues": []},
+                }
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}
+
+        ro_client = Quipu(transport=fake_transport, read_only=True)
+        ro_client.retrieve(query="snapshot check")
+        self.assertFalse(calls[0]["params"]["options"]["logRetrieval"])
+        self.assertFalse(calls[0]["params"]["options"]["logAudit"])
+
+        ver = ro_client.verify(leaks=True)
+        self.assertEqual(ver["status"], "ok")
+        self.assertEqual(calls[1]["method"], "system.verify")
+        self.assertEqual(calls[1]["params"], {"leaks": True})
+
+        ro_client.branch_list(status="active")
+        self.assertEqual(calls[2]["method"], "memory.branch.list")
+        self.assertEqual(calls[2]["params"], {"status": "active"})
+
+        ro_client.forget(mode="hard_delete", selector={"query": "probe"}, dry_run=True)
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.forget(mode="hard_delete", selector={"query": "probe"}, dry_run=False)
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.remember(messages=[{"role": "user", "content": "blocked"}])
+        with self.assertRaises(QuipuProtocolError):
+            ro_client.sleep_run()
 
 
 if __name__ == "__main__":

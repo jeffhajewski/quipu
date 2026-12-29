@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  buildCoreStdioArgs,
   createCoreTransport,
   createMcpServer,
   detectGitProjectId,
@@ -65,9 +66,12 @@ test("tools/list exposes Quipu protocol tools", async () => {
   });
   const names = response.result.tools.map((tool) => tool.name);
 
+  assert.ok(names.includes("quipu_health"));
+  assert.ok(names.includes("quipu_verify"));
   assert.ok(names.includes("quipu_remember"));
   assert.ok(names.includes("quipu_retrieve"));
   assert.ok(names.includes("quipu_answer"));
+  assert.ok(names.includes("quipu_inspect"));
   assert.ok(names.includes("quipu_forget"));
   assert.ok(names.includes("quipu_core_get"));
   assert.ok(names.includes("quipu_core_update"));
@@ -87,11 +91,11 @@ test("tools/list exposes Quipu protocol tools", async () => {
   assert.equal((byName.get("quipu_core_consolidate").inputSchema.required ?? []).includes("scope"), false);
   assert.deepEqual(byName.get("quipu_retrieve").inputSchema.$defs.retrieveOptions.properties.thinkingMode, {
     type: "string",
-    enum: ["convergent", "continuation", "expansive"],
+    enum: ["auto", "convergent", "continuation", "expansive"],
   });
   assert.deepEqual(byName.get("quipu_answer").inputSchema.$defs.answerOptions.properties.thinkingMode, {
     type: "string",
-    enum: ["convergent", "continuation", "expansive"],
+    enum: ["auto", "convergent", "continuation", "expansive"],
   });
 });
 
@@ -696,15 +700,142 @@ test("live dynamic resources and quipu://core/{blockKey} templates delegate to Q
   });
 });
 
+test("tools/call defaults logRetrieval=true when sessionId is passed and supports quipu_verify", async () => {
+  const calls = [];
+  const server = createMcpServer(async (request) => {
+    calls.push(request);
+    return {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { ok: true, method: request.method, params: request.params },
+    };
+  });
+
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ret-synapse",
+    method: "tools/call",
+    params: {
+      name: "quipu_retrieve",
+      arguments: {
+        query: "barcode scanner journal sync limit",
+        sessionId: "mcp-sess-1",
+        thinkingMode: "auto",
+        time: { validAt: "2026-04-08T00:00:00Z", eventStart: "2026-04-01T00:00:00Z", eventEnd: "2026-04-08T00:00:00Z" },
+      },
+    },
+  });
+
+  // Explicit logRetrieval: false is still respected when caller overrides it.
+  await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ret-no-log",
+    method: "tools/call",
+    params: {
+      name: "quipu_retrieve",
+      arguments: {
+        query: "quiet probe",
+        sessionId: "mcp-sess-1",
+        options: { logRetrieval: false },
+      },
+    },
+  });
+
+  const verifyResp = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: "ver-1",
+    method: "tools/call",
+    params: {
+      name: "quipu_verify",
+      arguments: { leaks: true },
+    },
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].method, "memory.retrieve");
+  assert.equal(calls[0].params.sessionId, "mcp-sess-1");
+  assert.equal(calls[0].params.options.logRetrieval, true);
+  assert.equal(calls[0].params.options.thinkingMode, "auto");
+  assert.deepEqual(calls[0].params.time, {
+    validAt: "2026-04-08T00:00:00Z",
+    eventWindowStart: "2026-04-01T00:00:00Z",
+    eventWindowEnd: "2026-04-08T00:00:00Z",
+  });
+  assert.equal(calls[1].params.options.logRetrieval, false);
+  assert.equal(calls[2].method, "system.verify");
+  assert.deepEqual(calls[2].params, { leaks: true });
+  assert.equal(verifyResp.result.structuredContent.method, "system.verify");
+});
+
+test("LatticeDB 0.24.0 env and CLI passthrough for local GGUF embeddings, reranker, and encryption key", () => {
+  const fromEnv = resolveCliMcpOptions({
+    argv: ["--no-auto-scope"],
+    env: {
+      QUIPU_DB_PATH: "/tmp/encrypted.lattice",
+      QUIPU_EMBEDDING_PROVIDER: "local",
+      QUIPU_RERANKER_URL: "local",
+      QUIPU_ENCRYPTION_KEY: "vault-passphrase",
+    },
+  });
+  assert.equal(fromEnv.embeddingProvider, "local");
+  assert.equal(fromEnv.rerankerUrl, "local");
+  assert.equal(fromEnv.encryptionKey, "vault-passphrase");
+  assert.deepEqual(fromEnv.coreArgs, [
+    "--db",
+    "/tmp/encrypted.lattice",
+    "--encryption-key",
+    "vault-passphrase",
+    "--embedding-provider",
+    "local",
+    "--reranker-url",
+    "local",
+    "serve-stdio",
+  ]);
+  assert.equal(fromEnv.coreEnv.QUIPU_EMBEDDING_PROVIDER, "local");
+  assert.equal(fromEnv.coreEnv.QUIPU_RERANKER_URL, "local");
+  assert.equal(fromEnv.coreEnv.QUIPU_ENCRYPTION_KEY, "vault-passphrase");
+
+  const fromCli = resolveCliMcpOptions({
+    argv: [
+      "--no-auto-scope",
+      "--db",
+      "/tmp/cli.lattice",
+      "--embedding-provider",
+      "local",
+      "--reranker-url",
+      "local://bge-reranker",
+      "--encryption-key",
+      "cli-secret",
+    ],
+    env: {},
+  });
+  assert.deepEqual(
+    buildCoreStdioArgs(fromCli),
+    [
+      "--db",
+      "/tmp/cli.lattice",
+      "--encryption-key",
+      "cli-secret",
+      "--embedding-provider",
+      "local",
+      "--reranker-url",
+      "local://bge-reranker",
+      "serve-stdio",
+    ],
+  );
+});
+
 const hasZig = spawnSync("zig", ["version"], { stdio: "ignore" }).status === 0;
 
 test("tools/call can reach the Quipu core stdio process", { skip: !hasZig }, async () => {
-  const build = spawnSync("zig", ["build"], {
-    cwd: coreDir,
-    env: { ...process.env, ZIG_GLOBAL_CACHE_DIR: "/tmp/quipu-zig-cache" },
-    stdio: "inherit",
-  });
-  assert.equal(build.status, 0);
+  if (!(process.env.QUIPU_SKIP_ZIG_BUILD === "1" && existsSync(coreBinary))) {
+    const build = spawnSync("zig", ["build"], {
+      cwd: coreDir,
+      env: { ...process.env, ZIG_GLOBAL_CACHE_DIR: "/tmp/quipu-zig-cache" },
+      stdio: "inherit",
+    });
+    assert.equal(build.status, 0);
+  }
 
   const tempDir = mkdtempSync(path.join(tmpdir(), "quipu-mcp-"));
   const dbPath = path.join(tempDir, "mcp.lattice");

@@ -14,19 +14,48 @@ Implemented adapters:
 
 - `InMemoryAdapter`: test adapter with graph-like node/edge records, simple text
   search, stream records, and invariant verification.
-- `LatticeAdapter`: durable adapter over the LatticeDB 0.21 C ABI. Build it
+- `LatticeAdapter`: durable adapter over the LatticeDB 0.24.0 C ABI. Build it
   with `-Denable-lattice=true` plus `-Dlattice-include` and `-Dlattice-lib`
-  (or stage a local build under `artifacts/lattice/latticedb-0.21.0`).
+  (or system `liblattice`).
 
 The Lattice adapter stores Quipu nodes as Lattice nodes with stable public qids
-in properties, creates real Lattice edges for provenance when endpoints exist,
-keeps shadow edge records for adapter verification, and publishes Quipu events
-through Lattice native durable streams.
-It uses Lattice FTS for lexical retrieval, stores deterministic
-`lattice_hash_embed` vectors or OpenAI-compatible provider embeddings on Quipu
-nodes, exposes Lattice vector search for `memory.search`, and adds adapter-side
-token aggregation so the current
-natural-language retrieval semantics match the in-memory adapter.
+in properties, declares native equality filter indexes (`quipuLabel`,
+`projectId`, `userId`, `agentId`, `tenantId`, `scopeKey`) pushed directly into
+LatticeDB 0.24.0 Top-K filtered FTS and two-tier VSQ8 vector searches
+(`lattice_fts_search_filtered_txn`, `lattice_vector_search_filtered_txn`),
+creates real Lattice edges for provenance, cognitive topology, and Bayesian
+`SYNAPSE` co-utility links, and publishes Quipu events through Lattice native
+durable streams.
+
+LatticeDB 0.24.0 capabilities wired through `LatticeAdapter`:
+
+- **Built-in local GGUF embeddings & cross-encoder reranking:**
+  `--embedding-provider local` (`QUIPU_EMBEDDING_PROVIDER=local`) runs
+  in-process GGUF BERT embeddings (`bge-small`, 384d by default) on Apple
+  Accelerate AMX / Metal GPU / SIMD with zero network traffic, alongside
+  `--reranker-url local` (`QUIPU_RERANKER_URL=local` or `local://<model>`) for
+  in-process cross-encoder reranking. Deterministic `lattice_hash_embed`, local
+  Ollama, and OpenAI/OpenRouter HTTP embeddings remain supported.
+- **XChaCha20-Poly1305 AEAD encrypted vaults:** `--encryption-key <KEY>`
+  (`QUIPU_ENCRYPTION_KEY` / `LATTICE_ENCRYPTION_KEY`) opens the `.lattice`
+  store via `lattice_open_encrypted`, encrypting database pages, WAL frames, and
+  journals at rest.
+- **Concurrent cross-process WAL snapshot readers (`--read-only`):**
+  `quipu --db <path> dashboard --read-only` opens `LatticeAdapter` with
+  `read_only = true`, adopting the database's recorded vector dimensions without
+  acquiring an exclusive writer lock. Operators can inspect live memory graphs,
+  Bayesian `SYNAPSE` edges, belief timelines, and `engineMetrics`
+  (`lattice_database_metrics_json` in `memory.dashboard.observability`) in Quipu
+  Studio while an agent, MCP server, or `python3 -m quipu.tap` actively writes
+  to the same `.lattice` file.
+- **Topological CSR Leiden communities & Personalized PageRank:**
+  `memory.sleep.run` invokes native CSR Leiden community detection
+  (`detectCommunities`) to synthesize cross-session emergent insights
+  (`synthesisMethod: "leiden_community"`), and `memory.preflight` combines FTS,
+  local vectors, and Personalized PageRank for sub-5ms pre-action guardrails.
+- **Copy-on-Write speculative branches:** `memory.branch.*` forks, diffs,
+  merges, and aborts isolated in-memory overlays (`forkAdapter`, `diffAdapter`,
+  `mergeForkAdapter`) with single-value slot conflict reconciliation on merge.
 
 The CLI accepts `--vector-dimensions`, `--embedding-provider`,
 `--embedding-url`, and `--embedding-model`. Vectors use cosine distance, and a
@@ -104,3 +133,22 @@ quipu feedback --retrieval q_retr_10 --rating helpful
 
 These commands build JSON-RPC requests and dispatch through the same runtime path
 used by SDKs and MCP.
+
+## Live Session Tap & Zero-Lock Studio Dogfooding
+
+For real-world coding-agent dogfooding without modifying host agent binaries,
+`sdk/python/src/quipu/tap.py` (`python3 -m quipu.tap`) tails JSONL session
+transcripts from Claude Code, OpenCode, Codex, or OpenAI-style logs:
+
+1. **Incremental byte-offset cursor:** Persists per-file byte offsets, inodes,
+   and recent `tool_use_id -> toolName` mappings in `<db>.tap-cursor.json` (or
+   `--state-file`), advancing only across newline-terminated JSONL lines and
+   attaching deterministic `idempotencyKey` hashes to every `memory.remember`
+   call.
+2. **Clamped tool & failure capture:** Normalizes assistant tool calls and tool
+   errors into bounded `ToolCall` (`inputJson` / `outputJson`) and `Observation`
+   nodes while stripping base64/data-URI mega-blobs.
+3. **Automatic sleep & live observability:** Triggers `memory.sleep.run` every
+   `--sleep-every <N>` turns (or `--sleep-on-idle`) and pairs directly with
+   `quipu --db <db> dashboard --read-only --port 7338` for concurrent
+   zero-contention inspection in Quipu Studio.

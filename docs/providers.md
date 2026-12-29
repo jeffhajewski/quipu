@@ -47,8 +47,11 @@ llm:
   max_tokens: 4096
 
 embedding:
-  provider: openrouter
-  model: openai/text-embedding-3-small
+  provider: local
+  model: bge-small
+
+reranker:
+  url: local
 
 providers:
   primary:
@@ -56,7 +59,33 @@ providers:
     model: claude-sonnet-4-20250514
 ```
 
-The current core parser supports the `llm`, `embedding`, and `providers.primary` sections shown above.
+The current core parser supports the `llm`, `embedding`, `reranker`,
+`providers.primary`, and top-level `encryption_key` / `cognition_mode` fields.
+
+## Local GGUF Embeddings & Encrypted Vaults (LatticeDB 0.24.0)
+
+Lattice-enabled builds include LatticeDB 0.24.0's zero-network local GGUF BERT
+engine (accelerated via Apple Accelerate AMX, Metal GPU, or SIMD) and
+XChaCha20-Poly1305 AEAD encrypted-at-rest vaults:
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--embedding-provider local` | `QUIPU_EMBEDDING_PROVIDER=local` | `bge-small` (384 dimensions) |
+| `--embedding-model MODEL` | `LATTICE_EMBED_MODEL`, `QUIPU_EMBEDDING_MODEL` | `bge-small` |
+| `--encryption-key KEY` | `QUIPU_ENCRYPTION_KEY`, `LATTICE_ENCRYPTION_KEY` | unset (unencrypted `.lattice` file) |
+
+```bash
+QUIPU_ENCRYPTION_KEY="my-vault-passphrase" \
+quipu --db ~/.quipu/default/quipu.lattice \
+  --embedding-provider local \
+  --reranker-url local \
+  serve
+```
+
+Existing local or Ollama `.lattice` stores automatically preserve their recorded
+vector dimensions when opened without an explicit `--vector-dimensions` flag; run
+`quipu reindex` after switching embedding models or vector widths on an existing
+store.
 
 ## Supported Providers
 
@@ -323,18 +352,24 @@ the 9,138 claims came from it.
 ## Reranker
 
 An optional cross-encoder reranker reorders retrieval candidates before budget
-packing (see [algorithms.md](algorithms.md#retrieval-v0), step 7). It is off
-unless a URL is configured:
+packing (see [algorithms.md](algorithms.md#retrieval-v0), step 7). It supports
+either LatticeDB 0.24.0's built-in zero-network local GGUF cross-encoder
+(`--reranker-url local` or `local://<model>`) or any Cohere/Jina-compatible
+HTTP `/rerank` endpoint:
 
 ```bash
+# Built-in LatticeDB 0.24.0 local GGUF cross-encoder (no external server needed):
+quipu --embedding-provider local --reranker-url local serve-stdio
+
+# Or an external HTTP Cohere/Jina-compatible reranker:
 quipu --reranker-url http://127.0.0.1:7341/v1/rerank \
   --reranker-model BAAI/bge-reranker-v2-m3 serve-stdio
 ```
 
 | Flag | Environment | Default |
 | --- | --- | --- |
-| `--reranker-url URL` | `QUIPU_RERANKER_URL` | unset: no reranking |
-| `--reranker-model MODEL` | `QUIPU_RERANKER_MODEL` | unset: `model` is omitted |
+| `--reranker-url URL\|local` | `QUIPU_RERANKER_URL` | unset: no reranking |
+| `--reranker-model MODEL` | `QUIPU_RERANKER_MODEL` | `bge-small` for `local`; omitted for HTTP when unset |
 | `--reranker-api-key KEY` | `QUIPU_RERANKER_API_KEY` | unset: no `Authorization` header |
 | `--reranker-timeout-ms N` | `QUIPU_RERANKER_TIMEOUT_MS` | `30000` |
 

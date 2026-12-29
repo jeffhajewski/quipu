@@ -10,12 +10,167 @@ import select
 import socket
 import subprocess
 import threading
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Literal, Mapping, Optional, Sequence, TypedDict
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
 JsonRpcTransport = Callable[[Mapping[str, Any]], Mapping[str, Any]]
+
+ThinkingMode = Literal["auto", "convergent", "continuation", "expansive"]
+QueryExpansionMode = Literal["off", "rules", "llm"]
+EmbeddingProvider = Literal["hash", "local", "ollama", "openai", "openrouter", "openai-compatible"]
+CognitionMode = Literal["auto", "llm_only", "llm-only", "deterministic"]
+
+
+class QuipuScope(TypedDict, total=False):
+    tenantId: Optional[str]
+    userId: Optional[str]
+    agentId: Optional[str]
+    projectId: Optional[str]
+
+
+class MessageInput(TypedDict, total=False):
+    role: str
+    content: str
+    createdAt: str
+
+
+class ToolCallRecord(TypedDict, total=False):
+    toolName: str
+    name: str
+    inputJson: str
+    outputJson: str
+    status: str
+    errorText: Optional[str]
+    createdAt: str
+
+
+class ObservationRecord(TypedDict, total=False):
+    content: str
+    text: str
+    type: str
+    createdAt: str
+
+
+class TimeFilter(TypedDict, total=False):
+    validAt: Optional[str]
+    eventWindowStart: Optional[str]
+    eventWindowEnd: Optional[str]
+    eventStart: Optional[str]
+    eventEnd: Optional[str]
+
+
+class RetrieveOptions(TypedDict, total=False):
+    includeEvidence: bool
+    includeDebug: bool
+    logTrace: bool
+    logRetrieval: bool
+    logAudit: bool
+    abstainIfWeak: bool
+    temporalHints: bool
+    factKeys: bool
+    facts: bool
+    format: Literal["prompt", "json"]
+    rerank: bool
+    rerankCandidates: int
+    queryExpansion: QueryExpansionMode
+    thinkingMode: ThinkingMode
+
+
+class AnswerOptions(RetrieveOptions, total=False):
+    readerReasoning: bool
+    fallbackDeterministic: bool
+    llmProvider: str
+    llmModel: str
+    llmUrl: str
+
+
+class FeedbackCorrection(TypedDict):
+    type: str
+    text: str
+
+
+class SleepRunParams(TypedDict, total=False):
+    scope: QuipuScope
+    mode: CognitionMode
+    waves: int
+    owner: str
+    branchId: str
+
+
+class PreflightParams(TypedDict, total=False):
+    scope: QuipuScope
+    intent: str
+    toolName: str
+    command: str
+    filePaths: list[str]
+    stateTags: list[str]
+    limit: int
+    branchId: str
+
+
+class ZoomParams(TypedDict, total=False):
+    qid: str
+    depth: int
+    limit: int
+    branchId: str
+
+
+class BranchCreateParams(TypedDict, total=False):
+    name: str
+    note: str
+    parentBranchId: Optional[str]
+
+
+class BranchAbortParams(TypedDict, total=False):
+    branchId: str
+    distillFailure: bool
+    scope: QuipuScope
+    hypothesis: str
+    rejectionReason: str
+    wakeTriggers: list[str]
+    evidenceText: str
+
+
+class VerifyParams(TypedDict, total=False):
+    leaks: bool
+
+
+class SynapseEdgeState(TypedDict, total=False):
+    alpha: float
+    beta: float
+    excitatoryCount: int
+    inhibitoryCount: int
+    clusterHashes: list[int]
+    evidenceQids: list[str]
+    updatedAt: Optional[str]
+
+
+@dataclass(frozen=True)
+class QuipuLaunchOptions:
+    """Configuration for spawning a local `quipu serve-stdio` or `quipu dashboard` process."""
+
+    binary: str = "quipu"
+    db_path: Optional[str] = None
+    socket_path: Optional[str] = None
+    embedding_provider: Optional[str] = None
+    embedding_model: Optional[str] = None
+    embedding_url: Optional[str] = None
+    embedding_api_key: Optional[str] = None
+    vector_dimensions: Optional[int] = None
+    reranker_url: Optional[str] = None
+    reranker_model: Optional[str] = None
+    reranker_api_key: Optional[str] = None
+    encryption_key: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_base_url: Optional[str] = None
+    llm_api_key: Optional[str] = None
+    cognition_mode: Optional[str] = None
+    background: Optional[bool] = None
+    consolidate: Optional[bool] = None
+    read_only: bool = False
 
 MAX_SOCKET_PATH_BYTES = 100
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -41,6 +196,7 @@ ERROR_CODES = {
 
 SUPPORTED_METHODS = {
     "system.health",
+    "system.verify",
     "memory.remember",
     "memory.retrieve",
     "memory.answer",
@@ -383,7 +539,7 @@ def _validate_rerank_candidates(options: Mapping[str, Any]) -> None:
 
 
 QUERY_EXPANSION_MODES = {"off", "rules", "llm"}
-THINKING_MODES = {"convergent", "continuation", "expansive"}
+THINKING_MODES = {"auto", "convergent", "continuation", "expansive"}
 
 
 def _validate_query_expansion(options: Mapping[str, Any]) -> None:
@@ -394,12 +550,12 @@ def _validate_query_expansion(options: Mapping[str, Any]) -> None:
         raise QuipuProtocolError("options.queryExpansion must be off, rules, or llm")
 
 
-def _validate_thinking_mode(options: Mapping[str, Any]) -> None:
+def _validate_thinking_mode(options: Mapping[str, Any], label: str = "options.thinkingMode") -> None:
     if "thinkingMode" not in options:
         return
     mode = options["thinkingMode"]
     if not isinstance(mode, str) or mode not in THINKING_MODES:
-        raise QuipuProtocolError("options.thinkingMode must be convergent, continuation, or expansive")
+        raise QuipuProtocolError(f"{label} must be auto, convergent, continuation, or expansive")
 
 
 def _validate_scope(value: Any, label: str = "scope") -> None:
@@ -428,6 +584,11 @@ def _validate_metadata(value: Any, label: str) -> None:
 def _validate_system_health(params: Mapping[str, Any]) -> None:
     if params:
         raise QuipuProtocolError("system.health params must be empty")
+
+
+def _validate_system_verify(params: Mapping[str, Any]) -> None:
+    _reject_extra(params, {"leaks"}, "system.verify params")
+    _optional_bool(params, "leaks", "system.verify params")
 
 
 def _validate_remember(params: Mapping[str, Any]) -> None:
@@ -477,11 +638,25 @@ def _validate_remember(params: Mapping[str, Any]) -> None:
 
 
 def _validate_retrieve(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"}
+    allowed = {
+        "query",
+        "sessionId",
+        "task",
+        "mode",
+        "scope",
+        "budgetTokens",
+        "needs",
+        "time",
+        "thinkingMode",
+        "options",
+        "branchId",
+    }
     _reject_extra(params, allowed, "memory.retrieve params")
     _optional_string(params, "branchId", "memory.retrieve params")
+    _optional_string(params, "sessionId", "memory.retrieve params")
     _require_non_empty_string(params.get("query"), "query")
     _optional_string(params, "task", "memory.retrieve params")
+    _validate_thinking_mode(params, "thinkingMode")
     if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
         raise QuipuProtocolError("mode is invalid")
     if "scope" in params:
@@ -496,8 +671,8 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
             raise QuipuProtocolError("needs contains an unsupported value")
     if "time" in params:
         time = _ensure_object(params["time"], "time")
-        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd"}, "time")
-        for key in ("validAt", "eventWindowStart", "eventWindowEnd"):
+        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"}, "time")
+        for key in ("validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"):
             _optional_string(time, key, "time")
     if "options" in params:
         options = _ensure_object(params["options"], "options")
@@ -542,11 +717,25 @@ def _validate_retrieve(params: Mapping[str, Any]) -> None:
 
 
 def _validate_answer(params: Mapping[str, Any]) -> None:
-    allowed = {"query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"}
+    allowed = {
+        "query",
+        "sessionId",
+        "task",
+        "mode",
+        "scope",
+        "budgetTokens",
+        "needs",
+        "time",
+        "thinkingMode",
+        "options",
+        "branchId",
+    }
     _reject_extra(params, allowed, "memory.answer params")
     _optional_string(params, "branchId", "memory.answer params")
+    _optional_string(params, "sessionId", "memory.answer params")
     _require_non_empty_string(params.get("query"), "query")
     _optional_string(params, "task", "memory.answer params")
+    _validate_thinking_mode(params, "thinkingMode")
     if "mode" in params and params["mode"] not in {"fts", "vector", "hybrid", "graph"}:
         raise QuipuProtocolError("mode is invalid")
     if "scope" in params:
@@ -561,8 +750,8 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
             raise QuipuProtocolError("needs contains an unsupported value")
     if "time" in params:
         time = _ensure_object(params["time"], "time")
-        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd"}, "time")
-        for key in ("validAt", "eventWindowStart", "eventWindowEnd"):
+        _reject_extra(time, {"validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"}, "time")
+        for key in ("validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"):
             _optional_string(time, key, "time")
     if "options" in params:
         options = _ensure_object(params["options"], "options")
@@ -579,6 +768,10 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
                 "rerank",
                 "rerankCandidates",
                 "readerReasoning",
+                "fallbackDeterministic",
+                "llmProvider",
+                "llmModel",
+                "llmUrl",
                 "temporalHints",
                 "factKeys",
                 "facts",
@@ -596,11 +789,14 @@ def _validate_answer(params: Mapping[str, Any]) -> None:
             "abstainIfWeak",
             "rerank",
             "readerReasoning",
+            "fallbackDeterministic",
             "temporalHints",
             "factKeys",
             "facts",
         ):
             _optional_bool(options, key, "options")
+        for key in ("llmProvider", "llmModel", "llmUrl"):
+            _optional_string(options, key, "options")
         if "format" in options and options["format"] not in {"prompt", "json"}:
             raise QuipuProtocolError("options.format is invalid")
         _validate_rerank_candidates(options)
@@ -781,7 +977,9 @@ def _validate_branch_create(params: Mapping[str, Any]) -> None:
 
 
 def _validate_branch_list(params: Mapping[str, Any]) -> None:
-    _reject_extra(params, set(), "memory.branch.list params")
+    _reject_extra(params, {"status"}, "memory.branch.list params")
+    if "status" in params and params["status"] not in {"active", "merged", "aborted"}:
+        raise QuipuProtocolError("status must be active, merged, or aborted")
 
 
 def _validate_branch_ref(params: Mapping[str, Any]) -> None:
@@ -806,6 +1004,7 @@ def _validate_branch_abort(params: Mapping[str, Any]) -> None:
 
 VALIDATORS = {
     "system.health": _validate_system_health,
+    "system.verify": _validate_system_verify,
     "memory.remember": _validate_remember,
     "memory.retrieve": _validate_retrieve,
     "memory.answer": _validate_answer,
@@ -869,18 +1068,79 @@ def validate_json_rpc_response(response: Mapping[str, Any]) -> None:
             _ensure_object(error["details"], "error.details")
 
 
+_READ_ONLY_MUTATING_METHODS = {
+    "memory.remember",
+    "memory.feedback",
+    "memory.core.update",
+    "memory.core.consolidate",
+    "memory.sleep.run",
+    "memory.branch.create",
+    "memory.branch.merge",
+    "memory.branch.abort",
+}
+
+
+def _apply_snake_aliases(raw: Mapping[str, Any], aliases: Mapping[str, str], label: str) -> Dict[str, Any]:
+    params = dict(raw)
+    for snake_key, camel_key in aliases.items():
+        if snake_key in params:
+            val = params.pop(snake_key)
+            if val is None:
+                continue
+            if camel_key in params:
+                raise QuipuProtocolError(f"{label} received both {snake_key} and {camel_key}")
+            params[camel_key] = val
+    return params
+
+
+def _normalize_retrieval_wire_params(raw: Mapping[str, Any], read_only: bool) -> Dict[str, Any]:
+    params = dict(raw)
+    raw_options = params.get("options")
+    options_obj: Optional[Dict[str, Any]] = dict(raw_options) if isinstance(raw_options, Mapping) else None
+
+    if "thinkingMode" in params and isinstance(params["thinkingMode"], str):
+        options_obj = dict(options_obj or {})
+        if "thinkingMode" not in options_obj:
+            options_obj["thinkingMode"] = params["thinkingMode"]
+        del params["thinkingMode"]
+
+    if read_only:
+        options_obj = dict(options_obj or {})
+        options_obj.setdefault("logRetrieval", False)
+        options_obj.setdefault("logAudit", False)
+
+    if options_obj is not None:
+        params["options"] = options_obj
+
+    raw_time = params.get("time")
+    if isinstance(raw_time, Mapping):
+        time_obj = dict(raw_time)
+        if "eventStart" in time_obj:
+            if "eventWindowStart" not in time_obj:
+                time_obj["eventWindowStart"] = time_obj["eventStart"]
+            del time_obj["eventStart"]
+        if "eventEnd" in time_obj:
+            if "eventWindowEnd" not in time_obj:
+                time_obj["eventWindowEnd"] = time_obj["eventEnd"]
+            del time_obj["eventEnd"]
+        params["time"] = time_obj
+
+    return params
+
+
 @dataclass
 class Quipu:
     """Thin Quipu SDK client that validates protocol shape and calls a transport."""
 
     transport: Optional[JsonRpcTransport] = None
+    read_only: bool = False
     _next_id: int = field(default=1, init=False, repr=False)
     _id_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.transport is None:
             self.transport = QuipuStdioTransport(
-                _default_local_command(),
+                build_local_command(read_only=self.read_only),
                 socket_path=resolve_socket_path(),
             )
 
@@ -893,24 +1153,77 @@ class Quipu:
         db_path: Optional[str] = None,
         socket_path: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        embedding_provider: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        embedding_url: Optional[str] = None,
+        embedding_api_key: Optional[str] = None,
+        vector_dimensions: Optional[int] = None,
+        reranker_url: Optional[str] = None,
+        reranker_model: Optional[str] = None,
+        reranker_api_key: Optional[str] = None,
+        encryption_key: Optional[str] = None,
+        llm_provider: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        llm_base_url: Optional[str] = None,
+        llm_api_key: Optional[str] = None,
+        cognition_mode: Optional[str] = None,
+        background: Optional[bool] = None,
+        consolidate: Optional[bool] = None,
+        read_only: bool = False,
+        launch_options: Optional[QuipuLaunchOptions] = None,
     ) -> "Quipu":
         if command is not None:
-            return cls.stdio(command, timeout=timeout)
+            return cls.stdio(command, timeout=timeout, read_only=read_only)
+        opts = launch_options or QuipuLaunchOptions(
+            binary=binary,
+            db_path=db_path,
+            socket_path=socket_path,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            embedding_url=embedding_url,
+            embedding_api_key=embedding_api_key,
+            vector_dimensions=vector_dimensions,
+            reranker_url=reranker_url,
+            reranker_model=reranker_model,
+            reranker_api_key=reranker_api_key,
+            encryption_key=encryption_key,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            llm_base_url=llm_base_url,
+            llm_api_key=llm_api_key,
+            cognition_mode=cognition_mode,
+            background=background,
+            consolidate=consolidate,
+            read_only=read_only,
+        )
         return cls(
             transport=QuipuStdioTransport(
-                _default_local_command(binary=binary, db_path=db_path),
+                build_local_command(launch_options=opts),
                 timeout=timeout,
-                socket_path=resolve_socket_path(db_path=db_path, socket_path=socket_path),
-            )
+                socket_path=resolve_socket_path(db_path=opts.db_path, socket_path=opts.socket_path),
+            ),
+            read_only=opts.read_only,
         )
 
     @classmethod
-    def stdio(cls, command: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "Quipu":
-        return cls(transport=QuipuStdioTransport(command, timeout=timeout))
+    def stdio(
+        cls,
+        command: Sequence[str],
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        read_only: bool = False,
+    ) -> "Quipu":
+        return cls(transport=QuipuStdioTransport(command, timeout=timeout), read_only=read_only)
 
     @classmethod
-    def unix(cls, socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> "Quipu":
-        return cls(transport=QuipuUnixSocketTransport(socket_path, timeout=timeout))
+    def unix(
+        cls,
+        socket_path: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        read_only: bool = False,
+    ) -> "Quipu":
+        return cls(transport=QuipuUnixSocketTransport(socket_path, timeout=timeout), read_only=read_only)
 
     @classmethod
     def http(
@@ -919,8 +1232,12 @@ class Quipu:
         *,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         headers: Optional[Mapping[str, str]] = None,
+        read_only: bool = False,
     ) -> "Quipu":
-        return cls(transport=QuipuHttpTransport(url, timeout=timeout, headers=headers))
+        return cls(
+            transport=QuipuHttpTransport(url, timeout=timeout, headers=headers),
+            read_only=read_only,
+        )
 
     def close(self) -> None:
         close = getattr(self.transport, "close", None)
@@ -934,7 +1251,17 @@ class Quipu:
         self.close()
 
     def call(self, method: str, params: Optional[Mapping[str, Any]] = None) -> Mapping[str, Any]:
-        validate_rpc_params(method, params or {})
+        checked = dict(params or {})
+        validate_rpc_params(method, checked)
+        if self.read_only:
+            is_non_dry_forget = method == "memory.forget" and checked.get("dryRun") is not True
+            if method in _READ_ONLY_MUTATING_METHODS or is_non_dry_forget:
+                raise QuipuProtocolError(f"Cannot call mutating method {method} on a read-only Quipu client")
+        wire_params = (
+            _normalize_retrieval_wire_params(checked, self.read_only)
+            if method in {"memory.retrieve", "memory.answer"}
+            else checked
+        )
         with self._id_lock:
             req_id = f"py_{self._next_id}"
             self._next_id += 1
@@ -942,7 +1269,7 @@ class Quipu:
             "jsonrpc": "2.0",
             "id": req_id,
             "method": method,
-            "params": dict(params or {}),
+            "params": wire_params,
         }
         assert self.transport is not None
         response = self.transport(request)
@@ -955,23 +1282,76 @@ class Quipu:
     def health(self) -> Mapping[str, Any]:
         return self.call("system.health", {})
 
+    def verify(self, *, leaks: Optional[bool] = None, **kwargs: Any) -> Mapping[str, Any]:
+        params = dict(kwargs)
+        if leaks is not None:
+            params["leaks"] = leaks
+        return self.call("system.verify", params)
+
     def remember(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.remember", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "session_id": "sessionId",
+                "tool_calls": "toolCalls",
+                "importance_hint": "importanceHint",
+                "privacy_class": "privacyClass",
+                "idempotency_key": "idempotencyKey",
+                "branch_id": "branchId",
+            },
+            "remember",
+        )
+        return self.call("memory.remember", params)
 
     def retrieve(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.retrieve", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "session_id": "sessionId",
+                "budget_tokens": "budgetTokens",
+                "thinking_mode": "thinkingMode",
+                "branch_id": "branchId",
+            },
+            "retrieve",
+        )
+        return self.call("memory.retrieve", params)
 
     def answer(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.answer", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "session_id": "sessionId",
+                "budget_tokens": "budgetTokens",
+                "thinking_mode": "thinkingMode",
+                "branch_id": "branchId",
+            },
+            "answer",
+        )
+        return self.call("memory.answer", params)
 
     def search(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.search", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {"include_deleted": "includeDeleted", "branch_id": "branchId"},
+            "search",
+        )
+        return self.call("memory.search", params)
 
     def inspect(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.inspect", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "include_provenance": "includeProvenance",
+                "include_dependents": "includeDependents",
+                "include_raw": "includeRaw",
+            },
+            "inspect",
+        )
+        return self.call("memory.inspect", params)
 
     def forget(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.forget", kwargs)
+        params = _apply_snake_aliases(kwargs, {"dry_run": "dryRun"}, "forget")
+        return self.call("memory.forget", params)
 
     def feedback(
         self,
@@ -1006,10 +1386,20 @@ class Quipu:
         return self.call("memory.feedback", params)
 
     def core_get(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.core.get", kwargs)
+        params = _apply_snake_aliases(kwargs, {"block_key": "blockKey"}, "core_get")
+        return self.call("memory.core.get", params)
 
     def core_update(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.core.update", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "block_key": "blockKey",
+                "evidence_qids": "evidenceQids",
+                "managed_by": "managedBy",
+            },
+            "core_update",
+        )
+        return self.call("memory.core.update", params)
 
     def core_consolidate(
         self,
@@ -1031,19 +1421,35 @@ class Quipu:
         return self.call("memory.core.consolidate", params)
 
     def sleep_run(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.sleep.run", kwargs)
+        params = _apply_snake_aliases(kwargs, {"branch_id": "branchId"}, "sleep_run")
+        return self.call("memory.sleep.run", params)
 
     def preflight(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.preflight", kwargs)
+        params = _apply_snake_aliases(
+            kwargs,
+            {
+                "tool_name": "toolName",
+                "file_paths": "filePaths",
+                "state_tags": "stateTags",
+                "branch_id": "branchId",
+            },
+            "preflight",
+        )
+        return self.call("memory.preflight", params)
 
     def zoom(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.zoom", kwargs)
+        params = _apply_snake_aliases(kwargs, {"branch_id": "branchId"}, "zoom")
+        return self.call("memory.zoom", params)
 
     def branch_create(self, **kwargs: Any) -> Mapping[str, Any]:
-        return self.call("memory.branch.create", kwargs)
+        params = _apply_snake_aliases(kwargs, {"parent_branch_id": "parentBranchId"}, "branch_create")
+        return self.call("memory.branch.create", params)
 
-    def branch_list(self) -> Mapping[str, Any]:
-        return self.call("memory.branch.list", {})
+    def branch_list(self, *, status: Optional[str] = None) -> Mapping[str, Any]:
+        params: Dict[str, Any] = {}
+        if status is not None:
+            params["status"] = status
+        return self.call("memory.branch.list", params)
 
     def branch_diff(self, branch_id: str) -> Mapping[str, Any]:
         return self.call("memory.branch.diff", {"branchId": branch_id})
@@ -1052,11 +1458,66 @@ class Quipu:
         return self.call("memory.branch.merge", {"branchId": branch_id})
 
     def branch_abort(self, branch_id: str, **kwargs: Any) -> Mapping[str, Any]:
-        params: Dict[str, Any] = {"branchId": branch_id, **kwargs}
+        aliased = _apply_snake_aliases(
+            kwargs,
+            {
+                "distill_failure": "distillFailure",
+                "rejection_reason": "rejectionReason",
+                "wake_triggers": "wakeTriggers",
+                "evidence_text": "evidenceText",
+            },
+            "branch_abort",
+        )
+        params: Dict[str, Any] = {"branchId": branch_id, **aliased}
         return self.call("memory.branch.abort", params)
 
 
-def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[str] = None) -> list[str]:
+def build_local_command(
+    *,
+    binary: Optional[str] = None,
+    db_path: Optional[str] = None,
+    embedding_provider: Optional[str] = None,
+    embedding_model: Optional[str] = None,
+    embedding_url: Optional[str] = None,
+    embedding_api_key: Optional[str] = None,
+    vector_dimensions: Optional[int] = None,
+    reranker_url: Optional[str] = None,
+    reranker_model: Optional[str] = None,
+    reranker_api_key: Optional[str] = None,
+    encryption_key: Optional[str] = None,
+    llm_provider: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    llm_base_url: Optional[str] = None,
+    llm_api_key: Optional[str] = None,
+    cognition_mode: Optional[str] = None,
+    background: Optional[bool] = None,
+    consolidate: Optional[bool] = None,
+    read_only: bool = False,
+    launch_options: Optional[QuipuLaunchOptions] = None,
+) -> list[str]:
+    if launch_options is not None:
+        return build_local_command(
+            binary=launch_options.binary,
+            db_path=launch_options.db_path,
+            embedding_provider=launch_options.embedding_provider,
+            embedding_model=launch_options.embedding_model,
+            embedding_url=launch_options.embedding_url,
+            embedding_api_key=launch_options.embedding_api_key,
+            vector_dimensions=launch_options.vector_dimensions,
+            reranker_url=launch_options.reranker_url,
+            reranker_model=launch_options.reranker_model,
+            reranker_api_key=launch_options.reranker_api_key,
+            encryption_key=launch_options.encryption_key,
+            llm_provider=launch_options.llm_provider,
+            llm_model=launch_options.llm_model,
+            llm_base_url=launch_options.llm_base_url,
+            llm_api_key=launch_options.llm_api_key,
+            cognition_mode=launch_options.cognition_mode,
+            background=launch_options.background,
+            consolidate=launch_options.consolidate,
+            read_only=launch_options.read_only,
+        )
+
     resolved_binary = (
         (binary if binary and binary != "quipu" else None)
         or os.environ.get("QUIPU_CORE_BINARY")
@@ -1068,18 +1529,114 @@ def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[st
     resolved_db_path = db_path or os.environ.get("QUIPU_DB_PATH")
     if resolved_db_path:
         command.extend(["--db", resolved_db_path])
+    if encryption_key:
+        command.extend(["--encryption-key", encryption_key])
+    if embedding_provider:
+        command.extend(["--embedding-provider", embedding_provider])
+    if embedding_model:
+        command.extend(["--embedding-model", embedding_model])
+    if embedding_url:
+        command.extend(["--embedding-url", embedding_url])
+    if embedding_api_key:
+        command.extend(["--embedding-api-key", embedding_api_key])
+    if vector_dimensions is not None:
+        command.extend(["--vector-dimensions", str(vector_dimensions)])
+    if reranker_url:
+        command.extend(["--reranker-url", reranker_url])
+    if reranker_model:
+        command.extend(["--reranker-model", reranker_model])
+    if reranker_api_key:
+        command.extend(["--reranker-api-key", reranker_api_key])
+    if llm_provider:
+        command.extend(["--llm-provider", llm_provider])
+    if llm_model:
+        command.extend(["--llm-model", llm_model])
+    if llm_base_url:
+        command.extend(["--llm-base-url", llm_base_url])
+    if llm_api_key:
+        command.extend(["--llm-api-key", llm_api_key])
+    if cognition_mode:
+        normalized_cog = "llm-only" if cognition_mode == "llm_only" else cognition_mode
+        command.extend(["--cognition-mode", normalized_cog])
+    if background is not None:
+        command.extend(["--background", "on" if background else "off"])
+    if consolidate is not None:
+        command.extend(["--consolidate", "on" if consolidate else "off"])
     command.append("serve-stdio")
+    if read_only:
+        command.append("--read-only")
     return command
 
 
+def build_dashboard_command(
+    *,
+    binary: Optional[str] = None,
+    db_path: Optional[str] = None,
+    encryption_key: Optional[str] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = 7338,
+    open_browser: bool = False,
+    read_only: bool = True,
+) -> list[str]:
+    resolved_binary = (
+        (binary if binary and binary != "quipu" else None)
+        or os.environ.get("QUIPU_CORE_BINARY")
+        or os.environ.get("QUIPU_BIN")
+        or binary
+        or "quipu"
+    )
+    command = [resolved_binary]
+    resolved_db_path = db_path or os.environ.get("QUIPU_DB_PATH")
+    if resolved_db_path:
+        command.extend(["--db", resolved_db_path])
+    if encryption_key:
+        command.extend(["--encryption-key", encryption_key])
+    command.append("dashboard")
+    if read_only:
+        command.append("--read-only")
+    if host:
+        command.extend(["--host", host])
+    if port is not None:
+        command.extend(["--port", str(port)])
+    if open_browser:
+        command.append("--open")
+    return command
+
+
+def _default_local_command(*, binary: Optional[str] = None, db_path: Optional[str] = None) -> list[str]:
+    return build_local_command(binary=binary, db_path=db_path)
+
+
 __all__ = [
+    "AnswerOptions",
+    "BranchAbortParams",
+    "BranchCreateParams",
+    "CognitionMode",
+    "EmbeddingProvider",
+    "FeedbackCorrection",
+    "MessageInput",
+    "ObservationRecord",
+    "PreflightParams",
+    "QueryExpansionMode",
     "Quipu",
     "QuipuHttpTransport",
+    "QuipuLaunchOptions",
     "QuipuProtocolError",
     "QuipuRpcError",
+    "QuipuScope",
     "QuipuStdioTransport",
     "QuipuUnixSocketTransport",
+    "RetrieveOptions",
     "SUPPORTED_METHODS",
+    "SleepRunParams",
+    "SynapseEdgeState",
+    "ThinkingMode",
+    "TimeFilter",
+    "ToolCallRecord",
+    "VerifyParams",
+    "ZoomParams",
+    "build_dashboard_command",
+    "build_local_command",
     "resolve_socket_path",
     "validate_json_rpc_request",
     "validate_json_rpc_response",

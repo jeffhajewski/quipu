@@ -230,6 +230,14 @@ This spec assumes the current LatticeDB project provides:
 
 Implementation must verify these assumptions during the first milestone and pin a compatible LatticeDB version.
 
+Implemented today on **LatticeDB 0.24.0**:
+
+- Single-file `.lattice` database with native equality-filtered FTS and two-tier VSQ8 vector search pushdown (`lattice_fts_search_filtered_txn`, `lattice_vector_search_filtered_txn`).
+- Built-in zero-network local GGUF BERT embeddings (`--embedding-provider local`, default `bge-small` 384d) and local GGUF cross-encoder reranking (`--reranker-url local` or `local://<model>`).
+- XChaCha20-Poly1305 AEAD encrypted-at-rest vaults (`--encryption-key` / `QUIPU_ENCRYPTION_KEY`, `lattice_open_encrypted`).
+- Concurrent cross-process WAL snapshot readers (`quipu dashboard --read-only`) so Quipu Studio can inspect live graphs and `engineMetrics` (`lattice_database_metrics_json`) alongside an active writer with zero lock contention.
+- Native CSR Leiden community detection (`detectCommunities`) and Personalized PageRank for sleep-time synthesis and sub-5ms preflight checks.
+
 Where LatticeDB features are missing or unstable, Quipu must either:
 
 1. implement a safe workaround,
@@ -835,6 +843,11 @@ Similarity/linking:
 SIMILAR_TO
 DUPLICATE_OF
 RELATED_MEMORY
+SYNAPSE
+ILLUMINATES
+ANOMALY_OF
+EXEMPLIFIES
+SYNTHESIZES
 ```
 
 ### 7.7 Core node schemas
@@ -2169,6 +2182,33 @@ the contract is:
   same packet (invariant 2), and nothing said after `time.validAt` is
   compared or shown (invariant 3).
 
+#### 10.7.4 Implemented fourth: multi-wave sleep rumination & Leiden community synthesis
+
+`memory.sleep.run` (`quipu_sleep` in MCP, `sleepRun` / `sleep_run` in SDKs)
+orchestrates iterative multi-wave offline consolidation (`mode`: `auto`,
+`llm_only`, or `deterministic`; `waves`: `1..5`):
+
+- **Wave 1 (Job draining):** Materializes and drains pending `entity_resolve`,
+  `extract`, `consolidate`, `summary`, `pattern`, and scoped cognitive induction
+  (`Mechanism`, `Hypothesis`, `CausalRule`) jobs.
+- **Waves 2–3 (Contradictions, Playbooks, and Leiden communities):** Detects and
+  resolves `:Contradiction` tensions, compiles procedural `:Playbook` nodes from
+  validated operational fixes, and runs a topological CSR Leiden community pass
+  (`CALL algo.leiden`). Multi-session clusters (>= 3 distinct sessions) linked
+  across shared entities, provenance, or `SYNAPSE` edges are distilled into
+  evidence-grounded cross-session `:Fact` / `:Preference` insights tagged with
+  `synthesisMethod: "leiden_community"`, seeding pairwise `SYNAPSE` priors across
+  their supporting evidence QIDs.
+- **Wave 4 (Outcome calibration & homeostatic synaptic decay):** Calibrates
+  playbook/item reliability from execution outcomes and decays `SYNAPSE`
+  posteriors toward the `(1.0, 1.0)` prior (`gamma = 0.97`).
+
+Complementing `memory.sleep.run`, the runtime exposes `memory.preflight`
+(sub-5ms pre-action guardrail checks), `memory.zoom` (`depth: 1..3` provenance
+drill-down), `system.verify` (invariant & leak verification), and Copy-on-Write
+speculative branches (`memory.branch.create`, `list`, `diff`, `merge`, and
+`abort` with `distillFailure` falsified-hypothesis distillation).
+
 ### 10.8 Retrieval planner
 
 Retrieval is the core product behavior.
@@ -2199,10 +2239,14 @@ Pipeline:
 ```
 
 Implemented today: optional query decomposition before candidate generation
-(`options.queryExpansion`: `off` by default, `rules`, or `llm`). The original
-query and each sub-query run candidate generation separately, and the lists are
-fused by reciprocal rank (k = 60) with each query's top two candidates leading,
-before the raw-evidence policy, reranking and packing. The `llm` mode sends only
+(`options.queryExpansion`: `off` by default, `rules`, or `llm`), cognitive
+retrieval routing (`options.thinkingMode`: `auto`, `convergent`, `continuation`,
+or `expansive`), and session-linked retrieval logging (`sessionId` +
+`options.logRetrieval`). The original query and each sub-query run candidate
+generation separately, and the lists are fused by reciprocal rank (k = 60) with
+each query's top two candidates leading, before Bayesian `SYNAPSE` co-utility
+traversal, the raw-evidence policy, reranking (HTTP `/rerank` or built-in
+LatticeDB 0.24.0 `--reranker-url local`) and packing. The `llm` mode sends only
 the question text to the expansion provider and validates the reply; a failure
 falls back to the original query with the `query_expansion_failed` warning. See
 `docs/algorithms.md#query-expansion`.
@@ -2557,6 +2601,23 @@ alpha_positive = 0.10
 alpha_negative = 0.20
 monthly_decay = 0.95
 ```
+
+Implemented today: **Bayesian Co-Utility Synapses (`SYNAPSE` directed edges)**
+and implicit conversational follow-up attribution (`core/src/synapses.zig`).
+Each directed edge `A -> B` maintains a conjugate `Beta(alpha, beta)` posterior
+starting at `(1.0, 1.0)` and scored via its Lower Confidence Bound (`z = 0.85`),
+so cold-start priors and single-turn endogenous LLM self-citations yield
+strictly `0.0` weight (with query-cluster hash deduplication blocking echo
+chambers). When `memory.retrieve` or `memory.answer` logs a `Retrieval` node
+(`options.logRetrieval: true`, automatic in `quipu-mcp` when `sessionId` is
+supplied), the next `memory.remember` call in that scope/`sessionId` classifies
+the user's reaction (`adopted`, `selective_correction`,
+`missing_context_nudge`, or `neutral_topic_shift`) to apply excitatory
+(`+delta_alpha`) or inhibitory (`+delta_beta`) updates, or wire hindsight
+bridges to overlooked memories. `memory.feedback` updates posteriors explicitly,
+`memory.sleep.run` applies homeostatic decay (`gamma = 0.97`), and
+`memory.forget` purges any `SYNAPSE` edge incident to or evidenced by forgotten
+nodes.
 
 ---
 
@@ -3533,9 +3594,24 @@ Never retrieve another tenant/user scope without explicit authorization.
 
 ---
 
-## 16. MCP adapter
+## 16. MCP adapter & Live Session Tap
 
-The MCP adapter should expose Quipu to MCP-compatible hosts while keeping Quipu's canonical API internal.
+The MCP adapter (`mcp/src/server.mjs`) exposes all twenty public Quipu methods to
+MCP-compatible hosts (`quipu_health`, `quipu_verify`, `quipu_remember`,
+`quipu_retrieve`, `quipu_answer`, `quipu_search`, `quipu_inspect`,
+`quipu_forget`, `quipu_feedback`, `quipu_core_get`, `quipu_core_update`,
+`quipu_core_consolidate`, `quipu_sleep`, `quipu_preflight`, `quipu_zoom`,
+`quipu_branch_create`, `quipu_branch_list`, `quipu_branch_diff`,
+`quipu_branch_merge`, `quipu_branch_abort`), defaults `options.logRetrieval: true`
+on `quipu_retrieve` / `quipu_answer` whenever `sessionId` is provided, and
+forwards `QUIPU_EMBEDDING_PROVIDER=local`, `QUIPU_RERANKER_URL=local`, and
+`QUIPU_ENCRYPTION_KEY` to `quipu serve-stdio`.
+
+For zero-friction dogfooding of coding-agent transcripts (Claude Code, OpenCode,
+Codex, and OpenAI-style JSONL), `python3 -m quipu.tap` tails session logs using
+an atomic byte-offset cursor (`<db>.tap-cursor.json`), triggers periodic or idle
+`memory.sleep.run` passes, and pairs with `quipu --db <db> dashboard --read-only
+--port 7338` for concurrent zero-lock live graph inspection.
 
 Tools:
 

@@ -24,6 +24,7 @@ export type QuipuScope = {
 
 export type QuipuMethod =
   | "system.health"
+  | "system.verify"
   | "memory.remember"
   | "memory.retrieve"
   | "memory.answer"
@@ -62,25 +63,87 @@ export type JsonRpcResponse =
 
 export type QuipuTransport = (request: JsonRpcRequest) => Promise<JsonRpcResponse> | JsonRpcResponse;
 
+export type EmbeddingProvider =
+  | "hash"
+  | "local"
+  | "ollama"
+  | "openai"
+  | "openrouter"
+  | "openai-compatible"
+  | (string & {});
+
+export type CognitionMode = "auto" | "llm_only" | "llm-only" | "deterministic";
+
 export type QuipuLocalOptions = {
   command?: string[];
   binary?: string;
   dbPath?: string;
   socketPath?: string;
   timeoutMs?: number;
+  /** Embedding provider ("local" for LatticeDB 0.24.0 built-in GGUF, "hash", "ollama", "openai", "openrouter"). */
+  embeddingProvider?: EmbeddingProvider;
+  embeddingModel?: string;
+  embeddingUrl?: string;
+  embeddingApiKey?: string;
+  vectorDimensions?: number;
+  /** Reranker endpoint ("local" or "local://<model>" for LatticeDB 0.24.0 GGUF cross-encoder, or HTTP /rerank URL). */
+  rerankerUrl?: string;
+  rerankerModel?: string;
+  rerankerApiKey?: string;
+  /** XChaCha20-Poly1305 AEAD encrypted vault passphrase (--encryption-key / QUIPU_ENCRYPTION_KEY). */
+  encryptionKey?: string;
+  llmProvider?: string;
+  llmModel?: string;
+  llmBaseUrl?: string;
+  llmApiKey?: string;
+  cognitionMode?: CognitionMode;
+  background?: boolean;
+  consolidate?: boolean;
+  /** Open client in read-only mode (suppresses retrieval/audit writes and rejects mutating RPCs). */
+  readOnly?: boolean;
+};
+
+export type QuipuDashboardOptions = {
+  binary?: string;
+  dbPath?: string;
+  encryptionKey?: string;
+  host?: string;
+  port?: number;
+  open?: boolean;
+  readOnly?: boolean;
 };
 
 export type QuipuHttpOptions = {
   timeoutMs?: number;
   headers?: Record<string, string>;
+  readOnly?: boolean;
+};
+
+export type ToolCallRecord = {
+  toolName?: string;
+  name?: string;
+  inputJson?: string;
+  outputJson?: string;
+  status?: string;
+  errorText?: string;
+  createdAt?: string;
+  [key: string]: JsonValue | undefined;
+};
+
+export type ObservationRecord = {
+  content?: string;
+  text?: string;
+  type?: string;
+  createdAt?: string;
+  [key: string]: JsonValue | undefined;
 };
 
 export type RememberRequest = {
   sessionId?: string;
   scope?: QuipuScope;
   messages: Array<{ role: string; content: string; createdAt?: string }>;
-  toolCalls?: JsonValue[];
-  observations?: JsonValue[];
+  toolCalls?: Array<ToolCallRecord | JsonValue>;
+  observations?: Array<ObservationRecord | JsonValue>;
   metadata?: JsonObject;
   extract?: boolean;
   importanceHint?: number;
@@ -91,7 +154,7 @@ export type RememberRequest = {
 
 export type QueryExpansionMode = "off" | "rules" | "llm";
 
-export type ThinkingMode = "convergent" | "continuation" | "expansive";
+export type ThinkingMode = "auto" | "convergent" | "continuation" | "expansive";
 
 export type MemoryItemType =
   | "raw"
@@ -145,28 +208,136 @@ export type RetrieveOptions = {
   thinkingMode?: ThinkingMode;
 };
 
+export type TimeFilter = {
+  validAt?: string | null;
+  eventWindowStart?: string | null;
+  eventWindowEnd?: string | null;
+  eventStart?: string | null;
+  eventEnd?: string | null;
+};
+
 export type RetrieveRequest = {
   query: string;
+  sessionId?: string;
   task?: string;
   mode?: "fts" | "vector" | "hybrid" | "graph";
   scope?: QuipuScope;
   budgetTokens?: number;
   needs?: string[];
-  time?: {
-    validAt?: string | null;
-    eventWindowStart?: string | null;
-    eventWindowEnd?: string | null;
-  };
+  time?: TimeFilter;
+  thinkingMode?: ThinkingMode;
   options?: RetrieveOptions;
   branchId?: string;
 };
 
 export type AnswerOptions = RetrieveOptions & {
   readerReasoning?: boolean;
+  fallbackDeterministic?: boolean;
+  llmProvider?: string;
+  llmModel?: string;
+  llmUrl?: string;
 };
 
 export type AnswerRequest = Omit<RetrieveRequest, "options"> & {
   options?: AnswerOptions;
+};
+
+export type SynapseEdgeState = {
+  alpha: number;
+  beta: number;
+  excitatoryCount: number;
+  inhibitoryCount: number;
+  clusterHashes?: number[];
+  evidenceQids?: string[];
+  updatedAt?: string | null;
+};
+
+export type SleepRunParams = {
+  scope?: QuipuScope;
+  mode?: CognitionMode;
+  waves?: number;
+  owner?: string;
+  branchId?: string;
+};
+
+export type SleepRunResult = {
+  status: "completed" | string;
+  mode: string;
+  wavesRun: number;
+  drains: {
+    extractions: number;
+    entities: number;
+    consolidations: number;
+    summaries: number;
+    patterns: number;
+    cognitionScopes: number;
+  };
+  rumination: {
+    contradictionsOpened: number;
+    contradictionsResolved: number;
+    playbooksCompiled: number;
+    playbooksUpdated: number;
+    crossEpisodeLinksWritten: number;
+    outcomesCalibrated: number;
+    mechanismsWritten: number;
+    hypothesesWritten: number;
+    rulesWritten: number;
+  };
+  highlights: Array<{ qid: string; label: string; text: string }>;
+};
+
+export type PreflightParams = {
+  scope?: QuipuScope;
+  intent?: string;
+  toolName?: string;
+  command?: string;
+  filePaths?: string[];
+  stateTags?: string[];
+  limit?: number;
+  branchId?: string;
+};
+
+export type ZoomParams = {
+  qid: string;
+  depth?: number;
+  limit?: number;
+  branchId?: string;
+};
+
+export type BranchCreateParams = {
+  name?: string;
+  note?: string;
+  parentBranchId?: string | null;
+};
+
+export type BranchListParams = {
+  status?: "active" | "merged" | "aborted";
+};
+
+export type BranchAbortParams = {
+  branchId: string;
+  distillFailure?: boolean;
+  scope?: QuipuScope;
+  hypothesis?: string;
+  rejectionReason?: string;
+  wakeTriggers?: string[];
+  evidenceText?: string;
+};
+
+export type VerifyParams = {
+  leaks?: boolean;
+};
+
+export type VerifyResult = {
+  status: "ok" | "failed";
+  checks: string[];
+  issueCount: number;
+  issues: Array<{
+    code: string;
+    message: string;
+    qid?: string | null;
+    relatedQid?: string | null;
+  }>;
 };
 
 export type FeedbackCorrection = {
@@ -229,6 +400,7 @@ const ERROR_CODES = new Set([
 
 export const SUPPORTED_METHODS: QuipuMethod[] = [
   "system.health",
+  "system.verify",
   "memory.remember",
   "memory.retrieve",
   "memory.answer",
@@ -328,7 +500,7 @@ function validateRerankCandidates(options: Record<string, unknown>): void {
 }
 
 const QUERY_EXPANSION_MODES = new Set(["off", "rules", "llm"]);
-const THINKING_MODES = new Set(["convergent", "continuation", "expansive"]);
+const THINKING_MODES = new Set(["auto", "convergent", "continuation", "expansive"]);
 
 function validateQueryExpansion(options: Record<string, unknown>): void {
   if (!("queryExpansion" in options)) return;
@@ -337,10 +509,10 @@ function validateQueryExpansion(options: Record<string, unknown>): void {
   }
 }
 
-function validateThinkingMode(options: Record<string, unknown>): void {
+function validateThinkingMode(options: Record<string, unknown>, label = "options.thinkingMode"): void {
   if (!("thinkingMode" in options)) return;
   if (typeof options.thinkingMode !== "string" || !THINKING_MODES.has(options.thinkingMode)) {
-    throw new QuipuProtocolError("options.thinkingMode must be convergent, continuation, or expansive");
+    throw new QuipuProtocolError(`${label} must be auto, convergent, continuation, or expansive`);
   }
 }
 
@@ -373,6 +545,11 @@ function validateSystemHealth(params: Record<string, unknown>): void {
   if (Object.keys(params).length !== 0) {
     throw new QuipuProtocolError("system.health params must be empty");
   }
+}
+
+function validateSystemVerify(params: Record<string, unknown>): void {
+  rejectExtra(params, new Set(["leaks"]), "system.verify params");
+  optionalBoolean(params, "leaks", "system.verify params");
 }
 
 function validateRemember(params: Record<string, unknown>): void {
@@ -434,10 +611,28 @@ function validateRemember(params: Record<string, unknown>): void {
 }
 
 function validateRetrieve(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"]), "memory.retrieve params");
+  rejectExtra(
+    params,
+    new Set([
+      "query",
+      "sessionId",
+      "task",
+      "mode",
+      "scope",
+      "budgetTokens",
+      "needs",
+      "time",
+      "thinkingMode",
+      "options",
+      "branchId",
+    ]),
+    "memory.retrieve params",
+  );
   optionalString(params, "branchId", "memory.retrieve params");
+  optionalString(params, "sessionId", "memory.retrieve params");
   requireNonEmptyString(params.query, "query");
   optionalString(params, "task", "memory.retrieve params");
+  validateThinkingMode(params, "thinkingMode");
   if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
     throw new QuipuProtocolError("mode is invalid");
   }
@@ -455,10 +650,16 @@ function validateRetrieve(params: Record<string, unknown>): void {
   }
   if ("time" in params) {
     assertObject(params.time, "time");
-    rejectExtra(params.time, new Set(["validAt", "eventWindowStart", "eventWindowEnd"]), "time");
+    rejectExtra(
+      params.time,
+      new Set(["validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"]),
+      "time",
+    );
     optionalString(params.time, "validAt", "time");
     optionalString(params.time, "eventWindowStart", "time");
     optionalString(params.time, "eventWindowEnd", "time");
+    optionalString(params.time, "eventStart", "time");
+    optionalString(params.time, "eventEnd", "time");
   }
   if ("options" in params) {
     assertObject(params.options, "options");
@@ -506,10 +707,28 @@ function validateRetrieve(params: Record<string, unknown>): void {
 }
 
 function validateAnswer(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set(["query", "task", "mode", "scope", "budgetTokens", "needs", "time", "options", "branchId"]), "memory.answer params");
+  rejectExtra(
+    params,
+    new Set([
+      "query",
+      "sessionId",
+      "task",
+      "mode",
+      "scope",
+      "budgetTokens",
+      "needs",
+      "time",
+      "thinkingMode",
+      "options",
+      "branchId",
+    ]),
+    "memory.answer params",
+  );
   optionalString(params, "branchId", "memory.answer params");
+  optionalString(params, "sessionId", "memory.answer params");
   requireNonEmptyString(params.query, "query");
   optionalString(params, "task", "memory.answer params");
+  validateThinkingMode(params, "thinkingMode");
   if ("mode" in params && !["fts", "vector", "hybrid", "graph"].includes(String(params.mode))) {
     throw new QuipuProtocolError("mode is invalid");
   }
@@ -527,10 +746,16 @@ function validateAnswer(params: Record<string, unknown>): void {
   }
   if ("time" in params) {
     assertObject(params.time, "time");
-    rejectExtra(params.time, new Set(["validAt", "eventWindowStart", "eventWindowEnd"]), "time");
+    rejectExtra(
+      params.time,
+      new Set(["validAt", "eventWindowStart", "eventWindowEnd", "eventStart", "eventEnd"]),
+      "time",
+    );
     optionalString(params.time, "validAt", "time");
     optionalString(params.time, "eventWindowStart", "time");
     optionalString(params.time, "eventWindowEnd", "time");
+    optionalString(params.time, "eventStart", "time");
+    optionalString(params.time, "eventEnd", "time");
   }
   if ("options" in params) {
     assertObject(params.options, "options");
@@ -547,6 +772,10 @@ function validateAnswer(params: Record<string, unknown>): void {
         "rerank",
         "rerankCandidates",
         "readerReasoning",
+        "fallbackDeterministic",
+        "llmProvider",
+        "llmModel",
+        "llmUrl",
         "temporalHints",
         "factKeys",
         "facts",
@@ -564,11 +793,15 @@ function validateAnswer(params: Record<string, unknown>): void {
       "abstainIfWeak",
       "rerank",
       "readerReasoning",
+      "fallbackDeterministic",
       "temporalHints",
       "factKeys",
       "facts",
     ]) {
       optionalBoolean(params.options, key, "options");
+    }
+    for (const key of ["llmProvider", "llmModel", "llmUrl"]) {
+      optionalString(params.options, key, "options");
     }
     if ("format" in params.options && !["prompt", "json"].includes(String(params.options.format))) {
       throw new QuipuProtocolError("options.format is invalid");
@@ -746,7 +979,10 @@ function validateBranchCreate(params: Record<string, unknown>): void {
 }
 
 function validateBranchList(params: Record<string, unknown>): void {
-  rejectExtra(params, new Set([]), "memory.branch.list params");
+  rejectExtra(params, new Set(["status"]), "memory.branch.list params");
+  if ("status" in params && !["active", "merged", "aborted"].includes(String(params.status))) {
+    throw new QuipuProtocolError("status must be active, merged, or aborted");
+  }
 }
 
 function validateBranchRef(params: Record<string, unknown>): void {
@@ -776,6 +1012,7 @@ function validateBranchAbort(params: Record<string, unknown>): void {
 
 const VALIDATORS: Record<QuipuMethod, (params: Record<string, unknown>) => void> = {
   "system.health": validateSystemHealth,
+  "system.verify": validateSystemVerify,
   "memory.remember": validateRemember,
   "memory.retrieve": validateRetrieve,
   "memory.answer": validateAnswer,
@@ -861,13 +1098,107 @@ function compactRecord(params: Record<string, unknown>): Record<string, unknown>
   return out;
 }
 
-function defaultLocalCommand(options: QuipuLocalOptions = {}): string[] {
+export function buildLocalCommand(options: QuipuLocalOptions = {}): string[] {
   const binary = options.binary ?? process.env.QUIPU_CORE_BINARY ?? process.env.QUIPU_BIN ?? "quipu";
   const command = [binary];
   const dbPath = options.dbPath ?? process.env.QUIPU_DB_PATH;
   if (dbPath) command.push("--db", dbPath);
+  if (options.encryptionKey) command.push("--encryption-key", options.encryptionKey);
+  if (options.embeddingProvider) command.push("--embedding-provider", options.embeddingProvider);
+  if (options.embeddingModel) command.push("--embedding-model", options.embeddingModel);
+  if (options.embeddingUrl) command.push("--embedding-url", options.embeddingUrl);
+  if (options.embeddingApiKey) command.push("--embedding-api-key", options.embeddingApiKey);
+  if (options.vectorDimensions !== undefined) {
+    command.push("--vector-dimensions", String(options.vectorDimensions));
+  }
+  if (options.rerankerUrl) command.push("--reranker-url", options.rerankerUrl);
+  if (options.rerankerModel) command.push("--reranker-model", options.rerankerModel);
+  if (options.rerankerApiKey) command.push("--reranker-api-key", options.rerankerApiKey);
+  if (options.llmProvider) command.push("--llm-provider", options.llmProvider);
+  if (options.llmModel) command.push("--llm-model", options.llmModel);
+  if (options.llmBaseUrl) command.push("--llm-base-url", options.llmBaseUrl);
+  if (options.llmApiKey) command.push("--llm-api-key", options.llmApiKey);
+  if (options.cognitionMode) {
+    command.push("--cognition-mode", options.cognitionMode === "llm_only" ? "llm-only" : options.cognitionMode);
+  }
+  if (options.background !== undefined) command.push("--background", options.background ? "on" : "off");
+  if (options.consolidate !== undefined) command.push("--consolidate", options.consolidate ? "on" : "off");
   command.push("serve-stdio");
+  if (options.readOnly) command.push("--read-only");
   return command;
+}
+
+export function buildDashboardCommand(options: QuipuDashboardOptions = {}): string[] {
+  const binary = options.binary ?? process.env.QUIPU_CORE_BINARY ?? process.env.QUIPU_BIN ?? "quipu";
+  const command = [binary];
+  const dbPath = options.dbPath ?? process.env.QUIPU_DB_PATH;
+  if (dbPath) command.push("--db", dbPath);
+  if (options.encryptionKey) command.push("--encryption-key", options.encryptionKey);
+  command.push("dashboard");
+  if (options.readOnly) command.push("--read-only");
+  if (options.host) command.push("--host", options.host);
+  if (options.port !== undefined) command.push("--port", String(options.port));
+  if (options.open) command.push("--open");
+  return command;
+}
+
+function defaultLocalCommand(options: QuipuLocalOptions = {}): string[] {
+  return buildLocalCommand(options);
+}
+
+const READ_ONLY_MUTATING_METHODS = new Set<QuipuMethod>([
+  "memory.remember",
+  "memory.feedback",
+  "memory.core.update",
+  "memory.core.consolidate",
+  "memory.sleep.run",
+  "memory.branch.create",
+  "memory.branch.merge",
+  "memory.branch.abort",
+]);
+
+function normalizeRetrievalWireParams(
+  rawParams: Record<string, unknown>,
+  readOnly: boolean,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = compactRecord(rawParams);
+  let optionsObj: Record<string, unknown> | undefined =
+    params.options && typeof params.options === "object" && !Array.isArray(params.options)
+      ? compactRecord(params.options as Record<string, unknown>)
+      : undefined;
+
+  if (typeof params.thinkingMode === "string") {
+    optionsObj = { ...(optionsObj ?? {}) };
+    if (optionsObj.thinkingMode === undefined) {
+      optionsObj.thinkingMode = params.thinkingMode;
+    }
+    delete params.thinkingMode;
+  }
+
+  if (readOnly) {
+    optionsObj = { ...(optionsObj ?? {}) };
+    if (optionsObj.logRetrieval === undefined) optionsObj.logRetrieval = false;
+    if (optionsObj.logAudit === undefined) optionsObj.logAudit = false;
+  }
+
+  if (optionsObj !== undefined) {
+    params.options = optionsObj;
+  }
+
+  if (params.time && typeof params.time === "object" && !Array.isArray(params.time)) {
+    const timeObj = compactRecord(params.time as Record<string, unknown>);
+    if ("eventStart" in timeObj) {
+      if (timeObj.eventWindowStart === undefined) timeObj.eventWindowStart = timeObj.eventStart;
+      delete timeObj.eventStart;
+    }
+    if ("eventEnd" in timeObj) {
+      if (timeObj.eventWindowEnd === undefined) timeObj.eventWindowEnd = timeObj.eventEnd;
+      delete timeObj.eventEnd;
+    }
+    params.time = timeObj;
+  }
+
+  return params;
 }
 
 type PendingCall = {
@@ -1174,9 +1505,15 @@ export class QuipuStdioTransport {
 export class Quipu {
   private transport?: QuipuTransport;
   private closeTransport?: () => void;
+  private readonly readOnly: boolean;
   private nextId = 1;
 
-  constructor(transport?: QuipuTransport, closeTransport?: () => void) {
+  constructor(
+    transport?: QuipuTransport,
+    closeTransport?: () => void,
+    options: { readOnly?: boolean } = {},
+  ) {
+    this.readOnly = Boolean(options.readOnly);
     if (transport) {
       this.transport = transport;
       this.closeTransport = closeTransport;
@@ -1191,27 +1528,42 @@ export class Quipu {
 
   static async local(options?: string[] | QuipuLocalOptions): Promise<Quipu> {
     if (Array.isArray(options)) return Quipu.stdio(options);
-    if (options?.command) return Quipu.stdio(options.command, { timeoutMs: options.timeoutMs });
+    if (options?.command) {
+      return Quipu.stdio(options.command, {
+        timeoutMs: options.timeoutMs,
+        readOnly: options.readOnly,
+      });
+    }
     const transport = new QuipuStdioTransport(defaultLocalCommand(options), {
       timeoutMs: options?.timeoutMs,
       socketPath: resolveSocketPath({ dbPath: options?.dbPath, socketPath: options?.socketPath }),
     });
-    return new Quipu((request) => transport.call(request), () => transport.close());
+    return new Quipu(
+      (request) => transport.call(request),
+      () => transport.close(),
+      { readOnly: options?.readOnly },
+    );
   }
 
-  static stdio(command: string[], options: { timeoutMs?: number } = {}): Quipu {
+  static stdio(command: string[], options: { timeoutMs?: number; readOnly?: boolean } = {}): Quipu {
     const transport = new QuipuStdioTransport(command, options);
-    return new Quipu((request) => transport.call(request), () => transport.close());
+    return new Quipu((request) => transport.call(request), () => transport.close(), {
+      readOnly: options.readOnly,
+    });
   }
 
-  static unix(socketPath: string, options: { timeoutMs?: number } = {}): Quipu {
+  static unix(socketPath: string, options: { timeoutMs?: number; readOnly?: boolean } = {}): Quipu {
     const transport = new QuipuUnixSocketTransport(socketPath, options);
-    return new Quipu((request) => transport.call(request), () => transport.close());
+    return new Quipu((request) => transport.call(request), () => transport.close(), {
+      readOnly: options.readOnly,
+    });
   }
 
   static http(url: string, options: QuipuHttpOptions = {}): Quipu {
     const transport = new QuipuHttpTransport(url, options);
-    return new Quipu((request) => transport.call(request), () => transport.close());
+    return new Quipu((request) => transport.call(request), () => transport.close(), {
+      readOnly: options.readOnly,
+    });
   }
 
   close(): void {
@@ -1220,6 +1572,16 @@ export class Quipu {
 
   async call<T extends JsonObject = JsonObject>(method: QuipuMethod, params: Record<string, unknown> = {}): Promise<T> {
     validateRpcParams(method, params);
+    if (this.readOnly) {
+      const isNonDryForget = method === "memory.forget" && params.dryRun !== true;
+      if (READ_ONLY_MUTATING_METHODS.has(method) || isNonDryForget) {
+        throw new QuipuProtocolError(`Cannot call mutating method ${method} on a read-only Quipu client`);
+      }
+    }
+    const wireParams =
+      method === "memory.retrieve" || method === "memory.answer"
+        ? normalizeRetrievalWireParams(params, this.readOnly)
+        : params;
     if (!this.transport) {
       throw new Error("Quipu transport is not configured");
     }
@@ -1227,7 +1589,7 @@ export class Quipu {
       jsonrpc: "2.0",
       id: `ts_${this.nextId}`,
       method,
-      params: jsonParams(params),
+      params: jsonParams(wireParams),
     };
     this.nextId += 1;
     const response = await this.transport(request);
@@ -1242,16 +1604,20 @@ export class Quipu {
     return this.call("system.health", {});
   }
 
+  verify(params: VerifyParams = {}): Promise<VerifyResult> {
+    return this.call<VerifyResult>("system.verify", compactRecord(params as Record<string, unknown>));
+  }
+
   remember(request: RememberRequest): Promise<JsonObject> {
-    return this.call("memory.remember", request as Record<string, unknown>);
+    return this.call("memory.remember", compactRecord(request as Record<string, unknown>));
   }
 
   retrieve(request: RetrieveRequest): Promise<JsonObject> {
-    return this.call("memory.retrieve", request as Record<string, unknown>);
+    return this.call("memory.retrieve", compactRecord(request as Record<string, unknown>));
   }
 
   answer(request: AnswerRequest): Promise<JsonObject> {
-    return this.call("memory.answer", request as Record<string, unknown>);
+    return this.call("memory.answer", compactRecord(request as Record<string, unknown>));
   }
 
   search(request: Record<string, unknown>): Promise<JsonObject> {
@@ -1282,24 +1648,24 @@ export class Quipu {
     return this.call<CoreConsolidateResult>("memory.core.consolidate", compactRecord(params as Record<string, unknown>));
   }
 
-  sleepRun(params: Record<string, unknown> = {}): Promise<JsonObject> {
-    return this.call("memory.sleep.run", compactRecord(params));
+  sleepRun(params: SleepRunParams = {}): Promise<SleepRunResult> {
+    return this.call<SleepRunResult>("memory.sleep.run", compactRecord(params as Record<string, unknown>));
   }
 
-  preflight(params: Record<string, unknown>): Promise<JsonObject> {
-    return this.call("memory.preflight", compactRecord(params));
+  preflight(params: PreflightParams): Promise<JsonObject> {
+    return this.call("memory.preflight", compactRecord(params as Record<string, unknown>));
   }
 
-  zoom(params: { qid: string; depth?: number; limit?: number; branchId?: string }): Promise<JsonObject> {
+  zoom(params: ZoomParams): Promise<JsonObject> {
     return this.call("memory.zoom", compactRecord(params as Record<string, unknown>));
   }
 
-  branchCreate(params: { name?: string; note?: string; parentBranchId?: string | null } = {}): Promise<JsonObject> {
+  branchCreate(params: BranchCreateParams = {}): Promise<JsonObject> {
     return this.call("memory.branch.create", compactRecord(params as Record<string, unknown>));
   }
 
-  branchList(): Promise<JsonObject> {
-    return this.call("memory.branch.list", {});
+  branchList(params: BranchListParams = {}): Promise<JsonObject> {
+    return this.call("memory.branch.list", compactRecord(params as Record<string, unknown>));
   }
 
   branchDiff(branchId: string): Promise<JsonObject> {
@@ -1310,15 +1676,7 @@ export class Quipu {
     return this.call("memory.branch.merge", { branchId });
   }
 
-  branchAbort(params: {
-    branchId: string;
-    distillFailure?: boolean;
-    scope?: QuipuScope;
-    hypothesis?: string;
-    rejectionReason?: string;
-    wakeTriggers?: string[];
-    evidenceText?: string;
-  }): Promise<JsonObject> {
+  branchAbort(params: BranchAbortParams): Promise<JsonObject> {
     return this.call("memory.branch.abort", compactRecord(params as Record<string, unknown>));
   }
 }

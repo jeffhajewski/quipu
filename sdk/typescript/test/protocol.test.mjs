@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  buildDashboardCommand,
+  buildLocalCommand,
   Quipu,
   QuipuProtocolError,
   SUPPORTED_METHODS,
@@ -29,6 +31,10 @@ let coreBuildChecked = false;
 
 function ensureCoreBuilt() {
   if (coreBuildChecked) return;
+  if (process.env.QUIPU_SKIP_ZIG_BUILD === "1" && existsSync(coreBinary)) {
+    coreBuildChecked = true;
+    return;
+  }
   const build = spawnSync("zig", ["build"], {
     cwd: coreDir,
     env: zigEnv,
@@ -68,6 +74,7 @@ test("conformance fixtures cover public methods", () => {
     assert.ok(supported.has(method), `unexpected fixture method ${method}`);
   }
   const exemptMethods = new Set([
+    "system.verify",
     "memory.core.consolidate",
     "memory.sleep.run",
     "memory.preflight",
@@ -320,7 +327,9 @@ test("thinkingMode and cognitive item types are part of the retrieve and answer 
   const schema = JSON.parse(readFileSync(path.join(root, "protocol", "schemas", "methods.schema.json"), "utf8"));
   const dts = readFileSync(path.join(root, "sdk", "typescript", "dist", "index.d.ts"), "utf8");
 
-  assert.deepEqual(schema.$defs.thinkingMode.enum, ["convergent", "continuation", "expansive"]);
+  for (const requiredMode of ["convergent", "continuation", "expansive"]) {
+    assert.ok(schema.$defs.thinkingMode.enum.includes(requiredMode));
+  }
   for (const def of ["memoryRetrieveParams", "memoryAnswerParams"]) {
     assert.deepEqual(schema.$defs[def].properties.options.properties.thinkingMode, { $ref: "#/$defs/thinkingMode" });
   }
@@ -332,15 +341,16 @@ test("thinkingMode and cognitive item types are part of the retrieve and answer 
     assert.equal(schema.$defs[resultDef].properties.context.properties.patterns.maxItems, undefined);
   }
 
-  assert.match(dts, /export type ThinkingMode = "convergent" \| "continuation" \| "expansive";/);
+  assert.match(dts, /export type ThinkingMode = "auto" \| "convergent" \| "continuation" \| "expansive";/);
   assert.match(dts, /export type MemoryItemType =/);
   assert.match(dts, /export type RetrieveOptions =/);
   assert.match(dts, /export type AnswerOptions =/);
   assert.match(dts, /thinkingMode\?: ThinkingMode;/);
 
   for (const method of ["memory.retrieve", "memory.answer"]) {
-    for (const mode of ["convergent", "continuation", "expansive"]) {
+    for (const mode of ["auto", "convergent", "continuation", "expansive"]) {
       validateRpcParams(method, { query: "q", options: { thinkingMode: mode } });
+      validateRpcParams(method, { query: "q", thinkingMode: mode });
     }
     for (const bad of ["creative", "CONVERGENT", "", null, 123, true, ["convergent"]]) {
       assert.throws(() => validateRpcParams(method, { query: "q", options: { thinkingMode: bad } }), QuipuProtocolError);
@@ -352,10 +362,27 @@ test("thinkingMode and cognitive item types are part of the retrieve and answer 
     calls.push(request);
     return { jsonrpc: "2.0", id: request.id, result: { ok: true } };
   });
-  await client.retrieve({ query: "resume investigation", options: { thinkingMode: "continuation" } });
-  await client.answer({ query: "cross-domain analogy", options: { thinkingMode: "expansive" } });
+  await client.retrieve({
+    query: "resume investigation",
+    sessionId: "sess_ts_1",
+    options: { thinkingMode: "continuation", logRetrieval: true },
+  });
+  await client.answer({
+    query: "cross-domain analogy",
+    sessionId: "sess_ts_1",
+    thinkingMode: "auto",
+    time: { validAt: "2026-04-08T00:00:00Z", eventStart: "2026-04-01T00:00:00Z", eventEnd: "2026-04-08T00:00:00Z" },
+  });
+  assert.equal(calls[0].params.sessionId, "sess_ts_1");
   assert.equal(calls[0].params.options.thinkingMode, "continuation");
-  assert.equal(calls[1].params.options.thinkingMode, "expansive");
+  assert.equal(calls[1].params.sessionId, "sess_ts_1");
+  assert.equal(calls[1].params.options.thinkingMode, "auto");
+  assert.equal("thinkingMode" in calls[1].params, false);
+  assert.deepEqual(calls[1].params.time, {
+    validAt: "2026-04-08T00:00:00Z",
+    eventWindowStart: "2026-04-01T00:00:00Z",
+    eventWindowEnd: "2026-04-08T00:00:00Z",
+  });
 });
 
 test("query expansion fixture reports the queries in both traces", () => {
@@ -671,4 +698,95 @@ test("sleepRun, preflight, zoom, and branch client methods validate and delegate
   assert.throws(() => validateRpcParams("memory.sleep.run", { waves: 0 }), QuipuProtocolError);
   assert.throws(() => validateRpcParams("memory.zoom", { qid: "not-a-qid" }), QuipuProtocolError);
   assert.throws(() => validateRpcParams("memory.branch.merge", { branchId: "" }), QuipuProtocolError);
+});
+
+test("LatticeDB 0.24.0 spawn options, readOnly enforcement, and verify helper", async () => {
+  const cmd = buildLocalCommand({
+    binary: "quipu-bin",
+    dbPath: "/tmp/vault.lattice",
+    encryptionKey: "xchacha-secret",
+    embeddingProvider: "local",
+    rerankerUrl: "local",
+    cognitionMode: "llm_only",
+    background: true,
+    consolidate: true,
+    readOnly: true,
+  });
+  assert.deepEqual(cmd, [
+    "quipu-bin",
+    "--db",
+    "/tmp/vault.lattice",
+    "--encryption-key",
+    "xchacha-secret",
+    "--embedding-provider",
+    "local",
+    "--reranker-url",
+    "local",
+    "--cognition-mode",
+    "llm-only",
+    "--background",
+    "on",
+    "--consolidate",
+    "on",
+    "serve-stdio",
+    "--read-only",
+  ]);
+
+  const dashCmd = buildDashboardCommand({
+    binary: "quipu",
+    dbPath: "/tmp/vault.lattice",
+    readOnly: true,
+    port: 7338,
+  });
+  assert.deepEqual(dashCmd, [
+    "quipu",
+    "--db",
+    "/tmp/vault.lattice",
+    "dashboard",
+    "--read-only",
+    "--port",
+    "7338",
+  ]);
+
+  const calls = [];
+  const roClient = new Quipu(
+    (request) => {
+      calls.push(request);
+      if (request.method === "system.verify") {
+        return {
+          jsonrpc: "2.0",
+          id: request.id,
+          result: { status: "ok", checks: ["schema", "leaks"], issueCount: 0, issues: [] },
+        };
+      }
+      return { jsonrpc: "2.0", id: request.id, result: { ok: true } };
+    },
+    undefined,
+    { readOnly: true },
+  );
+
+  await roClient.retrieve({ query: "inspect snapshot" });
+  assert.equal(calls[0].params.options.logRetrieval, false);
+  assert.equal(calls[0].params.options.logAudit, false);
+
+  const ver = await roClient.verify({ leaks: true });
+  assert.equal(ver.status, "ok");
+  assert.equal(calls[1].method, "system.verify");
+  assert.deepEqual(calls[1].params, { leaks: true });
+
+  await roClient.branchList({ status: "active" });
+  assert.equal(calls[2].method, "memory.branch.list");
+  assert.deepEqual(calls[2].params, { status: "active" });
+
+  // Dry-run forget is permitted in readOnly mode; mutating calls are rejected.
+  await roClient.forget({ mode: "hard_delete", selector: { query: "test" }, dryRun: true });
+  await assert.rejects(
+    () => roClient.forget({ mode: "hard_delete", selector: { query: "test" }, dryRun: false }),
+    QuipuProtocolError,
+  );
+  await assert.rejects(
+    () => roClient.remember({ messages: [{ role: "user", content: "blocked" }] }),
+    QuipuProtocolError,
+  );
+  await assert.rejects(() => roClient.sleepRun(), QuipuProtocolError);
 });

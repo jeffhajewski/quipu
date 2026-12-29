@@ -4,25 +4,33 @@ See [../SPEC.md](../SPEC.md) for the full design. This file tracks implemented p
 
 ## Methods
 
-The daemon dispatches sixteen JSON-RPC methods (`Runtime.dispatch`). Eleven are
-the public surface: they have a schema in
-[`protocol/schemas/methods.schema.json`](../protocol/schemas/methods.schema.json),
-and the SDKs and the MCP adapter wrap them. Five are operational: the CLI and
-the eval harness call them, they have no schema, and no SDK wraps them.
+The daemon dispatches twenty public JSON-RPC methods (`Runtime.dispatch`)
+wrapped by the TypeScript SDK (`@quipu/memory`), Python SDK (`quipu-memory`),
+and MCP server (`quipu-mcp`), alongside six operational job-runner methods and
+internal Quipu Studio dashboard endpoints.
 
 | Method | Does | Described in |
 | --- | --- | --- |
-| `system.health` | reports the backend, its capabilities and which workers can run | [how-it-works.md](how-it-works.md#orientation) |
-| `memory.remember` | stores and indexes messages, queues the background jobs | [how-it-works.md](how-it-works.md#memoryremember-synchronous) |
-| `memory.retrieve` | builds a context for a question | [Retrieval V0](#retrieval-v0) |
-| `memory.answer` | builds the same context and has a reader answer from it | [providers.md](providers.md#memoryanswer-reader), [algorithms.md](algorithms.md#answering) |
-| `memory.search` | ranked search over raw and derived memory | [Search V0](#search-v0) |
-| `memory.inspect` | one node with its evidence and audit events | [Inspection V0](#inspection-v0) |
-| `memory.forget` | tombstones nodes and everything derived from them | [Forgetting V0](#forgetting-v0) |
-| `memory.feedback` | records a rating for a retrieval id | [data-model.md](data-model.md#deterministic-derived-memory) (`Feedback`) |
-| `memory.core.get` | reads the core blocks of a scope | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
-| `memory.core.update` | writes or replaces a core block | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
-| `memory.core.consolidate` | compiles a core block from a scope's memories | [Core Consolidation](#core-consolidation) |
+| `system.health` | reports the backend, LatticeDB version, capabilities, and worker states | [how-it-works.md](how-it-works.md#orientation) |
+| `system.verify` | verifies schema, provenance, temporal slots, forgetting tombstones, streams, and leaks | [architecture.md](architecture.md#cli-and-schema) |
+| `memory.remember` | stores and indexes messages, `toolCalls`, and `observations`; attributes conversational follow-up rewards | [how-it-works.md](how-it-works.md#memoryremember-synchronous), [Bayesian Synaptic Plasticity](#bayesian-synaptic-plasticity) |
+| `memory.retrieve` | builds a scoped, budget-packed context packet and prompt | [Retrieval V0](#retrieval-v0) |
+| `memory.answer` | builds the same context and has a reader synthesize a grounded answer | [providers.md](providers.md#memoryanswer-reader), [algorithms.md](algorithms.md#answering) |
+| `memory.search` | ranked lexical, vector, hybrid, or graph search over raw and derived memory | [Search V0](#search-v0) |
+| `memory.inspect` | inspects one node with its provenance, dependents, and audit events | [Inspection V0](#inspection-v0) |
+| `memory.forget` | dry-runs or tombstones nodes, derived dependents, and incident `SYNAPSE` edges | [Forgetting V0](#forgetting-v0) |
+| `memory.feedback` | records retrieval ratings/corrections and updates node utility + pairwise `SYNAPSE` posteriors | [Bayesian Synaptic Plasticity](#bayesian-synaptic-plasticity) |
+| `memory.core.get` | reads the core memory blocks of a scope | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
+| `memory.core.update` | writes, appends, or replaces a core memory block | [data-model.md](data-model.md#deterministic-derived-memory) (`Core`) |
+| `memory.core.consolidate` | deterministically compiles a core block from a scope's live memories | [Core Consolidation](#core-consolidation) |
+| `memory.sleep.run` | runs multi-wave sleep-time rumination, contradiction resolution, playbook compilation, Leiden community synthesis, and synaptic decay | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.preflight` | sub-5ms pre-action guardrail check returning landmines, dead-ends, playbooks, wakeups, and contradictions | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.zoom` | multi-resolution provenance drill-down (`depth: 1..3`) from abstract memories to raw evidence | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.branch.create` | creates an instant Copy-on-Write speculative memory branch | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.branch.list` | lists speculative branches (optionally filtered by `status`: `active`, `merged`, `aborted`) | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.branch.diff` | inspects node and edge deltas between a speculative branch and `main` | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.branch.merge` | atomically merges a speculative branch into `main` with slot conflict reconciliation | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
+| `memory.branch.abort` | discards a speculative branch, optionally distilling a falsified `Hypothesis` onto `main` | [Cognitive & Speculative Methods](#cognitive--speculative-methods) |
 | `memory.extract.run` | runs pending `extract` jobs | [Operational methods](#operational-methods) |
 | `memory.consolidate.run` | runs pending `consolidate` jobs | [Operational methods](#operational-methods) |
 | `memory.summaries.run` | runs pending `summary` jobs | [Operational methods](#operational-methods) |
@@ -79,11 +87,15 @@ forgets the block. It makes no model call.
 
 ## MCP Adapter
 
-`mcp/src/server.mjs` (`quipu-mcp`) exposes all eleven public methods as MCP
-tools (`quipu_health`, `quipu_remember`, `quipu_retrieve`, `quipu_answer`,
-`quipu_search`, `quipu_inspect`, `quipu_forget`, `quipu_feedback`,
-`quipu_core_get`, `quipu_core_update`, `quipu_core_consolidate`) along with
-turn-0 working-memory resources and automatic workspace scoping:
+`mcp/src/server.mjs` (`quipu-mcp`) exposes all twenty public methods as MCP
+tools (`quipu_health`, `quipu_verify`, `quipu_remember`, `quipu_retrieve`,
+`quipu_answer`, `quipu_search`, `quipu_inspect`, `quipu_forget`,
+`quipu_feedback`, `quipu_core_get`, `quipu_core_update`,
+`quipu_core_consolidate`, `quipu_sleep`, `quipu_preflight`, `quipu_zoom`,
+`quipu_branch_create`, `quipu_branch_list`, `quipu_branch_diff`,
+`quipu_branch_merge`, `quipu_branch_abort`) along with turn-0 working-memory
+resources, automatic workspace scoping, and LatticeDB 0.24.0 daemon flag
+passthrough:
 
 - **Default & git auto-scoping:** At CLI startup, `quipu-mcp` resolves a default
   scope from `--project` / `--user` / `--tenant` / `--agent` flags,
@@ -92,10 +104,20 @@ turn-0 working-memory resources and automatic workspace scoping:
   `--auto-scope off` is set—the current workspace git repository as
   `projectId: "repo:<normalized-origin-or-basename>"`. Default scope fields are
   merged into `quipu_remember`, `quipu_retrieve`, `quipu_answer`,
-  `quipu_search`, `quipu_core_get`, `quipu_core_update`, and
-  `quipu_core_consolidate` whenever omitted by the caller (`scope` is optional
-  on all three `quipu_core_*` tools), without clobbering explicit caller scope
+  `quipu_search`, `quipu_core_get`, `quipu_core_update`,
+  `quipu_core_consolidate`, `quipu_sleep`, `quipu_preflight`, and
+  `quipu_branch_abort` whenever omitted by the caller (`scope` is optional on
+  all three `quipu_core_*` tools), without clobbering explicit caller scope
   fields.
+- **Automatic synaptic retrieval logging:** When an MCP client passes
+  `sessionId` to `quipu_retrieve` or `quipu_answer`, `quipu-mcp` defaults
+  `options.logRetrieval: true` (unless explicitly overridden) so subsequent
+  `quipu_remember` turns with the same `sessionId` automatically trigger
+  implicit Bayesian synaptic attribution.
+- **LatticeDB 0.24.0 env & CLI passthrough:** `quipu-mcp` forwards
+  `QUIPU_EMBEDDING_PROVIDER=local` (`--embedding-provider`),
+  `QUIPU_RERANKER_URL=local` (`--reranker-url`), and `QUIPU_ENCRYPTION_KEY`
+  (`--encryption-key`) directly to the spawned `quipu serve-stdio` process.
 - **Live dynamic resources & templates:** Alongside static documentation
   resources, `resources/list` and `resources/read` serve `quipu://health`
   (`system.health`), `quipu://core/project` (`project_summary` in default
@@ -105,24 +127,26 @@ turn-0 working-memory resources and automatic workspace scoping:
   `memory.core.get`.
 - **Proactive `initialize` instructions:** The MCP `initialize` response
   includes `instructions` guiding host agents to read `quipu://core/project` and
-  `quipu_retrieve` at task start (setting `options.thinkingMode` to
-  `"continuation"` when resuming multi-session investigations or `"expansive"`
-  when stuck or stress-testing designs and analogies across projects), store
-  decisions/preferences/fixes via `quipu_remember`, and record utility ratings
-  via `quipu_feedback`.
+  `quipu_retrieve` at task start (passing a consistent `sessionId` and setting
+  `options.thinkingMode` to `"continuation"`, `"expansive"`, `"auto"`, or
+  `"convergent"`), run `quipu_preflight` before risky actions, store
+  decisions/preferences/fixes via `quipu_remember`, consolidate via
+  `quipu_sleep`, and record utility ratings via `quipu_feedback`.
 
 ## Retrieval V0
 
 `memory.retrieve` returns both a rendered prompt and a structured context packet. The in-memory core currently supports:
 
 - `needs` filtering for `core`, `current_facts`, `preferences`, `procedural`, `recent_episodes`, and `raw`.
+- `sessionId` (optional string on `memory.retrieve` and `memory.answer`) to tag logged `Retrieval` nodes with the active conversation session so subsequent `memory.remember` turns attribute implicit conversational rewards to co-retrieved memories.
 - `budgetTokens` truncation with `token_budget_truncated` warnings.
 - `time.validAt` for temporal facts and procedures.
-- `time.eventWindowStart` / `time.eventWindowEnd` for timestamped raw and derived memories.
-- `options.includeDebug` or `options.logTrace` to include a retrieval trace with candidate, kept, and dropped counts.
-- `options.logRetrieval` and `options.logAudit` (both default `true`) to suppress stream logging for read-only inspection calls such as dashboard refreshes.
+- `time.eventWindowStart` / `time.eventWindowEnd` (and SDK/MCP convenience aliases `time.eventStart` / `time.eventEnd`) for timestamped raw and derived memories.
+- `options.includeEvidence` (default `true`) and `options.includeDebug` or `options.logTrace` to include a retrieval trace with candidate, kept, and dropped counts.
+- `options.logRetrieval` and `options.logAudit` (both default `true`, or `false` automatically on `readOnly` SDK clients and `--read-only` Studio snapshots) to control `Retrieval` node persistence and audit stream logging.
 - `options.rerank` (default `true`) and `options.rerankCandidates` (default 50)
-  for the optional cross-encoder reranker. Both are ignored when no reranker is
+  for the optional cross-encoder reranker (HTTP `/rerank` or LatticeDB 0.24.0
+  built-in `--reranker-url local`). Both are ignored when no reranker is
   configured. With one configured, the trace gains a `rerank` block and a
   failed call adds the `rerank_failed` warning. See
   [providers.md](providers.md#reranker).
@@ -137,10 +161,13 @@ turn-0 working-memory resources and automatic workspace scoping:
   `query_expansion_failed` warning. `memory.answer` accepts it too. The trace
   and `answerTrace` gain a `queryExpansion` block. See
   [algorithms.md](algorithms.md#query-expansion).
-- `options.thinkingMode` (`convergent` by default, `continuation`, or
-  `expansive`), also accepted by `memory.answer`, selects the cognitive
-  retrieval mode:
-  - `convergent` (default) optimizes for high-precision facts, constraints, and
+- `options.thinkingMode` (`auto` by default, `convergent`, `continuation`, or
+  `expansive`; also accepted at top-level in the TypeScript/Python SDKs and MCP
+  tools), accepted by both `memory.retrieve` and `memory.answer`, selects the
+  cognitive retrieval mode:
+  - `auto` classifies the query intent automatically and routes to the matching
+    cognitive strategy without manual tuning.
+  - `convergent` optimizes for high-precision facts, constraints, and
     procedures.
   - `continuation` reconstructs the active reasoning frontier, open or falsified
     hypotheses, prospective clues, and recent execution trajectory (`observation`
@@ -149,9 +176,9 @@ turn-0 working-memory resources and automatic workspace scoping:
     topic clusters, and reserves budget for boundary anomalies and
     counter-constraints.
   - Cognitive retrieval can surface derived cognitive item types `mechanism`,
-    `hypothesis`, and `causal_rule` (alongside `pattern`, `observation`, and
-    `tool`), and `context.patterns` may carry multiple pattern or cognitive
-    items in `continuation` and `expansive` modes.
+    `hypothesis`, `causal_rule`, `playbook`, and `contradiction` (alongside
+    `pattern`, `observation`, and `tool`), and `context.patterns` may carry
+    multiple pattern or cognitive items in `continuation` and `expansive` modes.
 
 The prompt is assembled from the structured context sections, so callers that need typed memory should use `result.context` and callers that need direct model input can use `result.prompt`. Derived memory renders in its own sections with state and validity dates. Raw evidence is grouped by session in chronological order, with dated session headers and `[qid] speaker: text` lines. When `time.validAt` is set, the prompt starts with `Current date: YYYY-MM-DD (Weekday)`. See [algorithms.md](algorithms.md#context-rendering).
 
@@ -334,4 +361,110 @@ through propagation are always tombstoned as `hard_delete`.
 `jobsQueued` lists the jobs the call queued: one `summary` job and one
 `pattern` job for each scope that lost a summary or a pattern node, which
 rebuild that scope's nodes from what remains. It is empty for a dry run and
-when nothing derived by those jobs was forgotten.
+when nothing derived by those jobs was forgotten. Forgetting also purges any
+`SYNAPSE` edges incident to forgotten QIDs or whose `evidenceQids` reference a
+forgotten turn or feedback record.
+
+## Bayesian Synaptic Plasticity
+
+Quipu learns associative co-utility links (`SYNAPSE` directed edges, QID prefix
+`q_syn_`) between memories without requiring manual reward labels:
+
+1. **Retrieval logging:** When `options.logRetrieval` is `true` on
+   `memory.retrieve` or `memory.answer` (the default, and enforced automatically
+   by `quipu-mcp` whenever `sessionId` is supplied), Quipu persists a
+   `Retrieval` node recording `query`, `sessionId`, candidate `itemQids`, and
+   reader `supportQids`.
+2. **Implicit conversational attribution:** On the next `memory.remember` call
+   in the same scope/`sessionId`, Quipu compares the user's follow-up reaction
+   against the preceding retrieval and classifies the turn into one of four
+   outcomes:
+   - `adopted`: excitatory `+delta_alpha` updates wire co-confirmed items
+     (`A <-> B`).
+   - `selective_correction`: confirmed anchors wire inhibitory `+delta_beta`
+     suppression edges (`A -| C`) against rejected confounders or distractors.
+   - `missing_context_nudge`: searches for the overlooked earlier memory `B`
+     alluded to by the user and wires an excitatory hindsight bridge (`A -> B`)
+     so future queries hitting only `A` pull `B` automatically.
+   - `neutral_topic_shift`: no synaptic mutation.
+3. **Conjugate Beta LCB scoring & anti-echo-chamber guarantees:** Each `SYNAPSE`
+   edge stores `{alpha, beta, excitatoryCount, inhibitoryCount, clusterHashes,
+   evidenceQids, updatedAt}` starting from an uninformative `Beta(1.0, 1.0)`
+   prior. Retrieval evaluates the Lower Confidence Bound (`z = 0.85`) above the
+   `0.50` neutral baseline, so uncorroborated priors and weak single-turn LLM
+   self-citations produce strictly `0.0` weight (`Δ_synapse = 0`), while
+   query-cluster hash deduplication prevents repeated identical queries from
+   self-reinforcing. Verified excitatory synapses boost co-useful items via
+   hub-dampened Noisy-OR and pull up to four 1-hop partners into the candidate
+   window; verified inhibitory synapses attenuate or evict confounders.
+4. **Explicit feedback, sleep decay, and forgetting:** `memory.feedback`
+   (`helpful` / `harmful`) updates pairwise `SYNAPSE` posteriors directly;
+   `memory.sleep.run` applies homeostatic decay (`gamma = 0.97`) toward
+   `(1.0, 1.0)` and seeds strong cross-session synapses from Leiden communities;
+   `memory.forget` purges any `SYNAPSE` edge touching or evidenced by forgotten
+   nodes.
+
+## Cognitive & Speculative Methods
+
+- **`memory.sleep.run`:** Runs iterative multi-wave offline consolidation
+  (`scope?`, `mode?: "auto" | "llm_only" | "deterministic"`, `waves?: 1..5`,
+  `owner?`, `branchId?`). Wave 1 drains pending entity, extract, consolidate,
+  summary, pattern, and cognitive jobs. Waves 2–3 detect and resolve
+  `Contradiction` nodes, compile procedural `Playbook` nodes, and run a
+  **topological CSR Leiden community wave** (`CALL algo.leiden`, stored with
+  `synthesisMethod: "leiden_community"`) that discovers non-local multi-session
+  clusters connected across shared entities, provenance, or `SYNAPSE` edges and
+  distills grounded cross-session `Fact` / `Preference` insights (`q_ins_...`).
+  Wave 4 calibrates outcome reliability and decays `SYNAPSE` posteriors.
+- **`memory.preflight`:** Sub-5ms zero-LLM pre-action check (`scope?`,
+  `intent?`, `toolName?`, `command?`, `filePaths?`, `stateTags?`, `limit?`,
+  `branchId?`) returning matching `landmines` (hazardous `CausalRule`s),
+  `deadEnds` (falsified `Hypothesis` warnings), `playbooks`, prospective
+  `wakeups`, and unresolved `contradictions`.
+- **`memory.zoom`:** Multi-resolution graph drill-down (`qid`, `depth?: 1..3`,
+  `limit?: 1..100`, `branchId?`) traversing `EVIDENCED_BY`, `DERIVED_FROM`,
+  `COMPILED_FROM`, `SUMMARIZES`, `EXEMPLIFIES`, `CONTRADICTS`, `ILLUMINATES`,
+  `ANOMALY_OF`, and `SYNTHESIZES` edges from abstract nodes down to raw
+  messages, tool calls, and observations.
+- **`memory.branch.create` / `list` / `diff` / `merge` / `abort`:** Instant
+  Copy-on-Write speculative memory branches. Any scoped RPC (`memory.remember`,
+  `memory.retrieve`, `memory.answer`, `memory.search`, `memory.sleep.run`,
+  `memory.preflight`, `memory.zoom`, `memory.core.consolidate`) accepts an
+  optional `branchId` to read and write inside an isolated branch without
+  mutating `main`. `memory.branch.merge` commits validated discoveries atomically
+  and reconciles single-value slot collisions; `memory.branch.abort` discards
+  speculative clutter and, when `distillFailure: true` is passed with
+  `hypothesis` (plus optional `rejectionReason`, `wakeTriggers`, `evidenceText`),
+  records a falsified `Hypothesis` warning on `main` so future agents avoid
+  repeating the dead-end.
+
+## Live Agent Session Tap & Concurrent Studio Dogfooding
+
+The Python SDK includes a zero-dependency live transcript tap
+(`python3 -m quipu.tap`) that incrementally ingests coding-agent JSONL session
+logs (Claude Code `~/.claude/projects/.../*.jsonl`, OpenCode, Codex, and
+OpenAI-style `{role, content, timestamp, session_id}` JSONL) into Quipu:
+
+```bash
+# Live-tail Claude Code sessions with built-in local GGUF embeddings & reranker:
+PYTHONPATH=sdk/python/src python3 -m quipu.tap ~/.claude/projects/ \
+  --db ~/.quipu/default/quipu.lattice \
+  --embedding-provider local \
+  --reranker-url local \
+  --watch \
+  --sleep-every 20 \
+  --sleep-on-idle
+
+# Watch the live memory graph evolve in Quipu Studio with zero lock contention:
+quipu --db ~/.quipu/default/quipu.lattice dashboard --read-only --port 7338
+```
+
+`quipu.tap` auto-derives `scope.projectId` from each session's `cwd` (or
+`--project`), maps tool invocations and failures into clamped `toolCalls` and
+`observations`, persists exact byte offsets in `<db>.tap-cursor.json` (or
+`--state-file`) alongside deterministic `idempotencyKey` hashes so restarts
+never duplicate turns, and triggers `memory.sleep.run` every `--sleep-every N`
+turns (or `--sleep-on-idle`). Running `quipu dashboard --read-only` opens the
+`.lattice` file as a concurrent LatticeDB 0.24.0 cross-process WAL snapshot
+reader, exposing live nodes, `SYNAPSE` edges, and `engineMetrics` without
+blocking the active writer.
