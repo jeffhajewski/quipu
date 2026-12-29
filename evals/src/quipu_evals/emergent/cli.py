@@ -29,6 +29,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--provider", default="openrouter")
     parser.add_argument("--model", default="anthropic/claude-haiku-4.5")
     parser.add_argument(
+        "--embedding-provider",
+        default="openrouter",
+        choices=["openrouter", "local", "hash"],
+        help="Embedding backend: openrouter, local (LatticeDB 0.24.0 GGUF), or hash",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default="openai/text-embedding-3-small",
+        help="Embedding model (omitted for --embedding-provider local unless an explicit GGUF preset/path is given)",
+    )
+    parser.add_argument(
+        "--reranker",
+        default="none",
+        choices=["none", "local"],
+        help="Second-stage cross-encoder reranker: none or local (LatticeDB 0.24.0 GGUF)",
+    )
+    parser.add_argument(
+        "--reranker-model",
+        default=None,
+        help="Optional local GGUF reranker preset or .gguf path (defaults to ms-marco-minilm)",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=16,
+        help="Parallel worker concurrency for Quipu extract/consolidate job drains",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=6,
+        help="Parallel worker threads for probe answer synthesis & grading",
+    )
+    parser.add_argument(
+        "--skip-extract",
+        action="store_true",
+        help="Skip LLM extract/consolidate/summaries/patterns drains during ingestion (fast raw-memory ablation)",
+    )
+    parser.add_argument(
+        "--full-context-max-tokens",
+        type=int,
+        default=160000,
+        help="Token ceiling before B4_full_context_ceiling triggers overflow policy",
+    )
+    parser.add_argument(
+        "--full-context-overflow",
+        default="strict",
+        choices=["strict", "truncate_middle", "truncate_tail"],
+        help="How B4_full_context_ceiling handles corpus or HTTP 400 context overflow",
+    )
+    parser.add_argument(
         "--baselines",
         default=None,
         help="Optional comma-separated baseline/competitor IDs to run",
@@ -41,6 +92,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--include-full-context", action="store_true", help="Include brute-force full-context ceiling baseline")
     parser.add_argument("--llm-judge", action="store_true", help="Blend cached LLM semantic judge into synthesis accuracy")
     parser.add_argument("--offline-ci", action="store_true", help="Run offline retrieval & structure check without network LLM calls")
+    parser.add_argument("--quipu-binary", type=Path, default=None, help="Optional explicit path to compiled quipu binary")
+    parser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream ingestion & wave-drain progress to stderr (auto-enabled at >=500 sessions)",
+    )
     parser.add_argument("--db-dir", type=Path, default=None, help="Optional directory to persist Quipu .lattice stores")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report output path")
     args = parser.parse_args(argv)
@@ -63,6 +121,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.include_full_context and BASELINE_FULL_CONTEXT not in baselines:
             baselines.append(BASELINE_FULL_CONTEXT)
 
+    show_progress = args.progress if args.progress is not None else (scale_cfg.num_sessions >= 500)
+
     report = run_emergent_benchmark(
         scale=scale_cfg,
         seed=args.seed,
@@ -70,9 +130,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         budget_tokens=args.budget_tokens,
         provider=args.provider,
         answer_model=args.model,
+        embedding_provider=args.embedding_provider,
+        embedding_model=args.embedding_model,
+        reranker=args.reranker,
+        reranker_model=args.reranker_model,
         use_llm_judge=args.llm_judge,
         offline_ci_mode=args.offline_ci,
+        quipu_binary=args.quipu_binary,
         db_dir=args.db_dir,
+        max_workers=args.max_workers,
+        concurrency=args.concurrency,
+        skip_extract=args.skip_extract,
+        full_context_max_tokens=args.full_context_max_tokens,
+        full_context_overflow=args.full_context_overflow,
+        progress=show_progress,
     )
     print(format_emergent_leaderboard(report))
     if args.output is not None:

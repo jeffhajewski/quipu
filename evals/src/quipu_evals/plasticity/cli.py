@@ -25,7 +25,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--provider", default="openrouter")
     parser.add_argument("--model", default="anthropic/claude-haiku-4.5")
-    parser.add_argument("--embedding-model", default="openai/text-embedding-3-small")
+    parser.add_argument(
+        "--embedding-provider",
+        default="openrouter",
+        choices=["openrouter", "local", "hash"],
+        help="Embedding backend: openrouter, local (LatticeDB 0.24.0 GGUF), or hash",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default="openai/text-embedding-3-small",
+        help="Embedding model (omitted for --embedding-provider local unless an explicit GGUF preset/path is given)",
+    )
+    parser.add_argument(
+        "--reranker",
+        default="none",
+        choices=["none", "local"],
+        help="Second-stage cross-encoder reranker: none or local (LatticeDB 0.24.0 GGUF)",
+    )
+    parser.add_argument(
+        "--reranker-model",
+        default=None,
+        help="Optional local GGUF reranker preset or .gguf path (defaults to ms-marco-minilm)",
+    )
     parser.add_argument("--arms", default=None, help="Optional comma-separated arm/competitor IDs to run")
     parser.add_argument(
         "--include-competitors",
@@ -38,6 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Include brute-force full-context ceiling arm",
     )
     parser.add_argument("--offline-ci", action="store_true", help="Run zero-network CI plasticity test against Zig daemon")
+    parser.add_argument("--quipu-binary", type=Path, default=None, help="Optional explicit path to compiled quipu binary")
     parser.add_argument("--db-dir", type=Path, default=None, help="Optional directory to cache Phase-0 .lattice seed DB")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path")
     args = parser.parse_args(argv)
@@ -64,8 +86,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         arms=arms,
         provider=args.provider,
         answer_model=args.model,
+        embedding_provider=args.embedding_provider,
         embedding_model=args.embedding_model,
+        reranker=args.reranker,
+        reranker_model=args.reranker_model,
         offline_ci_mode=args.offline_ci,
+        quipu_binary=args.quipu_binary,
         db_dir=args.db_dir,
     )
     print(format_plasticity_leaderboard(report))

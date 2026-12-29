@@ -18,6 +18,13 @@ from ..competitors import (
 )
 from ..core_client import CoreStdioClient, render_context
 from ..crucible.agents import resolve_quipu_binary
+from ..emergent.runner import (
+    _copy_lattice_files,
+    _is_context_overflow_error,
+    resolve_effective_embedding_provider,
+    resolve_explicit_local_embedding_model,
+    resolve_reranker_mode,
+)
 from ..provider_clients import LlmClient, default_eval_cache_dir
 from .stream import (
     PLASTICITY_ARCHETYPES,
@@ -340,6 +347,163 @@ class CompetitorPlasticityStore(PlasticityArmStore):
         return self.engine.retrieve(query, budget_tokens=budget_tokens)
 
 
+def _plasticity_checkpoint_suffix(
+    effective_embedding_provider: str,
+    explicit_local_model: str | None = None,
+    *,
+    offline_ci_mode: bool = False,
+) -> str:
+    if effective_embedding_provider == "local":
+        if explicit_local_model and explicit_local_model.lower() not in {"bge-small", "default"}:
+            slug = re.sub(r"[^a-z0-9]+", "_", Path(explicit_local_model).stem.lower()).strip("_")
+            return f"_localgguf_{slug}" if slug else "_localgguf"
+        return "_localgguf"
+    if effective_embedding_provider == "hash" and not offline_ci_mode:
+        return "_hash"
+    return ""
+
+
+def _plasticity_arm_display_label(arm_id: str, effective_embedding_provider: str) -> str:
+    if arm_id == ARM_FLAT_HYBRID_RAG:
+        if effective_embedding_provider == "local":
+            return "P0: Flat Hybrid RAG (Static BM25 + Local GGUF)"
+        if effective_embedding_provider == "hash":
+            return "P0: Flat Hybrid RAG (Static BM25 + Hash)"
+    return ARM_LABELS.get(arm_id, arm_id)
+
+
+class RawQuipuFlatPlasticityStore(PlasticityArmStore):
+    """Zero-API raw-only Quipu store for fair head-to-head P0 evaluation on local GGUF embeddings.
+
+    Stores raw messages only (`extract=False`), disables entity resolution, consolidation,
+    query expansion, retrieval logging (`logRetrieval=False` -> 0 synapses), and reranking.
+    """
+
+    arm_id = ARM_FLAT_HYBRID_RAG
+
+    def __init__(
+        self,
+        *,
+        quipu_binary: Path | None = None,
+        embedding_provider: str = "local",
+        explicit_embedding_model: str | None = None,
+        scope_project: str = "plasticity_p0_raw",
+        seed_checkpoint_db: Path | None = None,
+    ) -> None:
+        self.binary = quipu_binary or resolve_quipu_binary()
+        self.embedding_provider = embedding_provider
+        self.explicit_embedding_model = explicit_embedding_model
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="quipu-plasticity-p0-raw-")
+        self.db_path = Path(self._temp_dir.name) / "p0_raw.lattice"
+        self.scope = {"tenantId": "eval", "projectId": scope_project, "userId": "primary_user"}
+        self.seeded_from_checkpoint = False
+        if seed_checkpoint_db is not None and seed_checkpoint_db.exists():
+            _copy_lattice_files(seed_checkpoint_db, self.db_path)
+            self.seeded_from_checkpoint = True
+
+        args: list[str] = [
+            "--config",
+            "/dev/null",
+            "--db",
+            str(self.db_path),
+            "--embedding-provider",
+            self.embedding_provider,
+        ]
+        if self.explicit_embedding_model:
+            args.extend(["--embedding-model", self.explicit_embedding_model])
+        args.extend(
+            [
+                "--llm-provider",
+                "none",
+                "--extract-provider",
+                "none",
+                "--answer-provider",
+                "none",
+                "--entity-provider",
+                "none",
+                "--consolidate",
+                "off",
+                "--background",
+                "off",
+            ]
+        )
+        self._extra_args = tuple(args)
+        self._client: CoreStdioClient | None = CoreStdioClient(self.binary, extra_args=self._extra_args)
+        self._client.__enter__()
+
+    def export_clean_checkpoint(self, dest_db_path: Path) -> None:
+        if self._client is not None:
+            self._client.__exit__(None, None, None)
+            self._client = None
+        _copy_lattice_files(self.db_path, dest_db_path)
+        self._client = CoreStdioClient(self.binary, extra_args=self._extra_args)
+        self._client.__enter__()
+
+    def remember_dialogue(self, session_id: str, timestamp: str, messages: list[dict[str, str]]) -> None:
+        assert self._client is not None
+        formatted = [
+            {
+                "role": m["role"],
+                "content": f"[{session_id}] {m['content']}",
+                "createdAt": m.get("createdAt", timestamp),
+            }
+            for m in messages
+        ]
+        self._client.call(
+            "memory.remember",
+            {
+                "scope": self.scope,
+                "sessionId": session_id,
+                "timestamp": timestamp,
+                "extract": False,
+                "messages": formatted,
+            },
+        )
+
+    def retrieve_context(
+        self,
+        query: str,
+        *,
+        session_id: str | None,
+        timestamp: str,
+        budget_tokens: int,
+        interactive_phase: bool,
+    ) -> str:
+        assert self._client is not None
+        res = self._client.call(
+            "memory.retrieve",
+            {
+                "query": query,
+                "scope": self.scope,
+                "mode": "hybrid",
+                "budgetTokens": budget_tokens,
+                "needs": ["raw"],
+                "time": {"validAt": timestamp},
+                "options": {
+                    "includeEvidence": True,
+                    "includeDebug": False,
+                    "facts": False,
+                    "factKeys": False,
+                    "temporalHints": False,
+                    "queryExpansion": "off",
+                    "logRetrieval": False,
+                    "logAudit": False,
+                    "thinkingMode": "convergent",
+                    "rerank": False,
+                },
+            },
+        )
+        return str(res.get("prompt") or render_context(res.get("context")))
+
+    def close(self) -> None:
+        try:
+            if self._client is not None:
+                self._client.__exit__(None, None, None)
+                self._client = None
+        finally:
+            self._temp_dir.cleanup()
+
+
 class QuipuSynapticDaemonStore(PlasticityArmStore):
     """Zero-crutch Quipu Zig daemon runner for Plasticity Stream evaluation.
 
@@ -358,7 +522,10 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
         quipu_binary: Path | None = None,
         provider: str = "openrouter",
         llm_model: str = "anthropic/claude-haiku-4.5",
+        embedding_provider: str = "openrouter",
         embedding_model: str = "openai/text-embedding-3-small",
+        reranker: str = "none",
+        reranker_model: str | None = None,
         llm_base_url: str | None = None,
         llm_api_key: str | None = None,
         scope_project: str = "plasticity_stream",
@@ -368,31 +535,56 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
         self.arm_id = ARM_QUIPU_BAYESIAN_SYNAPTIC if enable_synaptic_plasticity else ARM_QUIPU_STATIC_NO_PLASTICITY
         self.offline_ci_mode = offline_ci_mode
         self.binary = quipu_binary or resolve_quipu_binary()
+        self.effective_embedding_provider = resolve_effective_embedding_provider(
+            embedding_provider, offline_ci_mode=offline_ci_mode
+        )
+        self.embedding_model = embedding_model
+        self.explicit_local_embedding_model = (
+            resolve_explicit_local_embedding_model(embedding_model)
+            if self.effective_embedding_provider == "local"
+            else None
+        )
+        self.reranker = resolve_reranker_mode(reranker)
+        self.reranker_model = reranker_model.strip() if (reranker_model and reranker_model.strip()) else None
         self._temp_dir = tempfile.TemporaryDirectory(prefix=f"quipu-plasticity-{self.arm_id.lower()}-")
         self.db_path = Path(self._temp_dir.name) / "brain.lattice"
         self.scope = {"tenantId": "eval", "projectId": scope_project, "userId": "primary_user"}
         self.seeded_from_checkpoint = False
         if seed_checkpoint_db is not None and seed_checkpoint_db.exists():
-            for src_file in seed_checkpoint_db.parent.glob(seed_checkpoint_db.name + "*"):
-                suffix = src_file.name[len(seed_checkpoint_db.name) :]
-                shutil.copy2(src_file, Path(str(self.db_path) + suffix))
+            _copy_lattice_files(seed_checkpoint_db, self.db_path)
             self.seeded_from_checkpoint = True
 
+        base_args: list[str] = [
+            "--config",
+            "/dev/null",
+            "--db",
+            str(self.db_path),
+            "--embedding-provider",
+            self.effective_embedding_provider,
+        ]
+        if self.effective_embedding_provider == "local":
+            if self.explicit_local_embedding_model:
+                base_args.extend(["--embedding-model", self.explicit_local_embedding_model])
+        elif self.effective_embedding_provider != "hash":
+            if self.embedding_model:
+                base_args.extend(["--embedding-model", self.embedding_model])
+
+        if self.reranker == "local":
+            base_args.extend(["--reranker-url", "local"])
+            if self.reranker_model:
+                base_args.extend(["--reranker-model", self.reranker_model])
+
         if offline_ci_mode:
-            base_args: list[str] = [
-                "--config",
-                "/dev/null",
-                "--db",
-                str(self.db_path),
-                "--embedding-provider",
-                "hash",
-                "--entity-provider",
-                "deterministic",
-                "--cognition-mode",
-                "auto" if llm_base_url else "deterministic",
-                "--background",
-                "off",
-            ]
+            base_args.extend(
+                [
+                    "--entity-provider",
+                    "deterministic",
+                    "--cognition-mode",
+                    "auto" if llm_base_url else "deterministic",
+                    "--background",
+                    "off",
+                ]
+            )
             if llm_base_url:
                 base_args.extend(
                     [
@@ -406,39 +598,36 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
                         llm_api_key or "test-key",
                     ]
                 )
-            extra_args = tuple(base_args)
         else:
-            extra_args = (
-                "--config",
-                "/dev/null",
-                "--db",
-                str(self.db_path),
-                "--embedding-provider",
-                provider,
-                "--embedding-model",
-                embedding_model,
-                "--llm-provider",
-                provider,
-                "--llm-model",
-                llm_model,
-                "--llm-max-tokens",
-                "1200",
-                "--extract-provider",
-                provider,
-                "--extract-model",
-                llm_model,
-                "--pattern-provider",
-                provider,
-                "--pattern-model",
-                llm_model,
-                "--entity-provider",
-                "deterministic",
-                "--cognition-mode",
-                "auto",
-                "--background",
-                "off",
+            base_args.extend(
+                [
+                    "--llm-provider",
+                    provider,
+                    "--llm-model",
+                    llm_model,
+                    "--llm-max-tokens",
+                    "1200",
+                    "--extract-provider",
+                    provider,
+                    "--extract-model",
+                    llm_model,
+                    "--pattern-provider",
+                    provider,
+                    "--pattern-model",
+                    llm_model,
+                    "--entity-provider",
+                    "deterministic",
+                    "--cognition-mode",
+                    "auto",
+                    "--background",
+                    "off",
+                ]
             )
-        self._extra_args = extra_args
+            if llm_base_url:
+                base_args.extend(["--llm-base-url", llm_base_url])
+            if llm_api_key:
+                base_args.extend(["--llm-api-key", llm_api_key])
+        self._extra_args = tuple(base_args)
         self._client: CoreStdioClient | None = CoreStdioClient(self.binary, extra_args=self._extra_args)
         self._client.__enter__()
 
@@ -446,10 +635,7 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
         if self._client is not None:
             self._client.__exit__(None, None, None)
             self._client = None
-        dest_db_path.parent.mkdir(parents=True, exist_ok=True)
-        for src_file in self.db_path.parent.glob(self.db_path.name + "*"):
-            suffix = src_file.name[len(self.db_path.name) :]
-            shutil.copy2(src_file, Path(str(dest_db_path) + suffix))
+        _copy_lattice_files(self.db_path, dest_db_path)
         self._client = CoreStdioClient(self.binary, extra_args=self._extra_args)
         self._client.__enter__()
 
@@ -504,19 +690,22 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
     ) -> str:
         mode = "hybrid"
         log_retr = bool(interactive_phase and self.enable_synaptic_plasticity)
+        options: dict[str, Any] = {
+            "includeEvidence": True,
+            "includeDebug": False,
+            "logRetrieval": log_retr,
+            "logAudit": False,
+            "thinkingMode": "convergent",
+        }
+        if self.reranker != "none":
+            options["rerank"] = True
         params: dict[str, Any] = {
             "query": query,
             "scope": self.scope,
             "mode": mode,
             "budgetTokens": budget_tokens,
             "time": {"validAt": timestamp},
-            "options": {
-                "includeEvidence": True,
-                "includeDebug": False,
-                "logRetrieval": log_retr,
-                "logAudit": False,
-                "thinkingMode": "convergent",
-            },
+            "options": options,
         }
         if session_id is not None:
             params["sessionId"] = session_id
@@ -651,7 +840,10 @@ def run_plasticity_benchmark(
     arms: Sequence[str] = PLASTICITY_ARMS,
     provider: str = "openrouter",
     answer_model: str = "anthropic/claude-haiku-4.5",
+    embedding_provider: str = "openrouter",
     embedding_model: str = "openai/text-embedding-3-small",
+    reranker: str = "none",
+    reranker_model: str | None = None,
     llm_base_url: str | None = None,
     llm_api_key: str | None = None,
     offline_ci_mode: bool = False,
@@ -659,6 +851,17 @@ def run_plasticity_benchmark(
     db_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    eff_emb_provider = resolve_effective_embedding_provider(embedding_provider, offline_ci_mode=offline_ci_mode)
+    explicit_local_model = (
+        resolve_explicit_local_embedding_model(embedding_model) if eff_emb_provider == "local" else None
+    )
+    reranker_norm = resolve_reranker_mode(reranker)
+    ckpt_suffix = _plasticity_checkpoint_suffix(
+        eff_emb_provider,
+        explicit_local_model,
+        offline_ci_mode=offline_ci_mode,
+    )
+
     stream: CompiledPlasticityStream = compile_plasticity_stream(seed=seed, scale=scale)
     if not stream.leakage_audit_passed:
         raise RuntimeError("Plasticity stream failed Phase-1 zero-answer-leakage audit!")
@@ -670,9 +873,10 @@ def run_plasticity_benchmark(
             provider=provider,
             model=answer_model,
             judge_model=answer_model,
-            embedding_model=embedding_model,
+            embedding_model=embedding_model if eff_emb_provider in {"openrouter", "openai"} else None,
             cache_dir=default_eval_cache_dir(),
         )
+    embed_llm_client = llm_client if eff_emb_provider in {"openrouter", "openai"} else None
 
     arm_reports: dict[str, Any] = {}
     leaderboard: list[dict[str, Any]] = []
@@ -682,19 +886,30 @@ def run_plasticity_benchmark(
     with tempfile.TemporaryDirectory(prefix="quipu-plasticity-seed-ckpt-") as tmp_ckpt_dir:
         ckpt_base = db_dir if db_dir is not None else Path(tmp_ckpt_dir)
         ckpt_base.mkdir(parents=True, exist_ok=True)
-        phase0_ckpt = ckpt_base / f"{scope_proj}_{mode_tag}_phase0_seed.lattice"
+        phase0_ckpt = ckpt_base / f"{scope_proj}_{mode_tag}_phase0_seed{ckpt_suffix}.lattice"
+        p0_raw_ckpt = ckpt_base / f"{scope_proj}_{mode_tag}_p0_raw_seed{ckpt_suffix}.lattice"
 
         for arm_id in arms:
             arm_t0 = time.perf_counter()
+            disp_label = _plasticity_arm_display_label(arm_id, eff_emb_provider)
             if arm_id == ARM_FLAT_HYBRID_RAG:
-                store: PlasticityArmStore = FlatHybridPlasticityStore(llm_client=llm_client)
+                if eff_emb_provider == "local":
+                    store: PlasticityArmStore = RawQuipuFlatPlasticityStore(
+                        quipu_binary=quipu_binary,
+                        embedding_provider="local",
+                        explicit_embedding_model=explicit_local_model,
+                        scope_project=f"{scope_proj}_p0_raw",
+                        seed_checkpoint_db=p0_raw_ckpt if p0_raw_ckpt.exists() else None,
+                    )
+                else:
+                    store = FlatHybridPlasticityStore(llm_client=embed_llm_client)
             elif arm_id == ARM_FULL_CONTEXT:
                 store = FullContextPlasticityStore()
             elif arm_id in COMPETITOR_IDS:
-                comp_ckpt = ckpt_base / f"{scope_proj}_{arm_id.lower()}_{mode_tag}_phase0.json"
+                comp_ckpt = ckpt_base / f"{scope_proj}_{arm_id.lower()}_{mode_tag}{ckpt_suffix}_phase0.json"
                 store = CompetitorPlasticityStore(
                     arm_id,
-                    llm_client=llm_client,
+                    llm_client=embed_llm_client,
                     phase0_checkpoint_path=comp_ckpt,
                 )
             elif arm_id in (ARM_QUIPU_STATIC_NO_PLASTICITY, ARM_QUIPU_BAYESIAN_SYNAPTIC):
@@ -704,7 +919,10 @@ def run_plasticity_benchmark(
                     quipu_binary=quipu_binary,
                     provider=provider,
                     llm_model=answer_model,
+                    embedding_provider=embedding_provider,
                     embedding_model=embedding_model,
+                    reranker=reranker_norm,
+                    reranker_model=reranker_model,
                     llm_base_url=llm_base_url,
                     llm_api_key=llm_api_key,
                     scope_project=scope_proj,
@@ -716,7 +934,7 @@ def run_plasticity_benchmark(
             try:
                 # Phase 0: Seed initial haystack (shared checkpoints avoid duplicate ingestion!).
                 already_seeded = (
-                    isinstance(store, (QuipuSynapticDaemonStore, CompetitorPlasticityStore))
+                    isinstance(store, (QuipuSynapticDaemonStore, RawQuipuFlatPlasticityStore, CompetitorPlasticityStore))
                     and store.seeded_from_checkpoint
                 )
                 if not already_seeded:
@@ -734,29 +952,38 @@ def run_plasticity_benchmark(
                     store.remember_dialogues_batch(seed_batch)
                     if isinstance(store, QuipuSynapticDaemonStore) and not phase0_ckpt.exists():
                         store.export_clean_checkpoint(phase0_ckpt)
+                    elif isinstance(store, RawQuipuFlatPlasticityStore) and not p0_raw_ckpt.exists():
+                        store.export_clean_checkpoint(p0_raw_ckpt)
                     elif isinstance(store, CompetitorPlasticityStore):
                         store.export_phase0_checkpoint()
 
                 # Phase 1: Live working encounters — retrieve, reply, and log the user's natural conversational reaction!
                 phase1_contexts: dict[str, str] = {}
+                arm_overflow_err: str | None = None
                 for arc in stream.arcs:
-                    p1_ctx = store.retrieve_context(
-                        arc.phase1_query,
-                        session_id=arc.phase1_session_id,
-                        timestamp=arc.phase1_timestamp,
-                        budget_tokens=arc.budget_tokens,
-                        interactive_phase=True,
-                    )
-                    phase1_contexts[arc.arc_id] = p1_ctx
-
-                    if offline_ci_mode or llm_client is None:
-                        asst_reply = arc.phase1_default_reply
-                    else:
-                        asst_reply = llm_client.chat_completion(
-                            PLASTICITY_READER_SYSTEM_PROMPT,
-                            f"Question:\n{arc.phase1_query}\n\nRetrieved Memory Context:\n{p1_ctx}",
-                            temperature=0.0,
+                    try:
+                        p1_ctx = store.retrieve_context(
+                            arc.phase1_query,
+                            session_id=arc.phase1_session_id,
+                            timestamp=arc.phase1_timestamp,
+                            budget_tokens=arc.budget_tokens,
+                            interactive_phase=True,
                         )
+                        phase1_contexts[arc.arc_id] = p1_ctx
+
+                        if offline_ci_mode or llm_client is None:
+                            asst_reply = arc.phase1_default_reply
+                        else:
+                            asst_reply = llm_client.chat_completion(
+                                PLASTICITY_READER_SYSTEM_PROMPT,
+                                f"Question:\n{arc.phase1_query}\n\nRetrieved Memory Context:\n{p1_ctx}",
+                                temperature=0.0,
+                            )
+                    except Exception as exc:
+                        if _is_context_overflow_error(exc):
+                            arm_overflow_err = str(exc)
+                            break
+                        raise
 
                     # Step 1a: Log echoed question + assistant reply in session.
                     store.remember_dialogue(
@@ -775,6 +1002,31 @@ def run_plasticity_benchmark(
                             {"role": "user", "content": arc.phase1_user_followup, "createdAt": arc.phase1_timestamp},
                         ],
                     )
+
+                if arm_overflow_err is not None:
+                    ov_summary = {
+                        "arm": arm_id,
+                        "label": disp_label,
+                        "status": "context_overflow",
+                        "error": arm_overflow_err,
+                        "contextOverflowCount": len(stream.arcs),
+                        "compositeScore": 0.0,
+                        "passRate": 0.0,
+                        "phase1PartnerRecall": 0.0,
+                        "phase3PartnerRecall": 0.0,
+                        "plasticityRecallLift": 0.0,
+                        "phase3SynthesisAccuracy": 0.0,
+                        "confounderSuppression": 0.0,
+                        "apopheniaFree": 0.0,
+                        "synapseEdgesLearned": 0,
+                        "consolidation": {},
+                        "durationMs": round((time.perf_counter() - arm_t0) * 1000.0, 2),
+                        "byArchetype": {},
+                        "arcs": [],
+                    }
+                    arm_reports[arm_id] = ov_summary
+                    leaderboard.append(ov_summary)
+                    continue
 
                 # Phase 2: Intervening weeks of unrelated haystack interference + homeostatic consolidation.
                 interf_batch = [
@@ -795,21 +1047,27 @@ def run_plasticity_benchmark(
                 # Phase 3: Fresh transfer & apophenia probes (strictly read-only `interactive_phase=False`).
                 arc_evals: list[ArcEvaluation] = []
                 for arc in stream.arcs:
-                    p3_ctx = store.retrieve_context(
-                        arc.phase3_query,
-                        session_id=None,
-                        timestamp=arc.phase3_timestamp,
-                        budget_tokens=arc.budget_tokens,
-                        interactive_phase=False,
-                    )
-                    if offline_ci_mode or llm_client is None:
-                        p3_ans = _offline_context_reader(arc, p3_ctx)
-                    else:
-                        p3_ans = llm_client.chat_completion(
-                            PLASTICITY_READER_SYSTEM_PROMPT,
-                            f"Question:\n{arc.phase3_query}\n\nRetrieved Memory Context:\n{p3_ctx}",
-                            temperature=0.0,
+                    try:
+                        p3_ctx = store.retrieve_context(
+                            arc.phase3_query,
+                            session_id=None,
+                            timestamp=arc.phase3_timestamp,
+                            budget_tokens=arc.budget_tokens,
+                            interactive_phase=False,
                         )
+                        if offline_ci_mode or llm_client is None:
+                            p3_ans = _offline_context_reader(arc, p3_ctx)
+                        else:
+                            p3_ans = llm_client.chat_completion(
+                                PLASTICITY_READER_SYSTEM_PROMPT,
+                                f"Question:\n{arc.phase3_query}\n\nRetrieved Memory Context:\n{p3_ctx}",
+                                temperature=0.0,
+                            )
+                    except Exception as exc:
+                        if _is_context_overflow_error(exc):
+                            arm_overflow_err = str(exc)
+                            break
+                        raise
                     partner_txt = session_text_map.get(arc.partner_session_id) if arc.partner_session_id else None
                     arc_evals.append(
                         evaluate_arc(
@@ -820,6 +1078,31 @@ def run_plasticity_benchmark(
                             partner_text=partner_txt,
                         )
                     )
+
+                if arm_overflow_err is not None:
+                    ov_summary = {
+                        "arm": arm_id,
+                        "label": disp_label,
+                        "status": "context_overflow",
+                        "error": arm_overflow_err,
+                        "contextOverflowCount": len(stream.arcs),
+                        "compositeScore": 0.0,
+                        "passRate": 0.0,
+                        "phase1PartnerRecall": 0.0,
+                        "phase3PartnerRecall": 0.0,
+                        "plasticityRecallLift": 0.0,
+                        "phase3SynthesisAccuracy": 0.0,
+                        "confounderSuppression": 0.0,
+                        "apopheniaFree": 0.0,
+                        "synapseEdgesLearned": synapse_edges_learned,
+                        "consolidation": consolidation_stats,
+                        "durationMs": round((time.perf_counter() - arm_t0) * 1000.0, 2),
+                        "byArchetype": {},
+                        "arcs": [],
+                    }
+                    arm_reports[arm_id] = ov_summary
+                    leaderboard.append(ov_summary)
+                    continue
 
                 partner_arcs = [ev for ev, a in zip(arc_evals, stream.arcs) if a.partner_session_id is not None]
                 p1_rec_mean = 100.0 * sum(e.phase1_partner_recall for e in partner_arcs) / max(1, len(partner_arcs))
@@ -850,7 +1133,9 @@ def run_plasticity_benchmark(
 
                 summary = {
                     "arm": arm_id,
-                    "label": ARM_LABELS.get(arm_id, arm_id),
+                    "label": disp_label,
+                    "status": "completed",
+                    "contextOverflowCount": 0,
                     "compositeScore": round(comp_mean, 2),
                     "passRate": round(pass_rate, 2),
                     "phase1PartnerRecall": round(p1_rec_mean, 2),
@@ -871,14 +1156,26 @@ def run_plasticity_benchmark(
                 store.close()
 
     leaderboard.sort(key=lambda x: (x["compositeScore"], x["plasticityRecallLift"]), reverse=True)
+    eff_emb_model_label = (
+        (explicit_local_model or "bge-small")
+        if eff_emb_provider == "local"
+        else ("lattice_hash_embed" if eff_emb_provider == "hash" else embedding_model)
+    )
     return {
         "benchmark": "quipu_synaptic_plasticity_stream",
-        "version": "1.0",
+        "version": "1.1",
         "scale": stream.scale.scale_id,
         "seed": seed,
         "provider": "offline_ci" if offline_ci_mode else provider,
         "answerModel": "offline_context_reader" if offline_ci_mode else answer_model,
-        "embeddingModel": "hash" if offline_ci_mode else embedding_model,
+        "embeddingProvider": eff_emb_provider,
+        "embeddingModel": eff_emb_model_label,
+        "reranker": reranker_norm,
+        "rerankerModel": (
+            (reranker_model.strip() if (reranker_model and reranker_model.strip()) else "ms-marco-minilm")
+            if reranker_norm == "local"
+            else None
+        ),
         "cacheStats": llm_client.cache_stats if llm_client is not None else {},
         "haystackSessions": len(stream.seed_sessions),
         "interferenceSessions": len(stream.interference_sessions),
@@ -891,6 +1188,10 @@ def run_plasticity_benchmark(
 
 
 def format_plasticity_leaderboard(report: dict[str, Any]) -> str:
+    emb_info = f"{report.get('embeddingProvider', 'openrouter')}:{report.get('embeddingModel', 'default')}"
+    rerank_info = report.get("reranker", "none")
+    if rerank_info != "none" and report.get("rerankerModel"):
+        rerank_info = f"{rerank_info}:{report['rerankerModel']}"
     lines = [
         (
             f"QUIPU SYNAPTIC PLASTICITY STREAM // scale={report['scale']} "
@@ -898,7 +1199,8 @@ def format_plasticity_leaderboard(report: dict[str, Any]) -> str:
             f"{report['arcCount']} longitudinal arcs)"
         ),
         (
-            f"Model={report['answerModel']} | ZeroPhase1AnswerLeakage={report['zeroPhase1AnswerLeakage']} | "
+            f"Model={report['answerModel']} | Emb={emb_info} | Rerank={rerank_info} | "
+            f"ZeroPhase1AnswerLeakage={report['zeroPhase1AnswerLeakage']} | "
             f"ZeroExplicitFeedbackRPC=True | Duration={report['durationMs']}ms"
         ),
         "-" * 124,
@@ -909,9 +1211,15 @@ def format_plasticity_leaderboard(report: dict[str, Any]) -> str:
         "-" * 124,
     ]
     for idx, row in enumerate(report["leaderboard"], start=1):
+        if row.get("status") == "context_overflow":
+            lines.append(
+                f"#{idx:<3} {row['label'][:48]:<48} {'OVFL':>6} {'0.0%':>7} "
+                f"{'--':>7} {'--':>7} {'--':>7} {'--':>7} {'--':>7} {row.get('synapseEdgesLearned', 0):>8}"
+            )
+            continue
         lift_str = f"{row['plasticityRecallLift']:+.1f}%"
         lines.append(
-            f"#{idx:<3} {row['label']:<48} {row['compositeScore']:>6.2f} {row['passRate']:>6.1f}% "
+            f"#{idx:<3} {row['label'][:48]:<48} {row['compositeScore']:>6.2f} {row['passRate']:>6.1f}% "
             f"{row['phase1PartnerRecall']:>6.1f}% {row['phase3PartnerRecall']:>6.1f}% {lift_str:>7} "
             f"{row['phase3SynthesisAccuracy']:>6.1f}% {row['apopheniaFree']:>6.1f}% {row['synapseEdgesLearned']:>8}"
         )
