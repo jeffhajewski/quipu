@@ -1836,6 +1836,18 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
+        var pre_budget_qids = std.ArrayList([]u8).empty;
+        defer {
+            for (pre_budget_qids.items) |q| allocator.free(q);
+            pre_budget_qids.deinit(allocator);
+        }
+        if (log_retrieval) {
+            for (results.items.items) |pre_it| {
+                if (pre_budget_qids.items.len >= 12) break;
+                if (!isEpisodeContextItem(pre_it)) continue;
+                try pre_budget_qids.append(allocator, try allocator.dupe(u8, pre_it.qid));
+            }
+        }
         const protected_qids: []const []const u8 = &.{};
         var dropped_for_budget = try results.applySessionTokenBudget(
             self.store,
@@ -1954,7 +1966,7 @@ pub const Runtime = struct {
                 var log_failed = false;
                 if (log_retrieval) {
                     const retr_session_id = optionalStringField(params, "sessionId");
-                    if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, query, retr_session_id, item_qids, &.{}, null, false, token_estimate, warnings.items)) |_| {} else |err| {
+                    if (self.persistRetrievalNode(allocator, retrieval_id, "memory.retrieve", scope, query, retr_session_id, item_qids, pre_budget_qids.items, &.{}, null, false, token_estimate, warnings.items)) |_| {} else |err| {
                         if (err == error.OutOfMemory) {
                             self.store.rollbackTransaction(log_tx) catch {};
                             return err;
@@ -2151,6 +2163,18 @@ pub const Runtime = struct {
             .include_debug = include_trace,
         }, needs_value, evidence_budget, fact_keys, &results);
         defer threads.deinit();
+        var pre_budget_qids = std.ArrayList([]u8).empty;
+        defer {
+            for (pre_budget_qids.items) |q| allocator.free(q);
+            pre_budget_qids.deinit(allocator);
+        }
+        if (log_retrieval) {
+            for (results.items.items) |pre_it| {
+                if (pre_budget_qids.items.len >= 12) break;
+                if (!isEpisodeContextItem(pre_it)) continue;
+                try pre_budget_qids.append(allocator, try allocator.dupe(u8, pre_it.qid));
+            }
+        }
         const protected_qids: []const []const u8 = &.{};
         var dropped_for_budget = try results.applySessionTokenBudget(
             self.store,
@@ -2322,7 +2346,7 @@ pub const Runtime = struct {
                 var log_failed = false;
                 const retr_session_id = optionalStringField(params, "sessionId");
                 const strong_ans = synthesized.trace.answerable and synthesized.confidence >= 0.72;
-                if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, query, retr_session_id, item_qids, synthesized.trace.supportQids, synthesized.answer, strong_ans, token_estimate, warnings.items)) |_| {} else |err| {
+                if (self.persistRetrievalNode(allocator, retrieval_id, "memory.answer", scope, query, retr_session_id, item_qids, pre_budget_qids.items, synthesized.trace.supportQids, synthesized.answer, strong_ans, token_estimate, warnings.items)) |_| {} else |err| {
                     if (err == error.OutOfMemory) {
                         self.store.rollbackTransaction(log_tx) catch {};
                         return err;
@@ -6745,6 +6769,7 @@ pub const Runtime = struct {
         query: []const u8,
         session_id: ?[]const u8,
         item_qids: []const []const u8,
+        candidate_qids: []const []const u8,
         cited_qids: []const []const u8,
         answer_text: ?[]const u8,
         high_confidence_answer: bool,
@@ -6793,6 +6818,7 @@ pub const Runtime = struct {
             .sessionId = session_id,
             .itemCount = item_qids.len,
             .itemQids = item_qids,
+            .candidateQids = candidate_qids,
             .citedQids = cited_qids,
             .answerText = clamped_answer,
             .status = status_val,
@@ -6944,7 +6970,7 @@ pub const Runtime = struct {
         evidence_qid: ?[]const u8,
         updated_at: ?[]const u8,
     ) !usize {
-        const cap = @min(qids.len, 5);
+        const cap = @min(qids.len, 7);
         if (cap < 2 or delta_alpha <= 0.0) return 0;
         var updated: usize = 0;
         for (0..cap) |i| {
@@ -7060,27 +7086,68 @@ pub const Runtime = struct {
             return;
         }
 
-        // Build candidate briefs for live memory items exposed in `retr_qid`.
+        // Build candidate briefs strictly from memory items actually exposed in `retr_qid`
+        // (`itemQids`), keeping pre-budget-truncation candidates (`candidateQids`) in a separate
+        // `overflow_briefs` list so unshown confounders never pollute LLM attribution or enter
+        // `active_anchors` under `selective_correction`.
         var cited_list = std.ArrayList([]const u8).empty;
         if (arrayValue(rprops.get("citedQids"))) |carr| {
             for (carr.items) |cv| if (stringValue(cv)) |s| try cited_list.append(arena, s);
         }
         var briefs = std.ArrayList(synapses.CandidateBrief).empty;
+        var briefs_is_speaker = std.ArrayList(bool).empty;
+        var overflow_briefs = std.ArrayList(synapses.CandidateBrief).empty;
+        var overflow_is_speaker = std.ArrayList(bool).empty;
+        var seen_brief_qids = std.ArrayList([]const u8).empty;
         if (arrayValue(rprops.get("itemQids"))) |iarr| {
             for (iarr.items) |iv| {
+                if (briefs.items.len >= 12) break;
                 const iqid = stringValue(iv) orelse continue;
                 if (stringListContains(message_qids, iqid)) continue;
+                if (stringListContains(seen_brief_qids.items, iqid)) continue;
                 const inode = (try self.store.getNode(arena, iqid)) orelse continue;
                 if (isInternalLabel(inode.label) or isStructuralLabel(inode.label)) continue;
                 if (try propertyBool(arena, inode.properties_json, "deleted")) continue;
                 const itxt = textForNode(arena, inode) catch continue;
                 if (itxt.len == 0) continue;
+                const is_asst = (try propertyEquals(arena, inode.properties_json, "role", "assistant")) or
+                    (try propertyEquals(arena, inode.properties_json, "role", "agent"));
+                try seen_brief_qids.append(arena, inode.qid);
                 try briefs.append(arena, .{
                     .qid = inode.qid,
                     .text = itxt,
                     .cited_by_reader = stringListContains(cited_list.items, inode.qid),
                 });
-                if (briefs.items.len >= 14) break;
+                try briefs_is_speaker.append(arena, !is_asst);
+            }
+        }
+        if (arrayValue(rprops.get("candidateQids"))) |carr| {
+            for (carr.items) |iv| {
+                if (overflow_briefs.items.len >= 12) break;
+                const iqid = stringValue(iv) orelse continue;
+                if (stringListContains(message_qids, iqid)) continue;
+                if (stringListContains(seen_brief_qids.items, iqid)) continue;
+                const inode = (try self.store.getNode(arena, iqid)) orelse continue;
+                if (isInternalLabel(inode.label) or isStructuralLabel(inode.label)) continue;
+                if (try propertyBool(arena, inode.properties_json, "deleted")) continue;
+                const itxt = textForNode(arena, inode) catch continue;
+                if (itxt.len == 0) continue;
+                const is_asst = (try propertyEquals(arena, inode.properties_json, "role", "assistant")) or
+                    (try propertyEquals(arena, inode.properties_json, "role", "agent"));
+                try seen_brief_qids.append(arena, inode.qid);
+                try overflow_briefs.append(arena, .{
+                    .qid = inode.qid,
+                    .text = itxt,
+                    .cited_by_reader = false,
+                });
+                try overflow_is_speaker.append(arena, !is_asst);
+            }
+        }
+        if (briefs.items.len == 0 and overflow_briefs.items.len > 0) {
+            const take_n = @min(overflow_briefs.items.len, 4);
+            for (0..take_n) |idx| {
+                try briefs.append(arena, overflow_briefs.items[idx]);
+                try briefs_is_speaker.append(arena, overflow_is_speaker.items[idx]);
             }
         }
         if (briefs.items.len == 0) {
@@ -7135,57 +7202,203 @@ pub const Runtime = struct {
         };
 
         // For hindsight nudges (`missing_context_nudge`), search earlier memories in `scope`
-        // BEFORE opening the write transaction (in case hybrid search calls `embedText`).
+        // BEFORE opening the write transaction (in case hybrid search calls `embedText`),
+        // probing both `decision.nudge_search_query` and `followup_content` and prioritizing
+        // authoritative speaker (`role == "user"`) episodes ahead of short assistant echoes.
         var bridged_targets = std.ArrayList([]const u8).empty;
+        var extra_query_anchors = std.ArrayList([]const u8).empty;
         if (decision.outcome == .missing_context_nudge) {
-            const search_q = if (decision.nudge_search_query.len >= 3) decision.nudge_search_query else followup_content.?;
             const search_mode: SearchMode = if (self.store.capabilities().vector) .hybrid else .fts;
+            const q_toks_nudge = cognition.contentTokenSet(arena, retr_query) catch &[_][]const u8{};
+            var speaker_cands = std.ArrayList([]const u8).empty;
+            var fallback_cands = std.ArrayList([]const u8).empty;
+
+            var queries_to_probe: [2]?[]const u8 = .{
+                if (decision.nudge_search_query.len >= 3) decision.nudge_search_query else null,
+                followup_content.?,
+            };
+            if (queries_to_probe[0] != null and std.mem.eql(u8, queries_to_probe[0].?, followup_content.?)) {
+                queries_to_probe[1] = null;
+            }
+
+            for (queries_to_probe) |sq_maybe| {
+                const search_q = sq_maybe orelse continue;
+                const s_toks_nudge = cognition.contentTokenSet(arena, search_q) catch &[_][]const u8{};
+                if (self.collectItemsWithFactKeys(
+                    allocator,
+                    search_q,
+                    search_mode,
+                    12,
+                    .{ .scope = scope, .include_evidence = false, .include_debug = false },
+                    true,
+                )) |nudge_hits_val| {
+                    var nudge_hits = nudge_hits_val;
+                    defer nudge_hits.deinit();
+                    for (nudge_hits.items.items) |nh| {
+                        if (stringListContains(message_qids, nh.qid)) continue;
+                        if (stringListContains(decision.anchor_qids, nh.qid)) continue;
+                        if (stringListContains(speaker_cands.items, nh.qid) or stringListContains(fallback_cands.items, nh.qid)) continue;
+                        var already_exposed = false;
+                        var was_cited = false;
+                        for (briefs.items) |b| {
+                            if (std.mem.eql(u8, b.qid, nh.qid)) {
+                                already_exposed = true;
+                                was_cited = b.cited_by_reader;
+                                break;
+                            }
+                        }
+                        if (was_cited) continue;
+                        if (already_exposed) {
+                            const nh_toks = cognition.contentTokenSet(arena, nh.text) catch &[_][]const u8{};
+                            var novel_matches: usize = 0;
+                            for (s_toks_nudge) |st| {
+                                if (stringListContains(q_toks_nudge, st)) continue;
+                                if (stringListContains(nh_toks, st)) novel_matches += 1;
+                            }
+                            if (novel_matches < 2) continue;
+                        }
+                        const is_speaker_ep = if (nh.raw_source) |rs| isSpeakerRole(rs.role orelse "user") else false;
+                        if (is_speaker_ep) {
+                            try speaker_cands.append(arena, try arena.dupe(u8, nh.qid));
+                        } else {
+                            try fallback_cands.append(arena, try arena.dupe(u8, nh.qid));
+                        }
+                    }
+                } else |_| {}
+            }
+
+            for (speaker_cands.items) |scq| {
+                if (bridged_targets.items.len >= 2) break;
+                try bridged_targets.append(arena, scq);
+            }
+            for (fallback_cands.items) |fcq| {
+                if (bridged_targets.items.len >= 2) break;
+                try bridged_targets.append(arena, fcq);
+            }
+
+            // Also locate top speaker anchors for `retr_query` itself in case confounders displaced
+            // the primary topic record on Phase 1.
             if (self.collectItemsWithFactKeys(
                 allocator,
-                search_q,
+                retr_query,
                 search_mode,
                 10,
                 .{ .scope = scope, .include_evidence = false, .include_debug = false },
                 false,
-            )) |nudge_hits_val| {
-                var nudge_hits = nudge_hits_val;
-                defer nudge_hits.deinit();
-                const q_toks_nudge = cognition.contentTokenSet(arena, retr_query) catch &[_][]const u8{};
-                const s_toks_nudge = cognition.contentTokenSet(arena, search_q) catch &[_][]const u8{};
-                for (nudge_hits.items.items) |nh| {
-                    if (stringListContains(message_qids, nh.qid)) continue;
-                    if (stringListContains(decision.anchor_qids, nh.qid)) continue;
-                    var already_exposed = false;
-                    var was_cited = false;
-                    for (briefs.items) |b| {
-                        if (std.mem.eql(u8, b.qid, nh.qid)) {
-                            already_exposed = true;
-                            was_cited = b.cited_by_reader;
-                            break;
-                        }
+            )) |q_hits_val| {
+                var q_hits = q_hits_val;
+                defer q_hits.deinit();
+                for (q_hits.items.items) |qh| {
+                    if (extra_query_anchors.items.len >= 3) break;
+                    if (stringListContains(message_qids, qh.qid)) continue;
+                    if (stringListContains(bridged_targets.items, qh.qid)) continue;
+                    const is_speaker_ep = if (qh.raw_source) |rs| isSpeakerRole(rs.role orelse "user") else false;
+                    if (is_speaker_ep) {
+                        try extra_query_anchors.append(arena, try arena.dupe(u8, qh.qid));
                     }
-                    if (was_cited) continue;
-                    if (already_exposed) {
-                        const nh_toks = cognition.contentTokenSet(arena, nh.text) catch &[_][]const u8{};
-                        var novel_matches: usize = 0;
-                        for (s_toks_nudge) |st| {
-                            if (stringListContains(q_toks_nudge, st)) continue;
-                            if (stringListContains(nh_toks, st)) novel_matches += 1;
-                        }
-                        if (novel_matches < 2) continue;
-                    }
-                    try bridged_targets.append(arena, try arena.dupe(u8, nh.qid));
-                    if (bridged_targets.items.len >= 2) break;
                 }
             } else |_| {}
         }
 
-        // For `selective_correction`, also locate near-duplicate sibling confounder nodes in `scope`
-        // BEFORE opening the write transaction so repeated copies of the same rejected vendor/client
-        // distractor that fell outside Phase-1's prompt budget don't immediately backfill evicted slots.
+        // For `selective_correction`, compute the contrastive distractor residual
+        // `D = R \ (Q ∪ C)` (tokens present in rejected confounders `R` that are absent from
+        // both query `Q` and confirmed valid memories `C`) BEFORE opening the write transaction,
+        // catching sibling confounders in `briefs`, `overflow_briefs`, and `scope` while keeping
+        // `active_anchors` free of unconfirmed distractors.
         var sibling_rejected = std.ArrayList([]const u8).empty;
+        var distractor_residual = std.ArrayList([]const u8).empty;
+        var confirmed_residual = std.ArrayList([]const u8).empty;
         if (decision.outcome == .selective_correction and decision.rejected_qids.len > 0) {
+            const q_toks_corr = cognition.contentTokenSet(arena, retr_query) catch &[_][]const u8{};
+            var c_union = std.ArrayList([]const u8).empty;
+            var r_union = std.ArrayList([]const u8).empty;
+            var rej_sets = std.ArrayList([]const []const u8).empty;
+
+            for (decision.confirmed_qids) |cq| {
+                for (briefs.items) |b| {
+                    if (std.mem.eql(u8, b.qid, cq)) {
+                        const ct = cognition.contentTokenSet(arena, b.text) catch break;
+                        for (ct) |tok| {
+                            if (!stringListContains(c_union.items, tok)) try c_union.append(arena, tok);
+                        }
+                        break;
+                    }
+                }
+            }
+            for (decision.rejected_qids) |rq| {
+                for (briefs.items) |b| {
+                    if (std.mem.eql(u8, b.qid, rq)) {
+                        const rt_set = cognition.contentTokenSet(arena, b.text) catch break;
+                        try rej_sets.append(arena, rt_set);
+                        for (rt_set) |tok| {
+                            if (!stringListContains(r_union.items, tok)) try r_union.append(arena, tok);
+                        }
+                        break;
+                    }
+                }
+            }
+            for (r_union.items) |tok| {
+                if (!stringListContains(q_toks_corr, tok) and !stringListContains(c_union.items, tok)) {
+                    try distractor_residual.append(arena, tok);
+                }
+            }
+            for (c_union.items) |tok| {
+                if (!stringListContains(q_toks_corr, tok) and !stringListContains(r_union.items, tok)) {
+                    try confirmed_residual.append(arena, tok);
+                }
+            }
+
+            const checkSiblingCandidate = struct {
+                fn matches(
+                    cand_toks: []const []const u8,
+                    r_sets: []const []const []const u8,
+                    d_res: []const []const u8,
+                    c_res: []const []const u8,
+                ) bool {
+                    var max_j: f64 = 0.0;
+                    for (r_sets) |rs| {
+                        const j = cognition.jaccardSortedSets(rs, cand_toks);
+                        if (j > max_j) max_j = j;
+                    }
+                    if (max_j >= 0.30) return true;
+                    var d_hits: usize = 0;
+                    for (cand_toks) |tok| {
+                        if (stringListContains(d_res, tok)) d_hits += 1;
+                    }
+                    var c_hits: usize = 0;
+                    for (cand_toks) |tok| {
+                        if (stringListContains(c_res, tok)) c_hits += 1;
+                    }
+                    if (d_res.len >= 2 and d_hits >= 2 and d_hits > c_hits) return true;
+                    if (d_res.len == 1 and d_hits == 1 and c_hits == 0 and max_j >= 0.22) return true;
+                    return false;
+                }
+            }.matches;
+
+            for (briefs.items) |b| {
+                if (sibling_rejected.items.len >= 24) break;
+                if (stringListContains(message_qids, b.qid)) continue;
+                if (stringListContains(decision.confirmed_qids, b.qid)) continue;
+                if (stringListContains(decision.rejected_qids, b.qid)) continue;
+                if (stringListContains(sibling_rejected.items, b.qid)) continue;
+                const b_toks = cognition.contentTokenSet(arena, b.text) catch continue;
+                if (checkSiblingCandidate(b_toks, rej_sets.items, distractor_residual.items, confirmed_residual.items)) {
+                    try sibling_rejected.append(arena, try arena.dupe(u8, b.qid));
+                }
+            }
+            for (overflow_briefs.items) |ob| {
+                if (sibling_rejected.items.len >= 24) break;
+                if (stringListContains(message_qids, ob.qid)) continue;
+                if (stringListContains(decision.confirmed_qids, ob.qid)) continue;
+                if (stringListContains(decision.rejected_qids, ob.qid)) continue;
+                if (stringListContains(sibling_rejected.items, ob.qid)) continue;
+                const ob_toks = cognition.contentTokenSet(arena, ob.text) catch continue;
+                if (checkSiblingCandidate(ob_toks, rej_sets.items, distractor_residual.items, confirmed_residual.items)) {
+                    try sibling_rejected.append(arena, try arena.dupe(u8, ob.qid));
+                }
+            }
             for (decision.rejected_qids[0..@min(decision.rejected_qids.len, 2)]) |rq| {
+                if (sibling_rejected.items.len >= 24) break;
                 var rej_text: ?[]const u8 = null;
                 for (briefs.items) |b| {
                     if (std.mem.eql(u8, b.qid, rq)) {
@@ -7194,31 +7407,61 @@ pub const Runtime = struct {
                     }
                 }
                 const rt = rej_text orelse continue;
-                const r_toks = cognition.contentTokenSet(arena, rt) catch continue;
-                if (r_toks.len < 3) continue;
                 const search_mode: SearchMode = if (self.store.capabilities().vector) .hybrid else .fts;
                 if (self.collectItemsWithFactKeys(
                     allocator,
                     rt,
                     search_mode,
-                    12,
+                    20,
                     .{ .scope = scope, .include_evidence = false, .include_debug = false },
                     false,
                 )) |sib_hits_val| {
                     var sib_hits = sib_hits_val;
                     defer sib_hits.deinit();
                     for (sib_hits.items.items) |sh| {
+                        if (sibling_rejected.items.len >= 24) break;
                         if (stringListContains(message_qids, sh.qid)) continue;
                         if (stringListContains(decision.confirmed_qids, sh.qid)) continue;
                         if (stringListContains(decision.rejected_qids, sh.qid)) continue;
                         if (stringListContains(sibling_rejected.items, sh.qid)) continue;
                         const s_toks = cognition.contentTokenSet(arena, sh.text) catch continue;
-                        if (cognition.jaccardSortedSets(r_toks, s_toks) >= 0.36) {
+                        if (checkSiblingCandidate(s_toks, rej_sets.items, distractor_residual.items, confirmed_residual.items)) {
                             try sibling_rejected.append(arena, try arena.dupe(u8, sh.qid));
-                            if (sibling_rejected.items.len >= 8) break;
                         }
                     }
                 } else |_| {}
+            }
+
+            // Propagate inhibition across provenance edges (`EVIDENCED_BY`, `DERIVED_FROM`)
+            // so rejecting a raw turn also suppresses facts extracted from that turn (and
+            // rejecting an extracted fact also suppresses its underlying raw turn).
+            var provenance_seeds = std.ArrayList([]const u8).empty;
+            for (decision.rejected_qids) |rq| try provenance_seeds.append(arena, rq);
+            for (sibling_rejected.items) |sq| try provenance_seeds.append(arena, sq);
+            for (provenance_seeds.items) |pq| {
+                if (sibling_rejected.items.len >= 32) break;
+                for ([_][]const u8{ "EVIDENCED_BY", "DERIVED_FROM" }) |etype| {
+                    if (self.store.findEdges(arena, .{ .from_qid = pq, .edge_type = etype, .limit = 16 })) |out_e| {
+                        for (out_e) |e| {
+                            if (sibling_rejected.items.len >= 32) break;
+                            if (stringListContains(message_qids, e.to_qid)) continue;
+                            if (stringListContains(decision.confirmed_qids, e.to_qid)) continue;
+                            if (stringListContains(decision.rejected_qids, e.to_qid)) continue;
+                            if (stringListContains(sibling_rejected.items, e.to_qid)) continue;
+                            try sibling_rejected.append(arena, try arena.dupe(u8, e.to_qid));
+                        }
+                    } else |_| {}
+                    if (self.store.findEdges(arena, .{ .to_qid = pq, .edge_type = etype, .limit = 16 })) |in_e| {
+                        for (in_e) |e| {
+                            if (sibling_rejected.items.len >= 32) break;
+                            if (stringListContains(message_qids, e.from_qid)) continue;
+                            if (stringListContains(decision.confirmed_qids, e.from_qid)) continue;
+                            if (stringListContains(decision.rejected_qids, e.from_qid)) continue;
+                            if (stringListContains(sibling_rejected.items, e.from_qid)) continue;
+                            try sibling_rejected.append(arena, try arena.dupe(u8, e.from_qid));
+                        }
+                    } else |_| {}
+                }
             }
         }
 
@@ -7228,9 +7471,22 @@ pub const Runtime = struct {
 
         switch (decision.outcome) {
             .adopted => {
+                var adopted_list = std.ArrayList([]const u8).empty;
+                for (decision.confirmed_qids) |cq| {
+                    if (!stringListContains(adopted_list.items, cq)) {
+                        try adopted_list.append(arena, cq);
+                    }
+                    if (adopted_list.items.len >= 6) break;
+                }
+                for (briefs.items) |b| {
+                    if (adopted_list.items.len >= 7) break;
+                    if (!stringListContains(adopted_list.items, b.qid)) {
+                        try adopted_list.append(arena, b.qid);
+                    }
+                }
                 _ = try self.reinforcePairwiseSynapses(
                     arena,
-                    decision.confirmed_qids,
+                    adopted_list.items,
                     1.9,
                     q_hash,
                     false,
@@ -7249,12 +7505,46 @@ pub const Runtime = struct {
                     }
                     if (active_anchors.items.len >= 4) break;
                 }
-                for (briefs.items[0..@min(briefs.items.len, 5)]) |b| {
-                    if (active_anchors.items.len >= 5) break;
+                // Include remaining shown speaker/fact items from `briefs` ONLY when they have
+                // zero overlap with the rejected distractor residual `D = R \ (Q ∪ C)`.
+                for (briefs.items, 0..) |b, b_idx| {
+                    if (active_anchors.items.len >= 4) break;
+                    if (!briefs_is_speaker.items[b_idx]) continue;
                     if (stringListContains(decision.rejected_qids, b.qid)) continue;
                     if (stringListContains(sibling_rejected.items, b.qid)) continue;
-                    if (!stringListContains(active_anchors.items, b.qid)) {
+                    if (stringListContains(active_anchors.items, b.qid)) continue;
+                    const b_toks = cognition.contentTokenSet(arena, b.text) catch continue;
+                    var has_distractor_tok = false;
+                    for (b_toks) |tok| {
+                        if (stringListContains(distractor_residual.items, tok)) {
+                            has_distractor_tok = true;
+                            break;
+                        }
+                    }
+                    if (!has_distractor_tok) {
                         try active_anchors.append(arena, b.qid);
+                    }
+                }
+                // Only if Phase-1's prompt slots were 100% crowded out by confounders
+                // (`active_anchors` still empty), recruit up to 2 clean speaker anchors from
+                // `overflow_briefs` that share zero distractor residual tokens.
+                if (active_anchors.items.len == 0) {
+                    for (overflow_briefs.items, 0..) |ob, ob_idx| {
+                        if (active_anchors.items.len >= 2) break;
+                        if (!overflow_is_speaker.items[ob_idx]) continue;
+                        if (stringListContains(decision.rejected_qids, ob.qid)) continue;
+                        if (stringListContains(sibling_rejected.items, ob.qid)) continue;
+                        const ob_toks = cognition.contentTokenSet(arena, ob.text) catch continue;
+                        var has_distractor_tok = false;
+                        for (ob_toks) |tok| {
+                            if (stringListContains(distractor_residual.items, tok)) {
+                                has_distractor_tok = true;
+                                break;
+                            }
+                        }
+                        if (!has_distractor_tok) {
+                            try active_anchors.append(arena, ob.qid);
+                        }
                     }
                 }
                 _ = try self.reinforcePairwiseSynapses(
@@ -7271,7 +7561,7 @@ pub const Runtime = struct {
                         _ = try self.upsertSynapseEdge(arena, aq, rq, 0.0, 2.8, q_hash, false, followup_msg_qid, followup_ts);
                     }
                     for (sibling_rejected.items) |sq| {
-                        _ = try self.upsertSynapseEdge(arena, aq, sq, 0.0, 2.4, q_hash, false, followup_msg_qid, followup_ts);
+                        _ = try self.upsertSynapseEdge(arena, aq, sq, 0.0, 2.6, q_hash, false, followup_msg_qid, followup_ts);
                     }
                     // Meta-correction self-suppression: inhibit the rejected assistant draft,
                     // the echoed query turn, and the user's meta-correction turn itself (which
@@ -7297,10 +7587,23 @@ pub const Runtime = struct {
                     }
                     if (anchor_list.items.len >= 6) break;
                 }
-                for (briefs.items[0..@min(briefs.items.len, 6)]) |b| {
-                    if (anchor_list.items.len >= 6) break;
+                for (extra_query_anchors.items) |eqa| {
+                    if (anchor_list.items.len >= 8) break;
+                    if (!stringListContains(anchor_list.items, eqa)) {
+                        try anchor_list.append(arena, eqa);
+                    }
+                }
+                for (briefs.items) |b| {
+                    if (anchor_list.items.len >= 10) break;
                     if (!stringListContains(anchor_list.items, b.qid)) {
                         try anchor_list.append(arena, b.qid);
+                    }
+                }
+                for (overflow_briefs.items, 0..) |ob, ob_idx| {
+                    if (anchor_list.items.len >= 11) break;
+                    if (!overflow_is_speaker.items[ob_idx]) continue;
+                    if (!stringListContains(anchor_list.items, ob.qid)) {
+                        try anchor_list.append(arena, ob.qid);
                     }
                 }
                 for (anchor_list.items) |aq| {
@@ -7343,14 +7646,18 @@ pub const Runtime = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const scan_top = @min(results.items.items.len, 6);
+        const scan_top = @min(results.items.items.len, 18);
         const top_score = @max(results.items.items[0].score, 0.001);
 
         var p_not_map = std.StringHashMap(f32).init(arena);
+        var max_anchor_map = std.StringHashMap(f32).init(arena);
         var inh_map = std.StringHashMap(f32).init(arena);
         var touched_any = false;
 
         for (results.items.items[0..scan_top], 0..) |anchor, rank_idx| {
+            const rel_ratio: f32 = std.math.clamp(anchor.score / top_score, 0.0, 1.0);
+            if (rel_ratio < 0.16) continue;
+
             const out_edges = self.store.findEdges(arena, .{
                 .from_qid = anchor.qid,
                 .edge_type = "SYNAPSE",
@@ -7358,9 +7665,16 @@ pub const Runtime = struct {
             }) catch continue;
             if (out_edges.len == 0) continue;
 
-            const rank_decay: f32 = 1.0 / (1.0 + 0.18 * @as(f32, @floatFromInt(rank_idx)));
-            const rel_norm: f32 = std.math.clamp(anchor.score / top_score, 0.35, 1.0);
-            const anchor_strength: f32 = rank_decay * rel_norm;
+            // Conservation of activation: excited partners are strictly bounded by their
+            // strongest activating anchor (`sc.anchor_top`), so low-ranked vector-tail hits
+            // can never promote off-topic partners above on-topic results, while clean anchors
+            // behind BM25-stuffed confounder swarms can still fire `A -> B -| C`.
+            const allow_excitatory = rank_idx < 14 and rel_ratio >= 0.18;
+            const exc_rank_decay: f32 = 1.0 / (1.0 + 0.06 * @as(f32, @floatFromInt(rank_idx)));
+            const exc_anchor_strength: f32 = exc_rank_decay * std.math.clamp(rel_ratio, 0.50, 1.0);
+
+            const inh_rank_decay: f32 = 1.0 / (1.0 + 0.05 * @as(f32, @floatFromInt(rank_idx)));
+            const inh_anchor_strength: f32 = inh_rank_decay * std.math.clamp(rel_ratio, 0.50, 1.0);
 
             var active_exc_deg: usize = 0;
             const parsed_states = try arena.alloc(synapses.SynapseState, out_edges.len);
@@ -7373,19 +7687,23 @@ pub const Runtime = struct {
             const damp = synapses.hubDampening(active_exc_deg);
 
             for (out_edges, parsed_states) |e, st| {
-                const exc = synapses.excitatoryWeight(st.alpha, st.beta);
-                if (exc > 0.0) {
-                    const contrib = std.math.clamp(anchor_strength * exc * damp, 0.0, 0.92);
-                    if (contrib >= 0.04) {
-                        const gop = try p_not_map.getOrPut(e.to_qid);
-                        if (!gop.found_existing) gop.value_ptr.* = 1.0;
-                        gop.value_ptr.* *= (1.0 - contrib);
-                        touched_any = true;
+                if (allow_excitatory) {
+                    const exc = synapses.excitatoryWeight(st.alpha, st.beta);
+                    if (exc > 0.0) {
+                        const contrib = std.math.clamp(exc_anchor_strength * exc * damp, 0.0, 0.92);
+                        if (contrib >= 0.04) {
+                            const gop = try p_not_map.getOrPut(e.to_qid);
+                            if (!gop.found_existing) gop.value_ptr.* = 1.0;
+                            gop.value_ptr.* *= (1.0 - contrib);
+                            const agop = try max_anchor_map.getOrPut(e.to_qid);
+                            if (!agop.found_existing) agop.value_ptr.* = anchor.score else agop.value_ptr.* = @max(agop.value_ptr.*, anchor.score);
+                            touched_any = true;
+                        }
                     }
                 }
                 const inh = synapses.inhibitoryPenalty(st.alpha, st.beta);
                 if (inh > 0.0) {
-                    const pen = std.math.clamp(anchor_strength * inh, 0.0, 0.85);
+                    const pen = std.math.clamp(inh_anchor_strength * inh, 0.0, 0.85);
                     if (pen >= 0.05) {
                         const gop = try inh_map.getOrPut(e.to_qid);
                         if (!gop.found_existing) gop.value_ptr.* = pen else gop.value_ptr.* = @max(gop.value_ptr.*, pen);
@@ -7397,42 +7715,18 @@ pub const Runtime = struct {
         if (!touched_any) return;
 
         var mutated = false;
-        // 1. Apply inhibitory confounder attenuation & suppression (`A -| C`).
-        var uninhibited_count: usize = 0;
-        for (results.items.items) |*item| {
-            if (inh_map.get(item.qid)) |pen| {
-                item.score *= (1.0 - 0.85 * pen);
-                if (pen >= 0.20) item.harmful_feedback = true;
-                mutated = true;
-            }
-            if (!item.harmful_feedback) uninhibited_count += 1;
-        }
-        if (uninhibited_count > 0) {
-            var idx: usize = results.items.items.len;
-            while (idx > 0) {
-                idx -= 1;
-                const cand = results.items.items[idx];
-                if (inh_map.get(cand.qid)) |pen| {
-                    // Evict confirmed confounders (`pen >= 0.22` LCB) unless this item
-                    // itself is the sole rank-0 direct query target with only mild penalty.
-                    if (pen >= 0.22 and (idx > 0 or pen >= 0.30)) {
-                        const removed = results.items.orderedRemove(idx);
-                        results.freeItem(removed);
-                        mutated = true;
-                    }
-                }
-            }
-        }
-
-        // 2. Apply excitatory Noisy-OR boosts and pull missing 1-hop synaptic partners.
+        // 1. Apply excitatory Noisy-OR boosts and pull missing 1-hop synaptic partners FIRST
+        //    so activated partners can fire 2-step disynaptic E -> I lateral inhibition (`A -> B -| C`).
         var filter_with_store = filter;
         if (filter_with_store.store == null) filter_with_store.store = self.store;
 
         const SynCand = struct {
             qid: []const u8,
             prob: f32,
+            anchor_top: f32,
         };
         var pull_cands = std.ArrayList(SynCand).empty;
+        var excited_partners = std.ArrayList(SynCand).empty;
         var pit = p_not_map.iterator();
         while (pit.next()) |entry| {
             const target_qid = entry.key_ptr.*;
@@ -7441,25 +7735,27 @@ pub const Runtime = struct {
             }
             const p_b = 1.0 - entry.value_ptr.*;
             if (p_b < 0.08) continue;
+            const act_top = max_anchor_map.get(target_qid) orelse (top_score * 0.50);
 
             var found_existing = false;
             for (results.items.items) |*existing| {
                 if (std.mem.eql(u8, existing.qid, target_qid)) {
-                    const target_floor = top_score * (0.89 + 0.09 * p_b);
-                    existing.score = @max(existing.score + top_score * 0.24 * p_b, target_floor);
+                    const target_floor = act_top * (0.90 + 0.08 * p_b);
+                    existing.score = @max(existing.score + act_top * 0.22 * p_b, target_floor);
                     found_existing = true;
                     mutated = true;
+                    if (p_b >= 0.16) try excited_partners.append(arena, .{ .qid = target_qid, .prob = p_b, .anchor_top = act_top });
                     break;
                 }
             }
             if (!found_existing) {
-                try pull_cands.append(arena, .{ .qid = target_qid, .prob = p_b });
+                try pull_cands.append(arena, .{ .qid = target_qid, .prob = p_b, .anchor_top = act_top });
             }
         }
 
         std.sort.insertion(SynCand, pull_cands.items, {}, struct {
             fn before(_: void, l: SynCand, r: SynCand) bool {
-                return l.prob > r.prob;
+                return (l.anchor_top * l.prob) > (r.anchor_top * r.prob);
             }
         }.before);
 
@@ -7478,12 +7774,59 @@ pub const Runtime = struct {
                     }
                 } else |_| {}
             }
-            // Slot confirmed synaptic partners immediately behind the primary anchor (< top_score)
-            // so unconfirmed same-domain lexical distractors cannot push them out of tight token budgets.
-            const syn_score = top_score * (0.89 + 0.09 * sc.prob);
+            // Bound partner placement relative to its strongest activating anchor (`sc.anchor_top`).
+            const syn_score = sc.anchor_top * (0.90 + 0.08 * sc.prob);
             if (try appendNodeItem(allocator, results, tnode, syn_score, filter_with_store)) {
                 pulled_count += 1;
                 mutated = true;
+                if (sc.prob >= 0.16) try excited_partners.append(arena, sc);
+            }
+        }
+
+        // 2. Disynaptic E -> I Lateral Inhibition (`A --(+)--> B --(-)--> C`):
+        //    every strongly excited/pulled partner `B` fires its outgoing inhibitory synapses.
+        for (excited_partners.items) |ep| {
+            const b_edges = self.store.findEdges(arena, .{
+                .from_qid = ep.qid,
+                .edge_type = "SYNAPSE",
+                .limit = 64,
+            }) catch continue;
+            const partner_strength = @max(0.76, ep.prob);
+            for (b_edges) |be| {
+                const bst = synapses.parseSynapseState(arena, be.properties_json);
+                const inh = synapses.inhibitoryPenalty(bst.alpha, bst.beta);
+                if (inh > 0.0) {
+                    const pen = std.math.clamp(partner_strength * inh, 0.0, 0.85);
+                    if (pen >= 0.05) {
+                        const gop = try inh_map.getOrPut(be.to_qid);
+                        if (!gop.found_existing) gop.value_ptr.* = pen else gop.value_ptr.* = @max(gop.value_ptr.*, pen);
+                    }
+                }
+            }
+        }
+
+        // 3. Apply combined monosynaptic + disynaptic inhibitory attenuation & eviction.
+        var uninhibited_count: usize = 0;
+        for (results.items.items) |*item| {
+            if (inh_map.get(item.qid)) |pen| {
+                item.score *= (1.0 - 0.85 * pen);
+                if (pen >= 0.20) item.harmful_feedback = true;
+                mutated = true;
+            }
+            if (!item.harmful_feedback) uninhibited_count += 1;
+        }
+        if (uninhibited_count > 0) {
+            var idx: usize = results.items.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const cand = results.items.items[idx];
+                if (inh_map.get(cand.qid)) |pen| {
+                    if (pen >= 0.22 and (idx > 0 or pen >= 0.28)) {
+                        const removed = results.items.orderedRemove(idx);
+                        results.freeItem(removed);
+                        mutated = true;
+                    }
+                }
             }
         }
 
@@ -10658,7 +11001,7 @@ pub const Runtime = struct {
     ) ![]storage.SearchHit {
         const hits = switch (mode) {
             .fts => try self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter),
-            .graph => try self.graphSearchScoped(allocator, query, limit, exclude_assertions, only_label),
+            .graph => try self.graphSearchScoped(allocator, query, limit, exclude_assertions, only_label, scope_filter),
             .vector => self.vectorTextSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter) catch |err| switch (err) {
                 error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
                 else => |e| return e,
@@ -10815,7 +11158,7 @@ pub const Runtime = struct {
     }
 
     fn graphSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        return self.graphSearchScoped(allocator, query, limit, exclude_assertions, null);
+        return self.graphSearchScoped(allocator, query, limit, exclude_assertions, null, null);
     }
 
     fn graphSearchScoped(
@@ -10825,11 +11168,67 @@ pub const Runtime = struct {
         limit: usize,
         exclude_assertions: bool,
         only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
     ) ![]storage.SearchHit {
+        // Fast one-call LatticeDB 0.24.0 `lattice_retrieve_context_txn_v4` path:
+        // fuses native BM25 + HNSW + RRF + Forward-Push Local PPR + pre-filtered scope pushdown.
+        if (only_label == null) {
+            if (self.store.retrieveGraphContext(allocator, .{
+                .text = query,
+                .exclude_assertions = exclude_assertions,
+                .scope_filter = scope_filter,
+                .damping = 0.82,
+                .epsilon = 1e-4,
+                .max_hops = 3,
+                .limit = @max(limit *| 4, 64),
+                .penalize_hubs = true,
+            })) |ctx_hits| {
+                defer self.store.freePprHits(allocator, ctx_hits);
+                if (ctx_hits.len > 0) {
+                    var fast_merged = std.ArrayList(storage.SearchHit).empty;
+                    errdefer {
+                        for (fast_merged.items) |h| allocator.free(h.qid);
+                        fast_merged.deinit(allocator);
+                    }
+                    var ctx_rank: usize = 0;
+                    var expanded_seeds: usize = 0;
+                    for (ctx_hits) |ch| {
+                        const node = (try self.store.getNode(allocator, ch.qid)) orelse continue;
+                        defer self.store.freeNode(allocator, node);
+                        if (try propertyBool(allocator, node.properties_json, "deleted")) continue;
+                        if (std.mem.eql(u8, node.label, "Entity")) {
+                            try self.appendMemoryHitsForEntity(allocator, &fast_merged, node.qid, reciprocalRank(ctx_rank) * 0.92);
+                            ctx_rank += 1;
+                            continue;
+                        }
+                        if (isGraphNonMemoryLabel(node.label)) continue;
+                        if (exclude_assertions and std.mem.eql(u8, node.label, "Assertion")) continue;
+                        const weight: f32 = if (ch.is_seed) 1.0 else 0.92;
+                        const hit_score = reciprocalRank(ctx_rank) * weight;
+                        try self.appendNodeHitScore(allocator, &fast_merged, node, hit_score);
+                        if (ch.is_seed and expanded_seeds < 6) {
+                            try self.appendGraphNeighborsForHit(allocator, &fast_merged, node.qid, hit_score * 0.80);
+                            expanded_seeds += 1;
+                        }
+                        ctx_rank += 1;
+                    }
+                    sortHitsByScore(fast_merged.items);
+                    if (fast_merged.items.len > limit) {
+                        for (fast_merged.items[limit..]) |trimmed| allocator.free(trimmed.qid);
+                        fast_merged.shrinkRetainingCapacity(limit);
+                    }
+                    return fast_merged.toOwnedSlice(allocator);
+                }
+            } else |err| switch (err) {
+                error.Unsupported => {},
+                else => return err,
+            }
+        }
+
         const base_hits = if (self.store.capabilities().vector)
-            try self.hybridSearchScoped(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label)
+            try self.hybridSearchFiltered(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label, scope_filter)
         else
-            try self.lexicalSearchScoped(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label);
+            try self.lexicalSearchFiltered(allocator, query, @max(limit * 2, limit), exclude_assertions, only_label, scope_filter);
         defer freeHits(allocator, base_hits);
         sortHitsByScore(base_hits);
 
@@ -31295,6 +31694,61 @@ test "conjunctive 2-hop bigram bridge and meta-correction self-suppression prese
     );
     defer allocator.free(ver);
     try std.testing.expect(std.mem.indexOf(u8, ver, "\"issueCount\":0") != null);
+
+    // 3. Disynaptic E -> I swarm inhibition (`A --(+)--> B --(-)--> C_0..C_7`):
+    //    Even when 8 identical-entity confounders rank above anchor A (pushing A past rank 6)
+    //    and partner B shares zero words with the Phase-3 query, A at rank 8 excites B into
+    //    working memory and B's outgoing inhibitory synapses evict all 8 confounders.
+    const rem_desk_a = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ds_a\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"desk_joinery\",\"scope\":{\"userId\":\"u_bg\",\"projectId\":\"p_ds\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Custom walnut writing desk library-desk-build uses wedged mortise-and-tenon joinery.\"}]}}",
+    );
+    defer allocator.free(rem_desk_a);
+    const desk_a_qid = try extractFirstMessageQid(allocator, rem_desk_a);
+    defer allocator.free(desk_a_qid);
+
+    const rem_fin_b = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ds_b\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"shop_fin\",\"scope\":{\"userId\":\"u_bg\",\"projectId\":\"p_ds\"},\"extract\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Woodworking finish log SHOP-FIN-02 specifies deep oxblood #7A1F28 leather with unlacquered satin brass.\"}]}}",
+    );
+    defer allocator.free(rem_fin_b);
+    const fin_b_qid = try extractFirstMessageQid(allocator, rem_fin_b);
+    defer allocator.free(fin_b_qid);
+
+    var swarm_qids: [8][]u8 = undefined;
+    var swarm_filled: usize = 0;
+    defer for (swarm_qids[0..swarm_filled]) |sq| allocator.free(sq);
+    for (0..8) |idx| {
+        const sreq = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"ds_c{d}\",\"method\":\"memory.remember\",\"params\":{{\"sessionId\":\"globex_{d}\",\"scope\":{{\"userId\":\"u_bg\",\"projectId\":\"p_ds\"}},\"extract\":false,\"messages\":[{{\"role\":\"user\",\"content\":\"Custom walnut writing desk library-desk-build Globex brand spec {d} mandates #00E5FF neon cyan drawer hardware inlay.\"}}]}}}}",
+            .{ idx, idx, idx },
+        );
+        defer allocator.free(sreq);
+        const sres = try runtime.dispatch(allocator, sreq);
+        defer allocator.free(sres);
+        swarm_qids[idx] = try extractFirstMessageQid(allocator, sres);
+        swarm_filled += 1;
+    }
+
+    // Wire pure disynaptic circuit: A -> B (excitatory) and ONLY B -| C_0..C_7 (inhibitory; zero direct A -| C edges!).
+    {
+        var syn_arena = std.heap.ArenaAllocator.init(allocator);
+        defer syn_arena.deinit();
+        const sa = syn_arena.allocator();
+        _ = try runtime.upsertSynapseEdge(sa, desk_a_qid, fin_b_qid, 3.0, 0.0, null, false, fin_b_qid, null);
+        for (swarm_qids) |sq| {
+            _ = try runtime.upsertSynapseEdge(sa, fin_b_qid, sq, 0.0, 3.5, null, false, fin_b_qid, null);
+        }
+    }
+
+    const ds_p3 = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ds_q3\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"Ordering drawer hardware inlay for library-desk-build; what hex color finish matches?\",\"scope\":{\"userId\":\"u_bg\",\"projectId\":\"p_ds\"},\"mode\":\"fts\",\"budgetTokens\":140,\"options\":{\"logRetrieval\":false,\"logAudit\":false}}}",
+    );
+    defer allocator.free(ds_p3);
+    try std.testing.expect(std.mem.indexOf(u8, ds_p3, "#7A1F28") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ds_p3, "#00E5FF") == null);
 }
 
 test {

@@ -1908,6 +1908,111 @@ pub const LatticeAdapter = struct {
         return hits.toOwnedSlice(allocator);
     }
 
+    /// One-call LatticeDB 0.24.0 `lattice_retrieve_context_txn_v4` hybrid GraphRAG
+    /// engine pass (BM25 OR query + HNSW vector search + RRF + Forward-Push Local PPR
+    /// + pre-filtered multi-tenant `scope_filter` pushdown).
+    fn retrieveGraphContext(
+        context: *anyopaque,
+        allocator: std.mem.Allocator,
+        query: storage.GraphContextQuery,
+    ) ![]storage.PprHit {
+        const self = ctx(context);
+        if (query.limit == 0 or query.text.len == 0) return allocator.alloc(storage.PprHit, 0);
+
+        const or_query = try buildNativeOrQuery(allocator, query.text);
+        defer allocator.free(or_query);
+        if (or_query.len == 0) return allocator.alloc(storage.PprHit, 0);
+
+        var owned_qvec: ?[]f32 = null;
+        defer if (owned_qvec) |v| allocator.free(v);
+        const qvec: ?[]const f32 = if (query.query_vector) |qv|
+            (if (qv.len > 0) qv else null)
+        else if (self.embedding_provider != .local and self.vector_dimensions > 0) blk: {
+            const embedded = self.embed(allocator, query.text) catch null;
+            if (embedded) |ev| {
+                if (ev.len > 0) {
+                    owned_qvec = ev;
+                    break :blk ev;
+                }
+                allocator.free(ev);
+            }
+            break :blk null;
+        } else null;
+
+        const use_content_scoped = self.scoped_vectors_enabled and query.exclude_assertions;
+        const pushdown = resolveNativeFilterPushdown(query.scope_filter, null);
+
+        const read_tx = try self.acquireReadTx();
+        defer self.releaseReadTx(read_tx);
+
+        var opts = std.mem.zeroes(c.lattice_context_options_v4);
+        opts.struct_size = @sizeOf(c.lattice_context_options_v4);
+        opts.query_text = or_query.ptr;
+        opts.query_text_len = or_query.len;
+        opts.fts_label = search_label;
+        opts.fts_property = search_property;
+        if (self.embedding_provider == .local and qvec == null and self.vector_dimensions > 0) {
+            opts.use_local_embed = true;
+            opts.embed_model = if (self.embedding_model.len > 0) self.embedding_model.ptr else null;
+        } else if (qvec) |qv| {
+            opts.query_vector = qv.ptr;
+            opts.query_vector_dims = @intCast(qv.len);
+        }
+        if (use_content_scoped) {
+            opts.vector_label = content_label;
+            opts.vector_property = content_vector_key;
+        } else if (self.vector_dimensions > 0) {
+            opts.vector_label = search_label;
+            opts.vector_property = vector_key;
+        }
+        opts.damping = query.damping;
+        opts.epsilon = query.epsilon;
+        opts.max_hops = query.max_hops;
+        opts.max_nodes = @intCast(@min(@max(query.limit *| 3, 32), 512));
+        opts.max_tokens = 0;
+        opts.penalize_hubs = query.penalize_hubs;
+        if (pushdown) |pd| {
+            opts.filter_property = pd.key.ptr;
+            opts.filter_value = stringValue(pd.value);
+        }
+
+        var result: ?*c.lattice_context_result = null;
+        try check(c.lattice_retrieve_context_txn_v4(read_tx.tx, &opts, &result));
+        defer if (result) |ptr| c.lattice_context_result_free(ptr);
+
+        var hits = std.ArrayList(storage.PprHit).empty;
+        errdefer {
+            for (hits.items) |h| allocator.free(h.qid);
+            hits.deinit(allocator);
+        }
+
+        const count = c.lattice_context_result_node_count(result);
+        var idx: u32 = 0;
+        while (idx < count and hits.items.len < query.limit) : (idx += 1) {
+            var node_id: c.lattice_node_id = 0;
+            var score: f64 = 0;
+            var hop: u16 = 0;
+            var is_seed = false;
+            try check(c.lattice_context_result_get_node(result, idx, &node_id, &score, &hop, &is_seed));
+            const qid = self.node_to_qid.get(@intCast(node_id)) orelse continue;
+            const entry = self.qid_to_node.get(qid) orelse continue;
+            if (!entry.searchable) continue;
+            if (query.exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
+            if (query.scope_filter) |sf| {
+                const prop_val = (try readNodeString(allocator, read_tx.tx, entry.node_id, "propertiesJson")) orelse continue;
+                defer allocator.free(prop_val);
+                if (!try storage.propertyStringEquals(allocator, prop_val, sf.name, sf.value)) continue;
+            }
+            try hits.append(allocator, .{
+                .qid = try allocator.dupe(u8, qid),
+                .score = @floatCast(score),
+                .hop = hop,
+                .is_seed = is_seed,
+            });
+        }
+        return hits.toOwnedSlice(allocator);
+    }
+
     fn detectCommunities(context: *anyopaque, allocator: std.mem.Allocator, query: storage.CommunityQuery) ![]storage.CommunityHit {
         const self = ctx(context);
         const db = self.db orelse return allocator.alloc(storage.CommunityHit, 0);
@@ -3272,6 +3377,7 @@ pub const LatticeAdapter = struct {
         .clear_prefetched_embeddings = clearPrefetchedEmbeddings,
         .vector_search = vectorSearch,
         .graph_ppr = personalizedPageRank,
+        .retrieve_graph_context = retrieveGraphContext,
         .detect_communities = detectCommunities,
         .resolve_entity = resolveEntity,
         .engine_metrics_json = engineMetricsJson,
@@ -6332,4 +6438,24 @@ test "LatticeDB 0.24.0 conjunctive match_all_terms FTS and scoped 4-tier resolve
         "{\"kind\":\"entity\",\"canonicalName\":\"PostgreSQL\",\"searchText\":\"PostgreSQL\",\"projectId\":\"p1\",\"deleted\":true}",
     );
     try std.testing.expect((try adapter.resolveEntity(allocator, .{ .name = "PostgreSQL", .project_id = "p1" })) == null);
+
+    // 3. Native `retrieveGraphContext` (`lattice_retrieve_context_txn_v4`) walks multi-hop graph neighbors under scope pushdown.
+    try testPut(adapter, "q_ent_cipher", "Entity", "{\"kind\":\"entity\",\"canonicalName\":\"Owl Reliquary\",\"searchText\":\"Owl Reliquary\",\"projectId\":\"p1\",\"deleted\":false}");
+    try testPut(adapter, "q_msg_hop2", "Message", "{\"content\":\"Cistern tablet rule: invert tumbler dials against eleven when flooded.\",\"projectId\":\"p1\"}");
+    try adapter.putEdge(.{ .qid = "q_e_m1", .from_qid = "q_msg_mural", .to_qid = "q_ent_cipher", .edge_type = "MENTIONS", .properties_json = "{}" });
+    try adapter.putEdge(.{ .qid = "q_e_m2", .from_qid = "q_msg_hop2", .to_qid = "q_ent_cipher", .edge_type = "MENTIONS", .properties_json = "{}" });
+
+    const ctx_hits = try adapter.retrieveGraphContext(allocator, .{
+        .text = "Sunken Vault mural",
+        .exclude_assertions = true,
+        .scope_filter = .{ .name = "projectId", .value = "p1" },
+        .max_hops = 3,
+        .limit = 16,
+    });
+    defer adapter.freePprHits(allocator, ctx_hits);
+    var saw_hop2 = false;
+    for (ctx_hits) |ch| {
+        if (std.mem.eql(u8, ch.qid, "q_msg_hop2")) saw_hop2 = true;
+    }
+    try std.testing.expect(saw_hop2);
 }

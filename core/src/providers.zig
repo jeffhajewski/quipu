@@ -1473,8 +1473,9 @@ pub const answer_reasoning_system_prompt =
     \\4. Use any pre-computed "Time between them:" spans in <threads> and verify date, duration and age arithmetic step by step from the stated dates and the current date.
     \\5. The assistant's own earlier replies are valid evidence for questions about what was said, suggested or recommended.
     \\6. For recommendation or advice questions, ground the suggestions in the user's specific stated preferences, past experiences and constraints; such a question is answerable when that context exists.
-    \\7. Check the question's premise against the evidence. If the question names something the memory does not contain, even a near miss such as a similar activity, place or name, it is a false premise: say what is actually known instead of answering about the related item.
-    \\8. Set answerable to false only when, after this review, the evidence truly lacks the answer.
+    \\7. Distinguish the user's own personal beliefs, habits, and decisions from third-party/client mandates, gifts for others, coworker quotes, or unit-test fixtures; when distractors appear alongside personal evidence, explicitly discount them rather than blending them into the user's own profile.
+    \\8. Check the question's premise against the evidence. If the question names something the memory does not contain, even a near miss such as a similar activity, place or name, it is a false premise: say what is actually known instead of answering about the related item. When multi-step clues provide a solid partial deduction, state the grounded deduction and note any missing modifier rather than discarding verified clues.
+    \\9. Set answerable to false only when, after this review, the evidence truly lacks the answer.
     \\Respect dates, speakers, negation and uncertainty. Use the current date and any time references, when given, to resolve relative times.
     \\The answer must be concise but complete, include every requested part, and leave out the reasoning.
     \\Return only JSON, with reasoning first: {"reasoning":"...","answer":"...","answerable":true,"supportQids":["..."],"confidence":0.0}

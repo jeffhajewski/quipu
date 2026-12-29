@@ -1094,7 +1094,7 @@ fn rerankerEndpointFromConfig(
         return .{
             .kind = .callback,
             .name = "lattice-local-reranker",
-            .model = resolved_model orelse "bge-small",
+            .model = resolved_model orelse "ms-marco-minilm",
             .rerank_callback = .{
                 .context = ctx,
                 .rerank = LocalLatticeRerankContext.call,

@@ -371,6 +371,18 @@ pub const PprHit = struct {
     is_seed: bool,
 };
 
+pub const GraphContextQuery = struct {
+    text: []const u8,
+    query_vector: ?[]const f32 = null,
+    exclude_assertions: bool = false,
+    scope_filter: ?PropertyMatch = null,
+    damping: f64 = 0.82,
+    epsilon: f64 = 1e-4,
+    max_hops: u16 = 3,
+    limit: usize = 64,
+    penalize_hubs: bool = true,
+};
+
 pub const Capabilities = struct {
     backend: []const u8 = "memory",
     durable: bool = false,
@@ -462,6 +474,7 @@ pub const Adapter = struct {
         clear_prefetched_embeddings: *const fn (*anyopaque) void,
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
         graph_ppr: ?*const fn (*anyopaque, std.mem.Allocator, PprQuery) anyerror![]PprHit = null,
+        retrieve_graph_context: ?*const fn (*anyopaque, std.mem.Allocator, GraphContextQuery) anyerror![]PprHit = null,
         detect_communities: ?*const fn (*anyopaque, std.mem.Allocator, CommunityQuery) anyerror![]CommunityHit = null,
         resolve_entity: ?*const fn (*anyopaque, std.mem.Allocator, EntityResolveQuery) anyerror!?EntityResolveResult = null,
         engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
@@ -567,6 +580,11 @@ pub const Adapter = struct {
     pub fn personalizedPageRank(self: Adapter, allocator: std.mem.Allocator, query: PprQuery) ![]PprHit {
         const ppr_fn = self.vtable.graph_ppr orelse return error.Unsupported;
         return ppr_fn(self.context, allocator, query);
+    }
+
+    pub fn retrieveGraphContext(self: Adapter, allocator: std.mem.Allocator, query: GraphContextQuery) ![]PprHit {
+        const ctx_fn = self.vtable.retrieve_graph_context orelse return error.Unsupported;
+        return ctx_fn(self.context, allocator, query);
     }
 
     pub fn freePprHits(_: Adapter, allocator: std.mem.Allocator, hits: []const PprHit) void {
