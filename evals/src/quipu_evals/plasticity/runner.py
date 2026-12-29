@@ -359,6 +359,8 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
         provider: str = "openrouter",
         llm_model: str = "anthropic/claude-haiku-4.5",
         embedding_model: str = "openai/text-embedding-3-small",
+        llm_base_url: str | None = None,
+        llm_api_key: str | None = None,
         scope_project: str = "plasticity_stream",
         seed_checkpoint_db: Path | None = None,
     ) -> None:
@@ -377,7 +379,7 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
             self.seeded_from_checkpoint = True
 
         if offline_ci_mode:
-            extra_args = (
+            base_args: list[str] = [
                 "--config",
                 "/dev/null",
                 "--db",
@@ -387,10 +389,24 @@ class QuipuSynapticDaemonStore(PlasticityArmStore):
                 "--entity-provider",
                 "deterministic",
                 "--cognition-mode",
-                "deterministic",
+                "auto" if llm_base_url else "deterministic",
                 "--background",
                 "off",
-            )
+            ]
+            if llm_base_url:
+                base_args.extend(
+                    [
+                        "--llm-provider",
+                        provider,
+                        "--llm-model",
+                        llm_model,
+                        "--llm-base-url",
+                        llm_base_url,
+                        "--llm-api-key",
+                        llm_api_key or "test-key",
+                    ]
+                )
+            extra_args = tuple(base_args)
         else:
             extra_args = (
                 "--config",
@@ -636,6 +652,8 @@ def run_plasticity_benchmark(
     provider: str = "openrouter",
     answer_model: str = "anthropic/claude-haiku-4.5",
     embedding_model: str = "openai/text-embedding-3-small",
+    llm_base_url: str | None = None,
+    llm_api_key: str | None = None,
     offline_ci_mode: bool = False,
     quipu_binary: Path | None = None,
     db_dir: Path | None = None,
@@ -687,6 +705,8 @@ def run_plasticity_benchmark(
                     provider=provider,
                     llm_model=answer_model,
                     embedding_model=embedding_model,
+                    llm_base_url=llm_base_url,
+                    llm_api_key=llm_api_key,
                     scope_project=scope_proj,
                     seed_checkpoint_db=phase0_ckpt if phase0_ckpt.exists() else None,
                 )

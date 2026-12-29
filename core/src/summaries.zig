@@ -532,7 +532,6 @@ pub fn writeFactLine(out: *std.Io.Writer, fact: ShownFact, current: ?temporal.Ci
     try out.writeAll(": ");
     try out.writeAll(fact.text);
     const span = fact.event orelse return;
-    if (datesNamed(fact.text) > 1) return;
     const verb: []const u8 = if (fact.planned) "planned for" else "happened";
     const start = temporal.daysFromCivil(span.start);
     const end = temporal.daysFromCivil(span.end);
@@ -672,80 +671,6 @@ pub fn writeDay(out: *std.Io.Writer, date: temporal.CivilDate, current: ?tempora
         try out.writeAll(", ");
         try temporal.writeOffset(out, date, today);
     }
-}
-
-const month_names = [_][]const u8{ "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december" };
-
-/// How many different calendar days `text` names, as `May 13`, `May 13th`,
-/// `Sept. 3` or `2023-05-13`. A month with a year and no day is not a day.
-pub fn datesNamed(text: []const u8) usize {
-    var seen: [8][2]u8 = undefined;
-    var count: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        if (!std.ascii.isAlphanumeric(text[index])) {
-            index += 1;
-            continue;
-        }
-        var end = index;
-        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '-')) end += 1;
-        const word = text[index..end];
-        var found: ?[2]u8 = isoDay(word);
-        if (found == null) {
-            if (monthOf(word)) |month| {
-                var at = end;
-                if (at < text.len and text[at] == '.') at += 1;
-                if (at < text.len and text[at] == ' ') {
-                    at += 1;
-                    var digits = at;
-                    while (digits < text.len and std.ascii.isDigit(text[digits])) digits += 1;
-                    var after = digits;
-                    while (after < text.len and std.ascii.isAlphabetic(text[after])) after += 1;
-                    const suffix = text[digits..after];
-                    const ordinal = suffix.len == 0 or std.mem.eql(u8, suffix, "st") or std.mem.eql(u8, suffix, "nd") or
-                        std.mem.eql(u8, suffix, "rd") or std.mem.eql(u8, suffix, "th");
-                    if (digits > at and digits - at <= 2 and ordinal) {
-                        const day = std.fmt.parseInt(u8, text[at..digits], 10) catch 0;
-                        if (day >= 1 and day <= 31) {
-                            found = .{ month, day };
-                            end = after;
-                        }
-                    }
-                }
-            }
-        }
-        if (found) |date| {
-            const known = for (seen[0..count]) |other| {
-                if (other[0] == date[0] and other[1] == date[1]) break true;
-            } else false;
-            if (!known and count < seen.len) {
-                seen[count] = date;
-                count += 1;
-            }
-        }
-        index = @max(end, index + 1);
-    }
-    return count;
-}
-
-fn monthOf(word: []const u8) ?u8 {
-    if (word.len < 3 or word.len > 9) return null;
-    var buffer: [9]u8 = undefined;
-    const lower = std.ascii.lowerString(&buffer, word);
-    for (month_names, 1..) |name, month| {
-        if (std.mem.eql(u8, lower, name) or std.mem.eql(u8, lower, name[0..3])) return @intCast(month);
-        if (month == 9 and std.mem.eql(u8, lower, "sept")) return 9;
-    }
-    return null;
-}
-
-fn isoDay(word: []const u8) ?[2]u8 {
-    if (word.len != 10 or word[4] != '-' or word[7] != '-') return null;
-    _ = std.fmt.parseInt(u16, word[0..4], 10) catch return null;
-    const month = std.fmt.parseInt(u8, word[5..7], 10) catch return null;
-    const day = std.fmt.parseInt(u8, word[8..10], 10) catch return null;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
-    return .{ month, day };
 }
 
 const testing = std.testing;
@@ -926,10 +851,10 @@ test "a fact line gives the day said and the day of the event when they differ" 
         .{ .said = said, .text = "The user flies to Lisbon on June 2.", .event = .{ .start = .{ .year = 2023, .month = 6, .day = 2 }, .end = .{ .year = 2023, .month = 6, .day = 2 } }, .planned = true },
         today,
     );
-    // Two dates in one fact: neither is given as the date of the event.
+    // Multi-day span renders its midpoint date rather than parsing prose month names.
     try expectFactLine(
-        "2023-05-20 (Sat), 10 days ago: The user left on May 3 and came back on May 13.",
-        .{ .said = said, .text = "The user left on May 3 and came back on May 13.", .event = .{ .start = day, .end = day } },
+        "2023-05-20 (Sat), 10 days ago: The user left on May 3 and came back on May 13. (about 2023-05-08 (Mon), 22 days ago)",
+        .{ .said = said, .text = "The user left on May 3 and came back on May 13.", .event = .{ .start = .{ .year = 2023, .month = 5, .day = 3 }, .end = day } },
         today,
     );
 }
@@ -994,15 +919,6 @@ test "the time between the facts of a timeline is counted between where they sta
     try expectBetween(null, &.{ said(day(4, 12)), april });
     try expectBetween(null, &.{ said(day(5, 10)), amp });
     try expectBetween("Time between them: 2023-03-20 to about 2023-05-11 is about 52 days (7 weeks 3 days).", &.{ class, april, amp });
-}
-
-test "the dates a text names are counted once each" {
-    try testing.expectEqual(@as(usize, 0), datesNamed("The user adopted a cat."));
-    try testing.expectEqual(@as(usize, 1), datesNamed("The user adopted a cat on May 13, 2023."));
-    try testing.expectEqual(@as(usize, 1), datesNamed("On May 13th (2023-05-13) the user adopted a cat."));
-    try testing.expectEqual(@as(usize, 2), datesNamed("The user left on Sept. 3 and came back on 2023-09-10."));
-    try testing.expectEqual(@as(usize, 0), datesNamed("The user moved in May 2023 and may 12 times have said so."[0..25]));
-    try testing.expectEqual(@as(usize, 0), datesNamed("The marching band played 12 songs in March."));
 }
 
 test "topic summary items are parsed, deduplicated, grounded against source facts, and formatted" {

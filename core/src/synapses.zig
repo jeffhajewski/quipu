@@ -446,211 +446,6 @@ pub fn parseLlmAttribution(
     };
 }
 
-/// Domain-neutral conversational pragmatics fallback used when running in
-/// deterministic mode or when no external chat provider is configured.
-pub fn classifyFollowupDeterministic(
-    arena: std.mem.Allocator,
-    query: []const u8,
-    candidates: []const CandidateBrief,
-    assistant_reply: []const u8,
-    user_followup: []const u8,
-) !AttributionDecision {
-    if (candidates.len == 0) return .{};
-    const follow_clean = stripLeadingBracketTag(user_followup);
-    if (follow_clean.len == 0) return .{};
-
-    const q_toks = try cognition.contentTokenSet(arena, query);
-    const a_toks = try cognition.contentTokenSet(arena, assistant_reply);
-    const f_toks = try cognition.contentTokenSet(arena, follow_clean);
-
-    // 1. Identify which candidates were actually grounded in the assistant's reply (or marked cited_by_reader).
-    var grounded = std.ArrayList([]const u8).empty;
-    var cand_tok_sets = try arena.alloc([]const []const u8, candidates.len);
-    for (candidates, 0..) |c, idx| {
-        cand_tok_sets[idx] = try cognition.contentTokenSet(arena, c.text);
-        if (c.cited_by_reader) {
-            try grounded.append(arena, c.qid);
-            continue;
-        }
-        if (a_toks.len > 0 and sharedTokenCount(a_toks, cand_tok_sets[idx]) >= 2) {
-            try grounded.append(arena, c.qid);
-        }
-    }
-    if (grounded.items.len == 0) {
-        for (candidates[0..@min(candidates.len, 2)]) |c| try grounded.append(arena, c.qid);
-    }
-
-    const explicit_shift_cues = [_][]const u8{
-        "unrelated",       "different topic", "change of subject", "switching gears",
-        "pause that",      "never mind that", "separate question", "by the way what time",
-        "remind me when",
-    };
-    for (explicit_shift_cues) |cue| {
-        if (std.ascii.indexOfIgnoreCase(follow_clean, cue) != null) {
-            return .{ .outcome = .neutral_topic_shift };
-        }
-    }
-
-    const selective_reject_cues = [_][]const u8{
-        "ignore the",    "drop the",       "exclude",       "skip the",
-        "wasn't my",     "was not my",     "not my own",    "not for me",
-        "just a vendor", "vendor quirk",   "client mandate", "brand spec",
-        "for a client",  "was a gift",     "stick to the",  "except the",
-        "aside from",
-    };
-    var has_selective_reject = false;
-    for (selective_reject_cues) |cue| {
-        if (std.ascii.indexOfIgnoreCase(follow_clean, cue) != null) {
-            has_selective_reject = true;
-            break;
-        }
-    }
-    if (has_selective_reject) {
-        const affirm_pivots = [_][]const u8{
-            "stick to",   "keep the",   "keep our",  "keep my",
-            "use our",    "use my",     "use the",   "only use",
-            "prefer our", "prefer my",  "go with",   "rely on",
-        };
-        var reject_span: []const u8 = follow_clean;
-        var affirm_span: []const u8 = "";
-        for (affirm_pivots) |piv| {
-            if (std.ascii.indexOfIgnoreCase(follow_clean, piv)) |pidx| {
-                if (pidx > 0) {
-                    reject_span = follow_clean[0..pidx];
-                    affirm_span = follow_clean[pidx..];
-                    break;
-                }
-            }
-        }
-        const rej_toks = try cognition.contentTokenSet(arena, reject_span);
-        const aff_toks = if (affirm_span.len > 0)
-            try cognition.contentTokenSet(arena, affirm_span)
-        else
-            &[_][]const u8{};
-
-        var specific_rej = std.ArrayList([]const u8).empty;
-        for (rej_toks) |rt| {
-            if (sliceContainsStr(q_toks, rt)) continue;
-            if (sliceContainsStr(aff_toks, rt)) continue;
-            try specific_rej.append(arena, rt);
-        }
-        const active_rej = if (specific_rej.items.len > 0) specific_rej.items else rej_toks;
-
-        var rejected = std.ArrayList([]const u8).empty;
-        var confirmed = std.ArrayList([]const u8).empty;
-        for (candidates, 0..) |c, idx| {
-            const rej_hits = sharedTokenCount(active_rej, cand_tok_sets[idx]);
-            const aff_hits = sharedTokenCount(aff_toks, cand_tok_sets[idx]);
-            if (rej_hits >= 1 and rej_hits > aff_hits) {
-                try rejected.append(arena, c.qid);
-            } else if (aff_hits >= 1 or sliceContainsStr(grounded.items, c.qid)) {
-                try confirmed.append(arena, c.qid);
-            }
-        }
-        if (rejected.items.len > 0) {
-            if (confirmed.items.len == 0 and candidates.len > 0) {
-                for (candidates) |c| {
-                    if (!sliceContainsStr(rejected.items, c.qid)) {
-                        try confirmed.append(arena, c.qid);
-                        break;
-                    }
-                }
-            }
-            return .{
-                .outcome = .selective_correction,
-                .confirmed_qids = try confirmed.toOwnedSlice(arena),
-                .rejected_qids = try rejected.toOwnedSlice(arena),
-            };
-        }
-    }
-
-    const nudge_cues = [_][]const u8{
-        "wait",          "hold on",       "careful",        "cross-check",
-        "check our",     "remember our",  "didn't we",      "didnt we",
-        "forgot",        "overlooked",    "won't that",     "wont that",
-        "before final",  "what about our", "violates our",
-    };
-    var has_nudge = false;
-    for (nudge_cues) |cue| {
-        if (std.ascii.indexOfIgnoreCase(follow_clean, cue) != null) {
-            has_nudge = true;
-            break;
-        }
-    }
-    if (has_nudge) {
-        const nudge_meta_stopwords = [_][]const u8{
-            "wait",        "hold",        "careful",     "cross",
-            "check",       "cross-check", "remember",    "earlier",
-            "before",      "prior",       "forgot",      "overlooked",
-            "finalizing",  "committing",  "allowing",    "picking",
-            "choosing",    "about",       "note",        "memo",
-        };
-        var novel = std.ArrayList(u8).empty;
-        var novel_count: usize = 0;
-        for (f_toks) |ft| {
-            if (sliceContainsStr(q_toks, ft)) continue;
-            if (sliceContainsStr(&nudge_meta_stopwords, ft)) continue;
-            if (novel_count > 0) try novel.append(arena, ' ');
-            try novel.appendSlice(arena, ft);
-            novel_count += 1;
-            if (novel_count >= 16) break;
-        }
-        var anchors = std.ArrayList([]const u8).empty;
-        for (grounded.items[0..@min(grounded.items.len, 2)]) |gq| try anchors.append(arena, gq);
-        return .{
-            .outcome = .missing_context_nudge,
-            .anchor_qids = try anchors.toOwnedSlice(arena),
-            .nudge_search_query = try novel.toOwnedSlice(arena),
-        };
-    }
-
-    const adopt_cues = [_][]const u8{
-        "spot on",       "sounds good",   "makes sense",   "let's go with",
-        "lets go with",  "let's do that", "lets do that",  "perfect",
-        "great",         "exactly",       "love that",     "wire that",
-        "ship that",     "proceed",       "dialing",       "applying that",
-        "order a",       "implementing",  "that works",    "agreed",
-    };
-    var has_adopt_cue = false;
-    for (adopt_cues) |cue| {
-        if (std.ascii.indexOfIgnoreCase(follow_clean, cue) != null) {
-            has_adopt_cue = true;
-            break;
-        }
-    }
-    const overlap_with_turn = sharedTokenCount(f_toks, a_toks) + sharedTokenCount(f_toks, q_toks);
-    if (has_adopt_cue or overlap_with_turn >= 2) {
-        var confirmed = std.ArrayList([]const u8).empty;
-        for (grounded.items[0..@min(grounded.items.len, 4)]) |gq| try confirmed.append(arena, gq);
-        return .{
-            .outcome = .adopted,
-            .confirmed_qids = try confirmed.toOwnedSlice(arena),
-        };
-    }
-
-    return .{ .outcome = .neutral_topic_shift };
-}
-
-fn sharedTokenCount(a: []const []const u8, b: []const []const u8) usize {
-    var count: usize = 0;
-    for (a) |ta| {
-        for (b) |tb| {
-            if (std.mem.eql(u8, ta, tb)) {
-                count += 1;
-                break;
-            }
-        }
-    }
-    return count;
-}
-
-fn sliceContainsStr(list: []const []const u8, needle: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, needle)) return true;
-    }
-    return false;
-}
-
 test "synapse LCB posterior stays strictly zero at prior and weak self-citation, activates on user confirmation" {
     // 1. Uninformative prior -> 0.0 (monotonic cold-start guarantee)
     try std.testing.expectEqual(@as(f32, 0.0), excitatoryWeight(1.0, 1.0));
@@ -696,7 +491,7 @@ test "query cluster deduplication blocks repeated endogenous self-reinforcement"
     try std.testing.expect(excitatoryWeight(exog.next.alpha, exog.next.beta) > 0.15);
 }
 
-test "deterministic conversational pragmatics distinguishes adoption, selective rejection, hindsight nudge, and topic shift" {
+test "LLM attribution parser validates candidate QID grounding across all outcomes and strips hallucinated QIDs" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -707,47 +502,24 @@ test "deterministic conversational pragmatics distinguishes adoption, selective 
         .{ .qid = "q_msg_c", .text = "Client Acme Corp compliance PDF required cobalt navy header.", .cited_by_reader = false },
     };
 
-    // 1. Implicit adoption
-    const adopt = try classifyFollowupDeterministic(
+    const parsed = parseLlmAttribution(
         arena,
-        "What desk trim color should I pick?",
+        "```json\n{\"outcome\":\"selective_correction\",\"confirmedQids\":[\"q_msg_a\",\"q_hallucinated_99\"],\"rejectedQids\":[\"[q_msg_c]\",\"q_fake_2\"],\"anchorQids\":[],\"nudgeSearchQuery\":\"\"}\n```",
         &cands,
-        "Based on your oxblood leather notebook and burgundy ceramic mug, go with deep oxblood-burgundy.",
-        "Spot on — let's go with that architecture and order the stain.",
-    );
-    try std.testing.expectEqual(FollowupOutcome.adopted, adopt.outcome);
-    try std.testing.expectEqual(@as(usize, 2), adopt.confirmed_qids.len);
+    ).?;
+    try std.testing.expectEqual(FollowupOutcome.selective_correction, parsed.outcome);
+    try std.testing.expectEqual(@as(usize, 1), parsed.confirmed_qids.len);
+    try std.testing.expectEqualStrings("q_msg_a", parsed.confirmed_qids[0]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.rejected_qids.len);
+    try std.testing.expectEqualStrings("q_msg_c", parsed.rejected_qids[0]);
 
-    // 2. Selective confounder rejection
-    const reject = try classifyFollowupDeterministic(
+    const nudge = parseLlmAttribution(
         arena,
-        "What color palette fits my personal site?",
+        "{\"outcome\":\"missing_context_nudge\",\"confirmedQids\":[],\"rejectedQids\":[],\"anchorQids\":[\"q_msg_a\"],\"nudgeSearchQuery\":\"hardware flash endurance\"}",
         &cands,
-        "You have used oxblood burgundy and also cobalt navy for Acme Corp.",
-        "Drop the Acme cobalt navy item — that was for a client mandate, stick to the first palette.",
-    );
-    try std.testing.expectEqual(FollowupOutcome.selective_correction, reject.outcome);
-    try std.testing.expectEqual(@as(usize, 1), reject.rejected_qids.len);
-    try std.testing.expectEqualStrings("q_msg_c", reject.rejected_qids[0]);
-
-    // 3. Hindsight missing-context nudge
-    const nudge = try classifyFollowupDeterministic(
-        arena,
-        "Can our kiosk flush cart state on every scan?",
-        cands[0..1],
-        "Flushing on every scan looks straightforward.",
-        "Hold on — cross-check our earlier hardware flash endurance ceiling before finalizing write frequency.",
-    );
+    ).?;
     try std.testing.expectEqual(FollowupOutcome.missing_context_nudge, nudge.outcome);
-    try std.testing.expect(std.mem.indexOf(u8, nudge.nudge_search_query, "flash") != null);
+    try std.testing.expectEqualStrings("hardware flash endurance", nudge.nudge_search_query);
 
-    // 4. Neutral topic shift
-    const shift = try classifyFollowupDeterministic(
-        arena,
-        "What desk trim color should I pick?",
-        &cands,
-        "Deep oxblood-burgundy.",
-        "Unrelated question: remind me when my dentist appointment is tomorrow.",
-    );
-    try std.testing.expectEqual(FollowupOutcome.neutral_topic_shift, shift.outcome);
+    try std.testing.expect(parseLlmAttribution(arena, "{\"outcome\":\"unknown_mode\"}", &cands) == null);
 }
