@@ -27,7 +27,7 @@ const content_vector_key = "contentVec";
 const assertion_label = "Assertion";
 const assertion_vector_key = "assertionVec";
 /// Fields that hold a node's searchable text, in priority order.
-const search_text_fields = [_][]const u8{ "searchText", "content", "text", "name" };
+const search_text_fields = [_][]const u8{ "searchText", "content", "text", "name", "question" };
 /// Lattice's tokenizer ignores tokens outside this length range.
 const min_term_len: usize = 2;
 const max_term_len: usize = 64;
@@ -3462,10 +3462,21 @@ fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object:
     if (jsonBool(object.get("searchable")) == false) return null;
     if (jsonBool(object.get("deleted")) == true) return null;
 
+    const cues_val = object.get("searchCues");
+    const rationale_val = if (std.mem.eql(u8, label, "Inquiry")) object.get("rationale") else null;
+
     for (search_text_fields) |field| {
         const value = jsonString(object.get(field)) orelse continue;
         if (isBlank(value)) continue;
-        return try allocator.dupe(u8, value);
+        if (cues_val == null and rationale_val == null) {
+            return try allocator.dupe(u8, value);
+        }
+        var writer: std.Io.Writer.Allocating = .init(allocator);
+        errdefer writer.deinit();
+        try writer.writer.writeAll(value);
+        if (rationale_val) |rv| try appendStringArrayField(&writer.writer, rv);
+        if (cues_val) |cv| try appendStringArrayField(&writer.writer, cv);
+        return try writer.toOwnedSlice();
     }
 
     const canonical_name = jsonString(object.get("canonicalName")) orelse return null;
@@ -3474,6 +3485,7 @@ fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object:
     errdefer writer.deinit();
     try writer.writer.writeAll(canonical_name);
     try appendStringArrayField(&writer.writer, object.get("aliases"));
+    if (cues_val) |cv| try appendStringArrayField(&writer.writer, cv);
     return try writer.toOwnedSlice();
 }
 
@@ -4331,7 +4343,11 @@ fn isVectorIndexedLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Assertion") or
         std.mem.eql(u8, label, "Core") or
         std.mem.eql(u8, label, "Playbook") or
-        std.mem.eql(u8, label, "Contradiction");
+        std.mem.eql(u8, label, "Contradiction") or
+        std.mem.eql(u8, label, "Mechanism") or
+        std.mem.eql(u8, label, "Hypothesis") or
+        std.mem.eql(u8, label, "CausalRule") or
+        std.mem.eql(u8, label, "Inquiry");
 }
 
 fn isContentVectorIndexedLabel(label: []const u8) bool {

@@ -1346,6 +1346,19 @@ fn isBlankText(text: []const u8) bool {
     return std.mem.trim(u8, text, " \t\r\n").len == 0;
 }
 
+fn appendIndexedValueStrings(writer: *std.Io.Writer, val: ?std.json.Value) !void {
+    const present = val orelse return;
+    switch (present) {
+        .array => |arr| for (arr.items) |item| {
+            if (item == .string and !isBlankText(item.string)) {
+                try writer.print("\n{s}", .{item.string});
+            }
+        },
+        .string => |s| if (!isBlankText(s)) try writer.print("\n{s}", .{s}),
+        else => {},
+    }
+}
+
 fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object: std.json.ObjectMap) !IndexedText {
     if (isExcludedSearchLabel(label)) return .{};
     if (object.get("deleted")) |value| {
@@ -1354,13 +1367,23 @@ fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object:
     if (object.get("searchable")) |value| {
         if (value == .bool and !value.bool) return .{};
     }
-    const fields = [_][]const u8{ "searchText", "content", "text", "name" };
+    const cues_val = object.get("searchCues");
+    const rationale_val = if (std.mem.eql(u8, label, "Inquiry")) object.get("rationale") else null;
+    const fields = [_][]const u8{ "searchText", "content", "text", "name", "question" };
     for (fields) |field| {
         const value = object.get(field) orelse continue;
         switch (value) {
             .string => |text| {
                 if (isBlankText(text)) continue;
-                return tokenize(allocator, text);
+                if (cues_val == null and rationale_val == null) {
+                    return tokenize(allocator, text);
+                }
+                var writer: std.Io.Writer.Allocating = .init(allocator);
+                defer writer.deinit();
+                try writer.writer.writeAll(text);
+                try appendIndexedValueStrings(&writer.writer, rationale_val);
+                try appendIndexedValueStrings(&writer.writer, cues_val);
+                return tokenize(allocator, writer.written());
             },
             else => continue,
         }
@@ -1370,17 +1393,8 @@ fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object:
             var writer: std.Io.Writer.Allocating = .init(allocator);
             defer writer.deinit();
             try writer.writer.writeAll(cn_val.string);
-            if (object.get("aliases")) |aliases_val| {
-                switch (aliases_val) {
-                    .array => |arr| for (arr.items) |item| {
-                        if (item == .string and !isBlankText(item.string)) {
-                            try writer.writer.print("\n{s}", .{item.string});
-                        }
-                    },
-                    .string => |s| if (!isBlankText(s)) try writer.writer.print("\n{s}", .{s}),
-                    else => {},
-                }
-            }
+            try appendIndexedValueStrings(&writer.writer, object.get("aliases"));
+            try appendIndexedValueStrings(&writer.writer, cues_val);
             return tokenize(allocator, writer.written());
         }
     }

@@ -40,10 +40,11 @@ const speaker_facts_task =
 
 /// The reply contract, shared by the first reading and the second.
 const reply_format =
-    \\Return JSON: {"assertions": [{"text": "The user ...", "messageIndex": 0, "quote": "..."},
-    \\{"text": "a fact with relative time resolved to a calendar date", "statedText": "the fact before resolving relative time", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD", "eventStart": "YYYY-MM-DD", "eventEnd": "YYYY-MM-DD", "planned": false}],
+    \\Return JSON: {"assertions": [{"text": "The user ...", "messageIndex": 0, "quote": "...", "searchCues": ["abstract category", "latent theme"]},
+    \\{"text": "a fact with relative time resolved to a calendar date", "statedText": "the fact before resolving relative time", "messageIndex": 1, "quote": "...", "eventDate": "YYYY-MM-DD", "eventStart": "YYYY-MM-DD", "eventEnd": "YYYY-MM-DD", "planned": false, "searchCues": ["2-4 word cue"]}],
     \\"entities": [{"name": "exact entity or symbol name", "type": "person|project|place|artifact|concept", "messageIndex": 0}]}.
     \\Message indices are zero-based. quote is copied character for character from that message: a short contiguous span that supports the fact. Do not add "..." or change its punctuation.
+    \\In "searchCues" (optional; up to 3 short 2-4 word higher-level category, hypernym, or implication tags per assertion), add abstract retrieval terms that someone might ask about when the raw message only mentions concrete instances (for example, mixing a dye or choosing fabric implies cues like "color preference" or "aesthetic palette") without guessing unstated facts.
     \\In "entities" (optional; omit or [] when none), list up to 12 salient named entities, places, projects, tools, artifacts, or compound symbols mentioned in the messages, copying "name" (3..60 chars) verbatim from that message.
     \\Resolve relative temporal expressions in text ("yesterday", "tomorrow", "last week", "two weeks ago", holidays, or non-English equivalents) into explicit calendar dates using conversationTime so each fact stays self-contained on any future date; for vague unplaceable times ("recently", "a while ago"), append "(said on YYYY-MM-DD)" and omit eventDate/eventStart/eventEnd. When text rewrites a relative time, include statedText with the un-resolved phrasing so lexical search still matches how it was said.
     \\eventDate is YYYY-MM-DD when a specific calendar day is known, or YYYY-MM when only the month is known. For multi-day periods or approximate spans ("last weekend", "last week", "two weeks ago", "for the past two weeks"), provide eventStart and eventEnd as inclusive YYYY-MM-DD bounds (omit eventDate unless a single day or month also applies). Omit temporal fields when no time is stated; never guess. Set "planned": true for future plans or events scheduled after conversationTime.
@@ -261,6 +262,13 @@ pub const Claim = struct {
     planned: bool = false,
     /// The model's index was wrong or missing; the quote located the message.
     repaired: bool = false,
+    /// Up to 4 optional latent retrieval cues (`doc2query` category/implication tags) borrowed from `payload`.
+    search_cues: [4][]const u8 = undefined,
+    search_cues_len: u8 = 0,
+
+    pub fn searchCues(self: *const Claim) []const []const u8 {
+        return self.search_cues[0..self.search_cues_len];
+    }
 };
 
 pub const Counts = struct {
@@ -443,6 +451,29 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
 
         const event_start = if (span) |days| try ownDate(allocator, &owned, days.start) else null;
         const event_end = if (span) |days| try ownDate(allocator, &owned, days.end) else null;
+        var cue_buf: [4][]const u8 = undefined;
+        var cue_len: u8 = 0;
+        if (object.get("searchCues")) |cues_val| {
+            if (cues_val == .array) {
+                for (cues_val.array.items) |cv| {
+                    if (cue_len >= 4) break;
+                    const raw_cue = nonBlankString(cv) orelse continue;
+                    const trimmed_cue = std.mem.trim(u8, raw_cue, " \t\r\n");
+                    if (trimmed_cue.len < 3 or trimmed_cue.len > 64) continue;
+                    var dup_cue = false;
+                    for (cue_buf[0..cue_len]) |existing_cue| {
+                        if (std.ascii.eqlIgnoreCase(existing_cue, trimmed_cue)) {
+                            dup_cue = true;
+                            break;
+                        }
+                    }
+                    if (!dup_cue) {
+                        cue_buf[cue_len] = trimmed_cue;
+                        cue_len += 1;
+                    }
+                }
+            }
+        }
         try claims.append(allocator, .{
             .text = text,
             .stated_text = stated_text,
@@ -453,6 +484,8 @@ pub fn ground(allocator: std.mem.Allocator, payload: std.json.Value, messages: [
             .event_end = event_end,
             .planned = planned,
             .repaired = repaired,
+            .search_cues = cue_buf,
+            .search_cues_len = cue_len,
         });
         counts.accepted += 1;
         if (repaired) counts.repaired += 1;
