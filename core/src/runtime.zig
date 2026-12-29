@@ -2,11 +2,13 @@ const std = @import("std");
 const aggregation = @import("aggregation.zig");
 const answer_synthesis = @import("answer_synthesis.zig");
 const build_options = @import("build_options");
+const cartridge = @import("cartridge.zig");
 const cognition = @import("cognition.zig");
 const extractor = @import("extractor.zig");
 const fact_extraction = @import("fact_extraction.zig");
 const fact_updates = @import("fact_updates.zig");
 const forgetting = @import("forgetting.zig");
+const hooks = @import("hooks.zig");
 const in_memory_storage = if (build_options.enable_lattice) struct {} else @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
@@ -126,21 +128,32 @@ const Scope = struct {
     }
 
     fn matchesObject(self: Scope, props: *const ObjectMap) bool {
+        const is_mounted_cartridge = boolField(props, "cartridgeMounted") orelse false;
         if (self.tenant_id) |expected| {
-            const actual = stringField(props, "tenantId") orelse return false;
-            if (!std.mem.eql(u8, actual, expected)) return false;
+            if (stringField(props, "tenantId")) |actual| {
+                if (!std.mem.eql(u8, actual, expected)) return false;
+            } else if (!is_mounted_cartridge) {
+                return false;
+            }
         }
-        if (self.user_id) |expected| {
-            const actual = stringField(props, "userId") orelse return false;
-            if (!std.mem.eql(u8, actual, expected)) return false;
-        }
-        if (self.agent_id) |expected| {
-            const actual = stringField(props, "agentId") orelse return false;
-            if (!std.mem.eql(u8, actual, expected)) return false;
-        }
-        if (self.project_id) |expected| {
-            const actual = stringField(props, "projectId") orelse return false;
-            if (!std.mem.eql(u8, actual, expected)) return false;
+        if (!is_mounted_cartridge) {
+            if (self.user_id) |expected| {
+                const actual = stringField(props, "userId") orelse return false;
+                if (!std.mem.eql(u8, actual, expected)) return false;
+            }
+            if (self.agent_id) |expected| {
+                const actual = stringField(props, "agentId") orelse return false;
+                if (!std.mem.eql(u8, actual, expected)) return false;
+            }
+            if (self.project_id) |expected| {
+                const actual = stringField(props, "projectId") orelse return false;
+                if (!std.mem.eql(u8, actual, expected) and
+                    !std.mem.eql(u8, actual, "global") and
+                    !std.mem.startsWith(u8, actual, "cartridge:"))
+                {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -1215,6 +1228,8 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, method, "memory.core.get")) return self.memoryCoreGet(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.core.update")) return self.memoryCoreUpdate(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.core.consolidate")) return self.memoryCoreConsolidate(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.cartridge.export")) return self.memoryCartridgeExport(allocator, id, params);
+        if (std.mem.eql(u8, method, "memory.cartridge.list")) return self.memoryCartridgeList(allocator, id);
         if (std.mem.eql(u8, method, "system.verify") or std.mem.eql(u8, method, "memory.verify")) return self.systemVerify(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.dashboard.snapshot")) return self.memoryDashboardSnapshot(allocator, id, params);
         if (std.mem.eql(u8, method, "memory.dashboard.events")) return self.memoryDashboardEvents(allocator, id, params);
@@ -1822,6 +1837,33 @@ pub const Runtime = struct {
         else
             null;
         defer if (current_branch) |cb| allocator.free(cb);
+        const cache_layout = hooks.CacheLayout.parse(if (options) |opts| optionalStringField(&opts, "cacheLayout") else null) orelse {
+            return errorResponse(allocator, id, "invalid_request", "options.cacheLayout must be single or two_tier");
+        };
+        const salience_threshold: f64 = blk: {
+            if (options) |opts| {
+                if (opts.get("salienceThreshold")) |st_val| {
+                    switch (st_val) {
+                        .null => break :blk 0.0,
+                        .float => |f| {
+                            if (!std.math.isFinite(f) or f < 0.0 or f > 1.0) {
+                                return errorResponse(allocator, id, "invalid_request", "options.salienceThreshold must be between 0.0 and 1.0");
+                            }
+                            break :blk f;
+                        },
+                        .integer => |i| {
+                            const f: f64 = @floatFromInt(i);
+                            if (f < 0.0 or f > 1.0) {
+                                return errorResponse(allocator, id, "invalid_request", "options.salienceThreshold must be between 0.0 and 1.0");
+                            }
+                            break :blk f;
+                        },
+                        else => return errorResponse(allocator, id, "invalid_request", "options.salienceThreshold must be a number between 0.0 and 1.0"),
+                    }
+                }
+            }
+            break :blk 0.0;
+        };
 
         // The question is embedded once, for the search and for choosing a
         // pattern node.
@@ -2078,6 +2120,36 @@ pub const Runtime = struct {
                     try warnings.append(allocator, "retrieval_stream_write_failed");
                 }
             }
+        }
+
+        if (cache_layout == .two_tier) {
+            var two_tier = try self.buildTwoTierRetrieveOutput(
+                allocator,
+                scope,
+                query,
+                retrieve_mode,
+                results.items.items,
+                context.view(),
+                prompt_opts,
+                salience_threshold,
+            );
+            defer two_tier.deinit(allocator);
+            const response = .{
+                .jsonrpc = "2.0",
+                .id = id,
+                .result = .{
+                    .retrievalId = retrieval_id,
+                    .prompt = prompt,
+                    .context = context.view(),
+                    .items = results.items.items,
+                    .tokenEstimate = token_estimate,
+                    .confidence = if (results.items.items.len > 0) @as(f32, 0.72) else @as(f32, 0.0),
+                    .warnings = warnings.items,
+                    .trace = if (include_trace) trace else null,
+                    .twoTier = two_tier.view(),
+                },
+            };
+            return stringifyAlloc(allocator, response);
         }
 
         const response = .{
@@ -2763,6 +2835,7 @@ pub const Runtime = struct {
             while (try it.next()) |qid| {
                 const node = (try self.store.getNode(arena, qid)) orelse continue;
                 if (try propertyBool(arena, node.properties_json, "deleted")) continue;
+                if (try propertyBool(arena, node.properties_json, "cartridgeMounted")) continue;
                 const sc = try scopeOfNode(arena, node);
                 if (filter_scope) |fs| {
                     if (!scopeMatchesFilter(sc, fs)) continue;
@@ -4326,6 +4399,8 @@ pub const Runtime = struct {
             label: []const u8,
             text: []const u8,
             score: f32,
+            confidence: f64,
+            block: bool = false,
         };
         const DeadEndHit = struct {
             qid: []const u8,
@@ -4333,6 +4408,9 @@ pub const Runtime = struct {
             text: []const u8,
             rejectionReason: []const u8,
             score: f32,
+            failureCount: usize = 1,
+            commandSignature: ?[]const u8 = null,
+            exactCommandMatch: bool = false,
         };
         const PlaybookHit = struct {
             qid: []const u8,
@@ -4509,6 +4587,16 @@ pub const Runtime = struct {
                     const drift_eval = try world_drift.evaluateNodeDriftOnObject(arena, self.options.io, ws_root, current_branch, r_state, &props);
                     score *= drift_eval.score_multiplier;
                     if (score >= 0.48 or (drift_eval.triggersWarning() and score >= 0.28)) {
+                        const rounded_score = @round(score * 1000.0) / 1000.0;
+                        const raw_conf = floatField(&props, "confidence");
+                        const conf: f64 = if (raw_conf) |c|
+                            std.math.clamp(c * @as(f64, drift_eval.score_multiplier), 0.0, 1.0)
+                        else
+                            @as(f64, rounded_score);
+                        const raw_block = (boolField(&props, "block") orelse false) or
+                            std.ascii.eqlIgnoreCase(stringField(&props, "severity") orelse "", "block") or
+                            std.ascii.eqlIgnoreCase(stringField(&props, "severity") orelse "", "critical");
+                        const effective_block = raw_block and !drift_eval.is_suspect and (total_ant == 0 or matched_ant == total_ant);
                         const base_txt = stringField(&props, "text") orelse search_txt;
                         const disp_txt = if (try world_drift.formatPromptDriftPrefix(arena, drift_eval.is_suspect, drift_eval.anchored_branch, current_branch)) |dp|
                             try std.fmt.allocPrint(arena, "{s}{s}", .{ dp, base_txt })
@@ -4518,7 +4606,9 @@ pub const Runtime = struct {
                             .qid = try arena.dupe(u8, node.qid),
                             .label = "CausalRule",
                             .text = disp_txt,
-                            .score = @round(score * 1000.0) / 1000.0,
+                            .score = rounded_score,
+                            .confidence = conf,
+                            .block = effective_block,
                         });
                     }
                 }
@@ -4551,14 +4641,19 @@ pub const Runtime = struct {
                     }
                     if (shared == 0) continue;
                     const score = std.math.clamp(0.62 + entry.value_ptr.* + @as(f32, @floatFromInt(shared)) * 0.08, 0.0, 0.98);
+                    const rounded_score = @round(score * 1000.0) / 1000.0;
                     try landmines.append(arena, .{
                         .qid = try arena.dupe(u8, node.qid),
                         .label = try arena.dupe(u8, node.label),
                         .text = txt,
-                        .score = @round(score * 1000.0) / 1000.0,
+                        .score = rounded_score,
+                        .confidence = @as(f64, rounded_score),
+                        .block = false,
                     });
                 }
             }
+
+            const norm_probe_command = try hooks.normalizeCommandSignature(arena, command);
 
             // 3. Scan `Hypothesis` -> `deadEnds` (`falsified`) & `wakeups` (`open`)
             {
@@ -4610,15 +4705,24 @@ pub const Runtime = struct {
                     }
 
                     if (std.mem.eql(u8, hstate, "falsified")) {
-                        if (matched_trigger != null or shared_toks >= 2 or (shared_toks >= 1 and jacc >= 0.22)) {
-                            const base_s: f32 = if (matched_trigger != null) 0.80 else 0.56;
+                        const cmd_sig = optionalStringField(&props, "commandSignature");
+                        const exact_cmd = if (cmd_sig) |cs| blk: {
+                            const norm_cs = try hooks.normalizeCommandSignature(arena, cs);
+                            break :blk norm_probe_command.len > 0 and std.mem.eql(u8, norm_probe_command, norm_cs);
+                        } else false;
+                        if (exact_cmd or matched_trigger != null or shared_toks >= 2 or (shared_toks >= 1 and jacc >= 0.22)) {
+                            const base_s: f32 = if (exact_cmd) 0.88 else if (matched_trigger != null) 0.80 else 0.56;
                             const score = std.math.clamp(base_s + jacc * 0.25 + @as(f32, @floatFromInt(shared_toks)) * 0.07 + index_boost * 0.25, 0.0, 0.99);
+                            const fail_cnt: usize = @intCast(@max(integerField(&props, "failureCount") orelse 1, 1));
                             try dead_ends.append(arena, .{
                                 .qid = try arena.dupe(u8, node.qid),
                                 .label = "Hypothesis",
                                 .text = txt,
                                 .rejectionReason = stringField(&props, "rejectionReason") orelse "Falsified during prior investigation",
                                 .score = @round(score * 1000.0) / 1000.0,
+                                .failureCount = fail_cnt,
+                                .commandSignature = cmd_sig,
+                                .exactCommandMatch = exact_cmd,
                             });
                         }
                     } else if (std.mem.eql(u8, hstate, "open")) {
@@ -4634,6 +4738,101 @@ pub const Runtime = struct {
                                 .score = @round(score * 1000.0) / 1000.0,
                             });
                         }
+                    }
+                }
+            }
+
+            // 3b. Scan live `ToolCall` history -> immediate `deadEnds` for repeated failing command signatures!
+            {
+                const CommandHistory = struct {
+                    qid: []const u8,
+                    tool_name: []const u8,
+                    signature: []const u8,
+                    last_error: []const u8,
+                    failures: usize = 0,
+                    successes: usize = 0,
+                };
+                var cmd_hist = std.StringHashMap(CommandHistory).init(arena);
+
+                var tcit = self.store.iterateNodes(arena, .{ .label = "ToolCall", .where = where });
+                defer tcit.deinit();
+                while (try tcit.next()) |tcqid| {
+                    const node = (try self.store.getNode(arena, tcqid)) orelse continue;
+                    const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch continue;
+                    const props = objectValue(parsed) orelse continue;
+                    if (boolField(&props, "deleted") orelse false) continue;
+                    if (!scope.matchesObject(&props)) continue;
+
+                    const t_name = stringField(&props, "toolName") orelse "tool";
+                    const inp_json = stringField(&props, "inputJson") orelse "{}";
+                    const extracted_cmd = try hooks.extractCommandFromInputJson(arena, inp_json);
+                    const sig = extracted_cmd orelse blk: {
+                        const norm_inp = try hooks.normalizeCommandSignature(arena, inp_json);
+                        if (norm_inp.len == 0 or std.mem.eql(u8, norm_inp, "{}")) continue;
+                        break :blk try std.fmt.allocPrint(arena, "{s}:{s}", .{ t_name, norm_inp });
+                    };
+                    if (sig.len == 0) continue;
+
+                    const st = stringField(&props, "status") orelse "success";
+                    const err_txt = stringField(&props, "errorText");
+                    const is_fail = std.ascii.eqlIgnoreCase(st, "error") or
+                        std.ascii.eqlIgnoreCase(st, "failed") or
+                        std.ascii.eqlIgnoreCase(st, "failure") or
+                        std.ascii.eqlIgnoreCase(st, "timeout") or
+                        (err_txt != null and err_txt.?.len > 0);
+
+                    if (cmd_hist.getPtr(sig)) |existing| {
+                        existing.qid = try arena.dupe(u8, node.qid);
+                        if (is_fail) {
+                            existing.failures += 1;
+                            if (err_txt) |et| {
+                                if (et.len > 0) existing.last_error = et;
+                            }
+                        } else {
+                            existing.successes += 1;
+                        }
+                    } else {
+                        try cmd_hist.put(sig, .{
+                            .qid = try arena.dupe(u8, node.qid),
+                            .tool_name = t_name,
+                            .signature = sig,
+                            .last_error = err_txt orelse "Tool execution failed",
+                            .failures = if (is_fail) 1 else 0,
+                            .successes = if (is_fail) 0 else 1,
+                        });
+                    }
+                }
+
+                var chit = cmd_hist.iterator();
+                while (chit.next()) |entry| {
+                    const h = entry.value_ptr.*;
+                    if (h.failures == 0 or h.successes > 0) continue;
+                    const exact_match = norm_probe_command.len > 0 and std.mem.eql(u8, norm_probe_command, h.signature);
+                    var shared_toks: usize = 0;
+                    var jacc: f32 = 0.0;
+                    if (!exact_match) {
+                        const sig_tokens = try cognition.contentTokenSet(arena, h.signature);
+                        for (probe_tokens) |pt| {
+                            if (stringListContains(sig_tokens, pt)) shared_toks += 1;
+                        }
+                        jacc = cognition.jaccardSortedSets(probe_tokens, sig_tokens);
+                    }
+                    if (exact_match or (shared_toks >= 2 and jacc >= 0.45)) {
+                        const score: f32 = if (exact_match)
+                            std.math.clamp(0.78 + @as(f32, @floatFromInt(h.failures)) * 0.08, 0.0, 0.99)
+                        else
+                            std.math.clamp(0.58 + jacc * 0.25, 0.0, 0.84);
+                        const desc = try std.fmt.allocPrint(arena, "Failed {s} command: {s}", .{ h.tool_name, h.signature });
+                        try dead_ends.append(arena, .{
+                            .qid = h.qid,
+                            .label = "ToolCall",
+                            .text = desc,
+                            .rejectionReason = h.last_error,
+                            .score = @round(score * 1000.0) / 1000.0,
+                            .failureCount = h.failures,
+                            .commandSignature = h.signature,
+                            .exactCommandMatch = exact_match,
+                        });
                     }
                 }
             }
@@ -5529,6 +5728,7 @@ pub const Runtime = struct {
             while (try it.next()) |qid| {
                 const node = (try self.store.getNode(arena, qid)) orelse continue;
                 if (try propertyBool(arena, node.properties_json, "deleted")) continue;
+                if (try propertyBool(arena, node.properties_json, "cartridgeMounted")) continue;
                 const sc = try scopeOfNode(arena, node);
                 if (filter_scope) |fs| {
                     if (!scopeMatchesFilter(sc, fs)) continue;
@@ -5800,6 +6000,7 @@ pub const Runtime = struct {
                 if (kept_qids.contains(existing_qid)) continue;
                 const node = (try self.store.getNode(arena, existing_qid)) orelse continue;
                 if (try propertyBool(arena, node.properties_json, "deleted")) continue;
+                if (try propertyBool(arena, node.properties_json, "cartridgeMounted")) continue;
                 const node_scope = try scopeOfNode(arena, node);
                 if (!exactScopesEqual(node_scope, exact_scope)) continue;
 
@@ -8983,6 +9184,173 @@ pub const Runtime = struct {
             },
         };
         return stringifyAlloc(allocator, response);
+    }
+
+    fn buildTwoTierRetrieveOutput(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        scope: Scope,
+        query: []const u8,
+        retrieve_mode: SearchMode,
+        items: []const MessageResult,
+        full_context: ContextPacket,
+        prompt_opts: PromptOptions,
+        salience_threshold: f64,
+    ) !hooks.TwoTierOutput {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // 1. Collect all live `Core` blocks in `scope` deterministically.
+        var core_blocks = std.ArrayList(hooks.CorePrefixBlock).empty;
+        {
+            var core_it = self.store.iterateNodes(arena, .{ .label = "Core" });
+            defer core_it.deinit();
+            while (try core_it.next()) |core_qid| {
+                const node = (try self.store.getNode(arena, core_qid)) orelse continue;
+                if (!std.mem.eql(u8, node.label, "Core")) continue;
+                const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch continue;
+                const props = objectValue(parsed) orelse continue;
+                if (boolField(&props, "deleted") orelse false) continue;
+                const st = stringField(&props, "state") orelse "current";
+                if (std.ascii.eqlIgnoreCase(st, "deleted") or std.ascii.eqlIgnoreCase(st, "retracted")) continue;
+                if (!scope.matchesObject(&props)) continue;
+
+                const block_key = stringField(&props, "blockKey") orelse continue;
+                const txt = stringField(&props, "text") orelse continue;
+                try core_blocks.append(arena, .{
+                    .block_key = block_key,
+                    .qid = node.qid,
+                    .text = txt,
+                });
+            }
+        }
+
+        const rendered_prefix = try hooks.renderPinnedPrefixFromBlocks(allocator, core_blocks.items);
+        errdefer allocator.free(rendered_prefix.prefix);
+
+        // 2. Compute normalized `[0.0, 1.0]` non-Core salience score.
+        var salience_inputs = try arena.alloc(hooks.SalienceItemInput, items.len);
+        for (items, 0..) |it, idx| {
+            salience_inputs[idx] = .{
+                .qid = it.qid,
+                .item_type = it.type,
+                .text = it.text,
+                .score = it.score,
+            };
+        }
+
+        const has_cog_alert = if (prompt_opts.leading_sections) |ls|
+            std.mem.trim(u8, ls, " \t\r\n").len > 0
+        else
+            false;
+
+        const channel_kind: hooks.RetrieveChannelKind = switch (retrieve_mode) {
+            .fts => .fts,
+            .vector => .vector,
+            .hybrid => .hybrid,
+            .graph => .graph,
+        };
+        const caps = self.store.capabilities();
+        const is_hash_embed = !caps.vector or caps.embedding_model == null or
+            std.mem.eql(u8, caps.embedding_model.?, "lattice_hash_embed");
+
+        const salience = try hooks.computeNonCoreSalience(
+            allocator,
+            query,
+            salience_inputs,
+            has_cog_alert,
+            channel_kind,
+            is_hash_embed,
+        );
+        const gate_passed = salience.has_non_core and (salience.score >= salience_threshold);
+
+        // 3. Render turn-tail `<quipu_reminder>` delta excluding `Core` blocks!
+        const tail_delta = if (gate_passed) blk: {
+            var non_core_view = full_context;
+            non_core_view.core = &.{};
+            const non_core_prompt = try promptFromContext(allocator, self.store, non_core_view, prompt_opts);
+            defer allocator.free(non_core_prompt);
+            break :blk try hooks.buildTurnTailReminder(allocator, non_core_prompt, true);
+        } else try allocator.dupe(u8, "");
+
+        return .{
+            .pinnedPrefix = rendered_prefix.prefix,
+            .prefixSha256 = rendered_prefix.sha256,
+            .salienceScore = salience.score,
+            .salienceGatePassed = gate_passed,
+            .turnTailDelta = tail_delta,
+        };
+    }
+
+    fn memoryCartridgeExport(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId, params: *const ObjectMap) ![]u8 {
+        const io = self.options.io orelse {
+            return errorResponse(allocator, id, "storage_error", "memory.cartridge.export requires runtime I/O context");
+        };
+        const dest_path = std.mem.trim(
+            u8,
+            optionalStringField(params, "path") orelse
+                optionalStringField(params, "outPath") orelse
+                optionalStringField(params, "destPath") orelse "",
+            " \t\r\n",
+        );
+        if (dest_path.len == 0) {
+            return errorResponse(allocator, id, "invalid_request", "path is required");
+        }
+        const scope = parseScope(params);
+        const include_raw = boolField(params, "includeRaw") orelse false;
+        const version = optionalStringField(params, "version") orelse cartridge.default_cartridge_version;
+
+        const exported = cartridge.exportCartridge(allocator, io, self.store, dest_path, .{
+            .cartridge_id = optionalStringField(params, "cartridgeId"),
+            .name = optionalStringField(params, "name"),
+            .version = version,
+            .created_at = optionalStringField(params, "createdAt"),
+            .include_raw = include_raw,
+            .scope = .{
+                .tenant_id = scope.tenant_id,
+                .user_id = scope.user_id,
+                .agent_id = scope.agent_id,
+                .project_id = scope.project_id,
+            },
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Unsupported => return errorResponse(allocator, id, "unsupported", "cartridge export requires LatticeDB build"),
+            error.InvalidRequest => return errorResponse(allocator, id, "invalid_request", "invalid cartridge export path"),
+            else => return err,
+        };
+        defer exported.deinit(allocator);
+
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .status = "ok",
+                .path = exported.path,
+                .cartridgeId = exported.cartridgeId,
+                .name = exported.name,
+                .version = exported.version,
+                .createdAt = exported.createdAt,
+                .nodeCount = exported.nodeCount,
+                .edgeCount = exported.edgeCount,
+                .includeRaw = exported.includeRaw,
+            },
+        });
+    }
+
+    fn memoryCartridgeList(self: *Runtime, allocator: std.mem.Allocator, id: protocol.RpcId) ![]u8 {
+        const list = try cartridge.listMountedCartridges(allocator, self.store);
+        defer {
+            for (list) |item| item.deinit(allocator);
+            allocator.free(list);
+        }
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{
+                .cartridges = list,
+            },
+        });
     }
 
     const OpenSession = struct {

@@ -1,8 +1,10 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const cartridge = @import("cartridge.zig");
 const cognition = @import("cognition.zig");
 const daemon = @import("daemon.zig");
 const dashboard = @import("dashboard.zig");
+const hooks = @import("hooks.zig");
 const in_memory_storage = @import("in_memory_storage.zig");
 const jobs = @import("jobs.zig");
 const lattice_storage = if (build_options.enable_lattice) @import("lattice_storage.zig") else struct {};
@@ -79,6 +81,7 @@ const RuntimeConfig = struct {
     reranker_api_key: ?[]const u8 = null,
     reranker_timeout_ms: ?u32 = null,
     encryption_key: ?[]const u8 = null,
+    mount_paths: []const []const u8 = &.{},
     show_help: bool = false,
 };
 
@@ -342,6 +345,29 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd_args[0], "hook")) {
+        if (cmd_args.len < 2 or !std.mem.eql(u8, cmd_args[1], "run")) {
+            runHookConfigCommand(init.io, allocator, init.environ_map, cmd_args[1..]) catch |err| {
+                if (err == error.CliCommandFailed) std.process.exit(1);
+                return err;
+            };
+            return;
+        }
+        if (socket_path) |sp| {
+            if (try tryRunHookViaDaemon(init.io, allocator, init.environ_map, cmd_args[2..], sp)) {
+                return;
+            }
+        }
+    }
+
+    if (std.mem.eql(u8, cmd_args[0], "cartridge") and cmd_args.len >= 2 and std.mem.eql(u8, cmd_args[1], "inspect")) {
+        runCartridgeInspectCommand(init.io, allocator, cmd_args[2..]) catch |err| {
+            if (err == error.CliCommandFailed) std.process.exit(1);
+            return err;
+        };
+        return;
+    }
+
     if (std.mem.eql(u8, cmd_args[0], "reindex")) {
         runReindexCommand(init.io, allocator, init.environ_map, config, file_config, socket_path, cmd_args[1..]) catch |err| {
             if (err == error.CliCommandFailed) std.process.exit(1);
@@ -386,6 +412,35 @@ pub fn main(init: std.process.Init) !void {
             backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
         runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
         var adapter_state = lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, lattice_options) catch |err| {
+            if (err == error.DatabaseLocked and std.mem.eql(u8, cmd_args[0], "hook") and cmd_args.len >= 2 and std.mem.eql(u8, cmd_args[1], "run")) {
+                if (socket_path) |sp| {
+                    if (daemon.waitForDaemon(allocator, init.io, sp, 150)) {
+                        if (try tryRunHookViaDaemon(init.io, allocator, init.environ_map, cmd_args[2..], sp)) {
+                            return;
+                        }
+                    }
+                }
+                // Never crash the user's editor/agent hook on lock contention: degrade read-only or emit `{}`!
+                var ro_opts = lattice_options;
+                ro_opts.read_only = true;
+                if (lattice_storage.LatticeAdapter.open(allocator, config.db_path.?, ro_opts)) |ro_val| {
+                    var ro_state = ro_val;
+                    defer ro_state.deinit();
+                    const effective_mounts_ro = try resolveEffectiveMountPaths(arena, init.io, config.db_path, config.mount_paths);
+                    var fed_ro = try cartridge.FederatedStore.open(allocator, init.io, ro_state.adapter(), effective_mounts_ro, ro_opts.encryption_key);
+                    defer fed_ro.deinit();
+                    const active_ro = if (effective_mounts_ro.len > 0) fed_ro.adapter() else ro_state.adapter();
+                    var ro_rt_opts = runtime_options;
+                    ro_rt_opts.background_workers = false;
+                    var ro_rt = runtime_mod.Runtime.initWithOptions(active_ro, protocol.Health.default(), ro_rt_opts);
+                    defer ro_rt.deinit();
+                    runHookCommandWithRuntime(init.io, allocator, init.environ_map, cmd_args[2..], &ro_rt) catch {};
+                    return;
+                } else |_| {
+                    try emitEmptyHookJson(init.io);
+                    return;
+                }
+            }
             if (err == error.DatabaseLocked and socket_path != null and dashboard_opts != null) {
                 if (daemon.waitForDaemon(allocator, init.io, socket_path.?, 750)) {
                     try runDashboardOverDaemonSocket(init.io, allocator, socket_path.?, dashboard_opts.?);
@@ -415,12 +470,23 @@ pub fn main(init: std.process.Init) !void {
         if (!lattice_options.read_only) {
             try schema.ensure(allocator, adapter_state.adapter());
         }
+        const effective_mounts = try resolveEffectiveMountPaths(arena, init.io, config.db_path, config.mount_paths);
+        var federated_state = try cartridge.FederatedStore.open(
+            allocator,
+            init.io,
+            adapter_state.adapter(),
+            effective_mounts,
+            lattice_options.encryption_key,
+        );
+        defer federated_state.deinit();
+        const active_store = if (effective_mounts.len > 0) federated_state.adapter() else adapter_state.adapter();
+
         var health = protocol.Health.default();
         health.db_path = config.db_path;
         health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
-        var runtime = runtime_mod.Runtime.initWithNextIdAndOptions(adapter_state.adapter(), health, adapter_state.nextRuntimeId(), runtime_options);
+        var runtime = runtime_mod.Runtime.initWithNextIdAndOptions(active_store, health, adapter_state.nextRuntimeId(), runtime_options);
         defer runtime.deinit();
-        runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address, worker_interval_ms) catch |err| {
+        runCommand(init.io, allocator, cmd_args, config, &runtime, active_store, socket_path, http_address, worker_interval_ms) catch |err| {
             if (err == error.CliCommandFailed) std.process.exit(1);
             return err;
         };
@@ -429,12 +495,25 @@ pub fn main(init: std.process.Init) !void {
 
     var adapter_state = in_memory_storage.InMemoryAdapter.initWithIo(allocator, init.io);
     defer adapter_state.deinit();
+    const mem_mounts = if (comptime build_options.enable_lattice)
+        try resolveEffectiveMountPaths(arena, init.io, null, config.mount_paths)
+    else
+        &[_][]const u8{};
+    var mem_federated = try cartridge.FederatedStore.open(
+        allocator,
+        init.io,
+        adapter_state.adapter(),
+        mem_mounts,
+        config.encryption_key,
+    );
+    defer mem_federated.deinit();
+    const active_mem_store = if (mem_mounts.len > 0) mem_federated.adapter() else adapter_state.adapter();
     var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
     runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
-    var runtime = runtime_mod.Runtime.initWithOptions(adapter_state.adapter(), protocol.Health.default(), runtime_options);
+    var runtime = runtime_mod.Runtime.initWithOptions(active_mem_store, protocol.Health.default(), runtime_options);
     defer runtime.deinit();
-    runCommand(init.io, allocator, cmd_args, config, &runtime, adapter_state.adapter(), socket_path, http_address, worker_interval_ms) catch |err| {
+    runCommand(init.io, allocator, cmd_args, config, &runtime, active_mem_store, socket_path, http_address, worker_interval_ms) catch |err| {
         if (err == error.CliCommandFailed) std.process.exit(1);
         return err;
     };
@@ -457,7 +536,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--workspace-root DIR] [--encryption-key KEY] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|local|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL|local] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | sync [--workspace-root DIR] [--index-codebase] [--project ID] | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--mount PATH.lattice]... [--workspace-root DIR] [--encryption-key KEY] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|local|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL|local] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | sync [--workspace-root DIR] [--index-codebase] [--project ID] | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | hook install|uninstall|status|run ... | cartridge pack|inspect|list ... | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -501,6 +580,8 @@ fn parseCliArgs(
     var config = RuntimeConfig{};
     var command_args = std.ArrayList([:0]const u8).empty;
     errdefer command_args.deinit(allocator);
+    var mount_paths = std.ArrayList([]const u8).empty;
+    errdefer mount_paths.deinit(allocator);
 
     var i: usize = if (args.len > 0) 1 else 0;
     while (i < args.len) : (i += 1) {
@@ -652,6 +733,9 @@ fn parseCliArgs(
                 return error.InvalidCliArgs;
             }
             config.reranker_timeout_ms = val;
+        } else if (std.mem.eql(u8, arg, "--mount")) {
+            const mount_val = try requireFlagValue(allocator, args, &i, arg, err_out);
+            try mount_paths.append(allocator, mount_val);
         } else if (command_args.items.len == 0 and std.mem.startsWith(u8, arg, "-")) {
             err_out.* = try std.fmt.allocPrint(allocator, "unknown option '{s}'", .{arg});
             return error.InvalidCliArgs;
@@ -660,6 +744,7 @@ fn parseCliArgs(
         }
     }
 
+    config.mount_paths = try mount_paths.toOwnedSlice(allocator);
     return .{
         .config = config,
         .command_args = try command_args.toOwnedSlice(allocator),
@@ -2041,6 +2126,22 @@ fn runCommand(
         });
     }
 
+    if (std.mem.eql(u8, command, "hook")) {
+        if (sub_args.len >= 1 and std.mem.eql(u8, sub_args[0], "run")) {
+            return runHookCommandWithRuntime(io, allocator, runtime.options.environ_map, sub_args[1..], runtime);
+        }
+        return printCliError(stdout, allocator, "usage: quipu hook install|uninstall|status|run ...");
+    }
+
+    if (std.mem.eql(u8, command, "cartridge")) {
+        const request = buildCartridgeRpcRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid cartridge arguments; usage: quipu cartridge pack --out PATH [--name NAME] [--include-raw] | inspect PATH | list");
+        };
+        defer allocator.free(request);
+        try dispatchAndPrint(stdout, allocator, runtime, request);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "serve")) {
         if (socket_path != null or http_address != null) {
             return daemon.serve(io, allocator, runtime, null, .{
@@ -2066,6 +2167,9 @@ fn runCommand(
 fn commandCanProxyViaDaemon(cmd_args: []const [:0]const u8) bool {
     if (cmd_args.len == 0) return false;
     const command = cmd_args[0];
+    if (std.mem.eql(u8, command, "cartridge") and cmd_args.len >= 2) {
+        return std.mem.eql(u8, cmd_args[1], "pack") or std.mem.eql(u8, cmd_args[1], "list");
+    }
     return std.mem.eql(u8, command, "serve-stdio") or
         std.mem.eql(u8, command, "rpc-stdin") or
         std.mem.eql(u8, command, "health") or
@@ -2243,6 +2347,16 @@ fn tryRunViaDaemon(
         try stdout.print("{s}\n", .{response});
         return true;
     }
+    if (std.mem.eql(u8, command, "cartridge")) {
+        const request = buildCartridgeRpcRequest(allocator, sub_args) catch {
+            return printCliError(stdout, allocator, "invalid cartridge arguments; usage: quipu cartridge pack --out PATH [--name NAME] [--include-raw] | inspect PATH | list");
+        };
+        defer allocator.free(request);
+        const response = try daemon.sendOneRequest(allocator, io, socket_path, request);
+        defer allocator.free(response);
+        try stdout.print("{s}\n", .{response});
+        return true;
+    }
     return false;
 }
 
@@ -2320,6 +2434,12 @@ fn runStopCommand(io: std.Io, allocator: std.mem.Allocator, socket_path: ?[]cons
 fn commandUsesDefaultDb(cmd_args: []const [:0]const u8) bool {
     if (cmd_args.len == 0) return false;
     const command = cmd_args[0];
+    if (std.mem.eql(u8, command, "hook")) {
+        return cmd_args.len >= 2 and std.mem.eql(u8, cmd_args[1], "run");
+    }
+    if (std.mem.eql(u8, command, "cartridge")) {
+        return cmd_args.len >= 2 and (std.mem.eql(u8, cmd_args[1], "pack") or std.mem.eql(u8, cmd_args[1], "list"));
+    }
     return std.mem.eql(u8, command, "init") or
         std.mem.eql(u8, command, "quickstart") or
         std.mem.eql(u8, command, "serve") or
@@ -3381,6 +3501,513 @@ fn runDashboardOverDaemonSocket(
     try dashboard.serve(io, allocator, .{ .daemon_socket = socket_path }, stdout, stderr, dash_opts);
 }
 
+const default_project_cartridge_rel = ".quipu/project.lattice";
+
+fn canonicalPathOrDupe(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        return allocator.dupe(u8, path);
+    }
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator)) |real| {
+        return real;
+    } else |_| {
+        if (std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator)) |cwd_real| {
+            defer allocator.free(cwd_real);
+            return std.fs.path.resolve(allocator, &.{ cwd_real, path });
+        } else |_| {
+            return allocator.dupe(u8, path);
+        }
+    }
+}
+
+fn fileExistsOnDisk(io: std.Io, path: []const u8) bool {
+    const f = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{})) catch return false;
+    f.close(io);
+    return true;
+}
+
+fn resolveEffectiveMountPaths(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    primary_db_path: ?[]const u8,
+    explicit_mounts: []const []const u8,
+) ![]const []const u8 {
+    var out = std.ArrayList([]const u8).empty;
+    errdefer out.deinit(allocator);
+
+    const primary_canon = if (primary_db_path) |pdb|
+        try canonicalPathOrDupe(allocator, io, pdb)
+    else
+        null;
+    defer if (primary_canon) |pc| allocator.free(pc);
+
+    var seen_canon = std.ArrayList([]u8).empty;
+    defer {
+        for (seen_canon.items) |s| allocator.free(s);
+        seen_canon.deinit(allocator);
+    }
+
+    for (explicit_mounts) |mp| {
+        const trimmed = std.mem.trim(u8, mp, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const mc = try canonicalPathOrDupe(allocator, io, trimmed);
+        if (primary_canon) |pc| {
+            if (std.mem.eql(u8, pc, mc)) {
+                allocator.free(mc);
+                continue;
+            }
+        }
+        var dup_mount = false;
+        for (seen_canon.items) |prev| {
+            if (std.mem.eql(u8, prev, mc)) {
+                dup_mount = true;
+                break;
+            }
+        }
+        if (dup_mount) {
+            allocator.free(mc);
+            continue;
+        }
+        try seen_canon.append(allocator, mc);
+        try out.append(allocator, try allocator.dupe(u8, trimmed));
+    }
+
+    // Auto-mount `<cwd>/.quipu/project.lattice` when it exists on disk and is distinct from `--db`!
+    if (fileExistsOnDisk(io, default_project_cartridge_rel)) {
+        const auto_canon = try canonicalPathOrDupe(allocator, io, default_project_cartridge_rel);
+        var skip = if (primary_canon) |pc| std.mem.eql(u8, pc, auto_canon) else false;
+        if (!skip) {
+            for (seen_canon.items) |prev| {
+                if (std.mem.eql(u8, prev, auto_canon)) {
+                    skip = true;
+                    break;
+                }
+            }
+        }
+        if (skip) {
+            allocator.free(auto_canon);
+        } else {
+            try seen_canon.append(allocator, auto_canon);
+            try out.append(allocator, try allocator.dupe(u8, default_project_cartridge_rel));
+        }
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn emitEmptyHookJson(io: std.Io) !void {
+    var stdout_buffer: [256]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+    try stdout.writeAll("{}\n");
+}
+
+const ParsedHookRunCli = struct {
+    event: hooks.HookEvent,
+    options: hooks.HookRunOptions = .{},
+};
+
+fn parseHookRunCliArgs(
+    environ_map: ?*const std.process.Environ.Map,
+    args: []const [:0]const u8,
+) !ParsedHookRunCli {
+    if (args.len == 0) return error.InvalidHookArgs;
+    const event = hooks.HookEvent.parse(args[0]) orelse return error.InvalidHookArgs;
+    var opts = hooks.HookRunOptions{
+        .project_id = if (environ_map) |em| em.get("QUIPU_PROJECT_ID") else null,
+    };
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (std.mem.eql(u8, arg, "--project")) {
+            opts.project_id = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, arg, "--user")) {
+            opts.user_id = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, arg, "--tenant")) {
+            opts.tenant_id = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, arg, "--agent")) {
+            opts.agent_id = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, arg, "--hook-sleep-mode") or std.mem.eql(u8, arg, "--sleep-mode")) {
+            const raw = try nextArg(args, &i);
+            if (cognition.CognitionMode.parse(raw) == null) return error.InvalidHookArgs;
+            opts.sleep_mode = raw;
+        } else if (std.mem.eql(u8, arg, "--salience-threshold")) {
+            const raw = try nextArg(args, &i);
+            const val = std.fmt.parseFloat(f64, raw) catch return error.InvalidHookArgs;
+            if (!std.math.isFinite(val) or val < 0.0 or val > 1.0) return error.InvalidHookArgs;
+            opts.salience_threshold = val;
+        } else {
+            return error.InvalidHookArgs;
+        }
+    }
+    return .{ .event = event, .options = opts };
+}
+
+fn readHookStdinAlloc(io: std.Io, allocator: std.mem.Allocator) []u8 {
+    var stdin_buffer: [4096]u8 = undefined;
+    var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_buffer);
+    return stdin_file_reader.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch {
+        return allocator.dupe(u8, "") catch &.{};
+    };
+}
+
+fn tryRunHookViaDaemon(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    run_args: []const [:0]const u8,
+    socket_path: []const u8,
+) !bool {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    const parsed = parseHookRunCliArgs(environ_map, run_args) catch {
+        _ = printCliError(stdout, allocator, "usage: quipu hook run <user-prompt-submit|pre-tool-use|post-tool-use|stop> [--project ID] [--hook-sleep-mode deterministic|auto]") catch {};
+        std.process.exit(1);
+    };
+
+    if (!daemon.isDaemonAlive(allocator, io, socket_path)) return false;
+
+    const stdin_bytes = readHookStdinAlloc(io, allocator);
+    defer if (stdin_bytes.len > 0) allocator.free(stdin_bytes);
+
+    var sock_ctx = DaemonSocketHookCtx{
+        .io = io,
+        .socket_path = socket_path,
+    };
+    const output = try hooks.evaluateLifecycleHook(
+        allocator,
+        parsed.event,
+        stdin_bytes,
+        parsed.options,
+        &sock_ctx,
+        DaemonSocketHookCtx.dispatch,
+    );
+    defer allocator.free(output);
+    try stdout.print("{s}\n", .{output});
+    return true;
+}
+
+const DaemonSocketHookCtx = struct {
+    io: std.Io,
+    socket_path: []const u8,
+
+    fn dispatch(raw_ctx: *anyopaque, allocator: std.mem.Allocator, req: []const u8) anyerror![]u8 {
+        const self: *DaemonSocketHookCtx = @ptrCast(@alignCast(raw_ctx));
+        return daemon.sendOneRequest(allocator, self.io, self.socket_path, req);
+    }
+};
+
+fn runHookCommandWithRuntime(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    environ_map: ?*const std.process.Environ.Map,
+    run_args: []const [:0]const u8,
+    runtime: *runtime_mod.Runtime,
+) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    const parsed = parseHookRunCliArgs(environ_map, run_args) catch {
+        return printCliError(stdout, allocator, "usage: quipu hook run <user-prompt-submit|pre-tool-use|post-tool-use|stop> [--project ID] [--hook-sleep-mode deterministic|auto]");
+    };
+
+    const stdin_bytes = readHookStdinAlloc(io, allocator);
+    defer if (stdin_bytes.len > 0) allocator.free(stdin_bytes);
+
+    const RuntimeHookDispatcher = struct {
+        fn call(raw_rt: *anyopaque, alloc: std.mem.Allocator, req: []const u8) anyerror![]u8 {
+            const rt: *runtime_mod.Runtime = @ptrCast(@alignCast(raw_rt));
+            return rt.dispatch(alloc, req);
+        }
+    };
+
+    const output = try hooks.evaluateLifecycleHook(
+        allocator,
+        parsed.event,
+        stdin_bytes,
+        parsed.options,
+        runtime,
+        RuntimeHookDispatcher.call,
+    );
+    defer allocator.free(output);
+    try stdout.print("{s}\n", .{output});
+}
+
+fn runHookConfigCommand(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    environ_map: *std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    if (sub_args.len == 0) {
+        return printCliError(stdout, allocator, "usage: quipu hook install|uninstall|status|run ...");
+    }
+    const action: []const u8 = sub_args[0];
+    const home_dir = environ_map.get("HOME");
+
+    if (std.mem.eql(u8, action, "status")) {
+        var is_global = false;
+        var workspace_dir: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg: []const u8 = sub_args[i];
+            if (std.mem.eql(u8, arg, "--global")) {
+                is_global = true;
+            } else if (std.mem.eql(u8, arg, "--project")) {
+                is_global = false;
+            } else if (std.mem.eql(u8, arg, "--dir")) {
+                workspace_dir = nextArg(sub_args, &i) catch {
+                    return printCliError(stdout, allocator, "--dir requires a directory path");
+                };
+            } else {
+                return printCliError(stdout, allocator, "usage: quipu hook status [--project|--global] [--dir DIR]");
+            }
+        }
+        const entries = try hooks.inspectHooksStatus(allocator, io, .{
+            .is_global = is_global,
+            .workspace_dir = workspace_dir,
+            .home_dir = home_dir,
+        });
+        defer {
+            for (entries) |e| e.deinit(allocator);
+            allocator.free(entries);
+        }
+        const resp = try stringifyAlloc(allocator, .{
+            .status = "ok",
+            .scope = if (is_global) "global" else "project",
+            .harnesses = entries,
+        });
+        defer allocator.free(resp);
+        try stdout.print("{s}\n", .{resp});
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "install")) {
+        if (sub_args.len < 2) {
+            return printCliError(stdout, allocator, "usage: quipu hook install <claude-code|cursor|codex> [--project|--global] [--dir DIR] [--quipu-bin PATH]");
+        }
+        const harness = hooks.HarnessTarget.parse(sub_args[1]) orelse {
+            return printCliError(stdout, allocator, "unsupported harness; expected claude-code, cursor, or codex");
+        };
+        var is_global = false;
+        var workspace_dir: ?[]const u8 = null;
+        var quipu_bin: []const u8 = "quipu";
+        var sleep_mode: []const u8 = "deterministic";
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            const arg: []const u8 = sub_args[i];
+            if (std.mem.eql(u8, arg, "--global")) {
+                is_global = true;
+            } else if (std.mem.eql(u8, arg, "--project")) {
+                is_global = false;
+            } else if (std.mem.eql(u8, arg, "--dir")) {
+                workspace_dir = nextArg(sub_args, &i) catch {
+                    return printCliError(stdout, allocator, "--dir requires a directory path");
+                };
+            } else if (std.mem.eql(u8, arg, "--quipu-bin")) {
+                quipu_bin = nextArg(sub_args, &i) catch {
+                    return printCliError(stdout, allocator, "--quipu-bin requires an executable path");
+                };
+            } else if (std.mem.eql(u8, arg, "--hook-sleep-mode")) {
+                const raw = nextArg(sub_args, &i) catch {
+                    return printCliError(stdout, allocator, "--hook-sleep-mode requires deterministic, auto, or llm-only");
+                };
+                if (cognition.CognitionMode.parse(raw) == null) {
+                    return printCliError(stdout, allocator, "invalid --hook-sleep-mode; expected deterministic, auto, or llm-only");
+                }
+                sleep_mode = raw;
+            } else {
+                return printCliError(stdout, allocator, "usage: quipu hook install <claude-code|cursor|codex> [--project|--global] [--dir DIR] [--quipu-bin PATH]");
+            }
+        }
+        const cfg_path = try hooks.installHarnessHooks(allocator, io, .{
+            .harness = harness,
+            .is_global = is_global,
+            .workspace_dir = workspace_dir,
+            .home_dir = home_dir,
+            .quipu_bin = quipu_bin,
+            .sleep_mode = sleep_mode,
+        });
+        defer allocator.free(cfg_path);
+        const resp = try stringifyAlloc(allocator, .{
+            .status = "ok",
+            .action = "installed",
+            .harness = harness.asString(),
+            .scope = if (is_global) "global" else "project",
+            .configPath = cfg_path,
+        });
+        defer allocator.free(resp);
+        try stdout.print("{s}\n", .{resp});
+        return;
+    }
+
+    if (std.mem.eql(u8, action, "uninstall")) {
+        if (sub_args.len < 2) {
+            return printCliError(stdout, allocator, "usage: quipu hook uninstall <claude-code|cursor|codex> [--project|--global] [--dir DIR]");
+        }
+        const harness = hooks.HarnessTarget.parse(sub_args[1]) orelse {
+            return printCliError(stdout, allocator, "unsupported harness; expected claude-code, cursor, or codex");
+        };
+        var is_global = false;
+        var workspace_dir: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            const arg: []const u8 = sub_args[i];
+            if (std.mem.eql(u8, arg, "--global")) {
+                is_global = true;
+            } else if (std.mem.eql(u8, arg, "--project")) {
+                is_global = false;
+            } else if (std.mem.eql(u8, arg, "--dir")) {
+                workspace_dir = nextArg(sub_args, &i) catch {
+                    return printCliError(stdout, allocator, "--dir requires a directory path");
+                };
+            } else {
+                return printCliError(stdout, allocator, "usage: quipu hook uninstall <claude-code|cursor|codex> [--project|--global] [--dir DIR]");
+            }
+        }
+        const uninst = try hooks.uninstallHarnessHooks(allocator, io, .{
+            .harness = harness,
+            .is_global = is_global,
+            .workspace_dir = workspace_dir,
+            .home_dir = home_dir,
+        });
+        defer allocator.free(uninst.config_path);
+        const resp = try stringifyAlloc(allocator, .{
+            .status = "ok",
+            .action = "uninstalled",
+            .harness = harness.asString(),
+            .modified = uninst.modified,
+            .configPath = uninst.config_path,
+        });
+        defer allocator.free(resp);
+        try stdout.print("{s}\n", .{resp});
+        return;
+    }
+
+    return printCliError(stdout, allocator, "unsupported hook subcommand; expected install, uninstall, status, or run");
+}
+
+fn runCartridgeInspectCommand(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    args: []const [:0]const u8,
+) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+    defer stdout.flush() catch {};
+
+    if (comptime !build_options.enable_lattice) {
+        return printCliError(stdout, allocator, "cartridge inspect requires a LatticeDB-enabled build");
+    }
+
+    var target_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (std.mem.eql(u8, arg, "--path")) {
+            target_path = nextArg(args, &i) catch {
+                return printCliError(stdout, allocator, "--path requires a cartridge file path");
+            };
+        } else if (!std.mem.startsWith(u8, arg, "-") and target_path == null) {
+            target_path = arg;
+        } else {
+            return printCliError(stdout, allocator, "usage: quipu cartridge inspect <path.lattice>");
+        }
+    }
+    const db_path = target_path orelse {
+        return printCliError(stdout, allocator, "usage: quipu cartridge inspect <path.lattice>");
+    };
+
+    var inspected = cartridge.inspectCartridge(allocator, io, db_path) catch |err| {
+        const msg = try std.fmt.allocPrint(allocator, "failed to inspect cartridge '{s}': {s}", .{ db_path, @errorName(err) });
+        defer allocator.free(msg);
+        return printCliError(stdout, allocator, msg);
+    };
+    defer inspected.deinit(allocator);
+
+    const resp = try stringifyAlloc(allocator, .{
+        .status = "ok",
+        .path = inspected.path,
+        .cartridgeId = inspected.cartridgeId,
+        .name = inspected.name,
+        .version = inspected.version,
+        .createdAt = inspected.createdAt,
+        .includeRaw = inspected.includeRaw,
+        .nodeCount = inspected.nodeCount,
+        .edgeCount = inspected.edgeCount,
+        .labelCounts = inspected.labelCounts,
+    });
+    defer allocator.free(resp);
+    try stdout.print("{s}\n", .{resp});
+}
+
+fn buildCartridgeRpcRequest(allocator: std.mem.Allocator, sub_args: []const [:0]const u8) ![]u8 {
+    if (sub_args.len == 0) return error.InvalidCartridgeArgs;
+    const sub: []const u8 = sub_args[0];
+
+    if (std.mem.eql(u8, sub, "list")) {
+        if (sub_args.len != 1) return error.InvalidCartridgeArgs;
+        return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":\"cli_cartridge_list\",\"method\":\"memory.cartridge.list\",\"params\":{}}");
+    }
+
+    if (std.mem.eql(u8, sub, "pack") or std.mem.eql(u8, sub, "export")) {
+        var out_path: ?[]const u8 = null;
+        var name: ?[]const u8 = null;
+        var version: []const u8 = cartridge.default_cartridge_version;
+        var include_raw = false;
+        var scope = ScopeCliArgs{};
+
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg: []const u8 = sub_args[i];
+            if (try parseScopeArg(arg, sub_args, &i, &scope)) continue;
+            if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--path")) {
+                out_path = try nextArg(sub_args, &i);
+            } else if (std.mem.eql(u8, arg, "--name")) {
+                name = try nextArg(sub_args, &i);
+            } else if (std.mem.eql(u8, arg, "--version")) {
+                version = try nextArg(sub_args, &i);
+            } else if (std.mem.eql(u8, arg, "--include-raw")) {
+                include_raw = true;
+            } else if (std.mem.eql(u8, arg, "--derived-only")) {
+                include_raw = false;
+            } else {
+                return error.InvalidCartridgeArgs;
+            }
+        }
+        const path = out_path orelse return error.InvalidCartridgeArgs;
+        return stringifyAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = "cli_cartridge_pack",
+            .method = "memory.cartridge.export",
+            .params = .{
+                .path = path,
+                .name = name,
+                .version = version,
+                .includeRaw = include_raw,
+                .scope = scope.json(),
+            },
+        });
+    }
+
+    return error.InvalidCartridgeArgs;
+}
+
 test "parseDashboardArgs supports dashboard and studio CLI flags" {
     try std.testing.expect(isDashboardCommand(&.{"dashboard"}));
     try std.testing.expect(isDashboardCommand(&.{"studio"}));
@@ -3464,4 +4091,59 @@ test "CLI sync subcommand and --workspace-root flag build memory.world.sync JSON
     try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"workspaceRoot\":\"/tmp/my-repo\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"indexDirectory\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, sync_req, "\"projectId\":\"repo:demo\"") != null);
+}
+
+test "hook and cartridge CLI argument parsing and repeatable --mount flags" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var err_msg: ?[]const u8 = null;
+    const cli = try parseCliArgs(
+        arena,
+        &.{
+            "quipu",
+            "--db",
+            "/tmp/primary.lattice",
+            "--mount",
+            "/tmp/cart1.lattice",
+            "--mount",
+            "/tmp/cart2.lattice",
+            "cartridge",
+            "pack",
+            "--out",
+            "/tmp/out.lattice",
+            "--name",
+            "team-pack",
+            "--project",
+            "repo:team",
+        },
+        &err_msg,
+    );
+    try std.testing.expectEqual(@as(usize, 2), cli.config.mount_paths.len);
+    try std.testing.expectEqualStrings("/tmp/cart1.lattice", cli.config.mount_paths[0]);
+    try std.testing.expectEqualStrings("/tmp/cart2.lattice", cli.config.mount_paths[1]);
+    try std.testing.expect(commandCanProxyViaDaemon(cli.command_args));
+    try std.testing.expect(commandUsesDefaultDb(cli.command_args));
+
+    // `hook install` and `cartridge inspect` do NOT force creating a default DB.
+    try std.testing.expect(!commandUsesDefaultDb(&.{ "hook", "install", "claude-code" }));
+    try std.testing.expect(!commandUsesDefaultDb(&.{ "cartridge", "inspect", "/tmp/c.lattice" }));
+    try std.testing.expect(commandUsesDefaultDb(&.{ "hook", "run", "pre-tool-use" }));
+
+    const pack_req = try buildCartridgeRpcRequest(std.testing.allocator, cli.command_args[1..]);
+    defer std.testing.allocator.free(pack_req);
+    try std.testing.expect(std.mem.indexOf(u8, pack_req, "\"method\":\"memory.cartridge.export\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pack_req, "\"name\":\"team-pack\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pack_req, "\"includeRaw\":false") != null);
+
+    const list_req = try buildCartridgeRpcRequest(std.testing.allocator, &.{"list"});
+    defer std.testing.allocator.free(list_req);
+    try std.testing.expect(std.mem.indexOf(u8, list_req, "\"method\":\"memory.cartridge.list\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_req, "\"params\":{}") != null);
+
+    const hook_parsed = try parseHookRunCliArgs(null, &.{ "stop", "--project", "repo:demo", "--hook-sleep-mode", "auto" });
+    try std.testing.expectEqual(hooks.HookEvent.stop, hook_parsed.event);
+    try std.testing.expectEqualStrings("repo:demo", hook_parsed.options.project_id.?);
+    try std.testing.expectEqualStrings("auto", hook_parsed.options.sleep_mode);
 }

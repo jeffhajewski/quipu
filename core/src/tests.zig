@@ -19,6 +19,8 @@ test {
     _ = @import("aggregation.zig");
     _ = @import("forgetting.zig");
     _ = @import("forgetting_test.zig");
+    _ = @import("hooks.zig");
+    _ = @import("cartridge.zig");
     _ = @import("runtime.zig");
     _ = @import("daemon.zig");
     _ = @import("dashboard.zig");
