@@ -9,6 +9,7 @@ from ..competitors import COMPETITOR_IDS
 from .compiler import SCALE_PRESETS, resolve_scale_config
 from .runner import (
     BASELINE_FULL_CONTEXT,
+    BASELINE_QUIPU_THINKING_GRAPH,
     EMERGENT_BASELINES,
     format_emergent_leaderboard,
     run_emergent_benchmark,
@@ -90,6 +91,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Include canonical competitor architectures (Rolling Summary, Mem0, Zep KG, Letta Core Blocks)",
     )
     parser.add_argument("--include-full-context", action="store_true", help="Include brute-force full-context ceiling baseline")
+    parser.add_argument(
+        "--include-thinking-graph",
+        action="store_true",
+        help="Include online pre-quential Sidecar Thinking Graph learner (separate .lattice DB, standard prompt)",
+    )
+    parser.add_argument(
+        "--reader-prompt",
+        default="engineered",
+        choices=["engineered", "standard", "both"],
+        help="Reader system prompt mode: engineered (4-point rubric), standard (minimal assistant), or both",
+    )
+    parser.add_argument(
+        "--no-llm-cache",
+        action="store_true",
+        help="Bypass local eval chat cache so every LLM call and latency measurement hits the live endpoint",
+    )
     parser.add_argument("--llm-judge", action="store_true", help="Blend cached LLM semantic judge into synthesis accuracy")
     parser.add_argument("--offline-ci", action="store_true", help="Run offline retrieval & structure check without network LLM calls")
     parser.add_argument("--quipu-binary", type=Path, default=None, help="Optional explicit path to compiled quipu binary")
@@ -120,6 +137,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     baselines.append(cid)
         if args.include_full_context and BASELINE_FULL_CONTEXT not in baselines:
             baselines.append(BASELINE_FULL_CONTEXT)
+        if args.include_thinking_graph and BASELINE_QUIPU_THINKING_GRAPH not in baselines:
+            baselines.append(BASELINE_QUIPU_THINKING_GRAPH)
 
     show_progress = args.progress if args.progress is not None else (scale_cfg.num_sessions >= 500)
 
@@ -143,6 +162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_extract=args.skip_extract,
         full_context_max_tokens=args.full_context_max_tokens,
         full_context_overflow=args.full_context_overflow,
+        reader_prompt=args.reader_prompt,
+        no_llm_cache=args.no_llm_cache,
         progress=show_progress,
     )
     print(format_emergent_leaderboard(report))

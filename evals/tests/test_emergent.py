@@ -21,7 +21,14 @@ from quipu_evals.emergent.runner import (
     BASELINE_FLAT_HYBRID_RAG,
     BASELINE_FULL_CONTEXT,
     BASELINE_QUIPU_COGNITIVE,
+    BASELINE_QUIPU_THINKING_GRAPH,
     BASELINE_SLIDING_WINDOW,
+    ENGINEERED_READER_SYSTEM_PROMPT,
+    STANDARD_READER_SYSTEM_PROMPT,
+)
+from quipu_evals.emergent.thinking_graph import (
+    build_banned_instance_words,
+    interleave_probes_by_faculty,
 )
 
 
@@ -255,6 +262,41 @@ class TestEmergentZeroCrutchRunner(unittest.TestCase):
         b0_solved = sum(1 for e in s_b0.episodes if e.solved)
         b4_solved = sum(1 for e in s_b4.episodes if e.solved)
         self.assertGreater(b4_solved, b0_solved)
+
+    def test_dual_reader_prompts_and_sidecar_thinking_graph_zero_leakage(self) -> None:
+        # 1. Standard prompt contains the wire JSON contract but zero confounder coaching cheat-sheets
+        self.assertIn("epistemic_status", STANDARD_READER_SYSTEM_PROMPT)
+        self.assertNotIn("gifts bought for other people", STANDARD_READER_SYSTEM_PROMPT)
+        self.assertIn("gifts bought for other people", ENGINEERED_READER_SYSTEM_PROMPT)
+
+        # 2. Zero-leakage banned word set blocks episode specifics and faculty round-robin interleaves cleanly
+        c = compile_emergent_corpus(seed=42, scale="S1")
+        interleaved = interleave_probes_by_faculty(c.probes)
+        self.assertEqual(len(interleaved), len(c.probes))
+        # First 7 probes cover all 7 distinct faculties before any faculty repeats
+        self.assertEqual(len({p.faculty for p in interleaved[:7]}), 7)
+        color_probe = next(p for p in c.probes if p.probe_id == "abd_01_favorite_color")
+        banned = build_banned_instance_words(color_probe)
+        for must_ban in ("oxblood", "crimson", "cobalt", "lavender"):
+            self.assertIn(must_ban, banned)
+
+        # 3. `reader_prompt="both"` + `B5_quipu_thinking_graph` run end-to-end with separate sidecar `.lattice` DB
+        rep = run_emergent_benchmark(
+            scale="S1",
+            seed=42,
+            baselines=[BASELINE_FLAT_HYBRID_RAG, BASELINE_QUIPU_THINKING_GRAPH],
+            reader_prompt="both",
+            offline_ci_mode=True,
+            probe_filter=["abd_01_favorite_color", "maz_01_sunken_glyph_vault", "apo_01_favorite_sports_team"],
+        )
+        self.assertIn(f"{BASELINE_FLAT_HYBRID_RAG}__standard", rep["baselines"])
+        self.assertIn(f"{BASELINE_FLAT_HYBRID_RAG}__engineered", rep["baselines"])
+        self.assertIn(BASELINE_QUIPU_THINKING_GRAPH, rep["baselines"])
+        b5 = rep["baselines"][BASELINE_QUIPU_THINKING_GRAPH]
+        self.assertEqual(b5["readerPromptMode"], "standard")
+        self.assertIn("thinkingGraphTelemetry", b5)
+        for evt in b5["thinkingGraphTelemetry"]["autopsyEvents"]:
+            self.assertTrue(evt["zeroLeakageVerified"])
 
 
 if __name__ == "__main__":

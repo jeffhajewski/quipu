@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import statistics
 import sys
 import tempfile
 import time
@@ -34,6 +35,7 @@ from .compiler import (
     resolve_scale_config,
 )
 from .graders import ProbeEvaluation, StructuredBrainResponse, grade_emergent_response
+from .thinking_graph import SidecarThinkingGraph, interleave_probes_by_faculty
 
 
 BASELINE_SLIDING_WINDOW = "B0_sliding_window"
@@ -41,6 +43,7 @@ BASELINE_FLAT_HYBRID_RAG = "B1_flat_hybrid_rag"
 BASELINE_QUIPU_ARCHIVAL = "B2_quipu_archival"
 BASELINE_QUIPU_COGNITIVE = "B3_quipu_sleep_cognitive"
 BASELINE_FULL_CONTEXT = "B4_full_context_ceiling"
+BASELINE_QUIPU_THINKING_GRAPH = "B5_quipu_thinking_graph"
 
 EMERGENT_BASELINES: tuple[str, ...] = (
     BASELINE_SLIDING_WINDOW,
@@ -55,6 +58,7 @@ BASELINE_LABELS: dict[str, str] = {
     BASELINE_QUIPU_ARCHIVAL: "B2: Quipu Core (Extract+Sum+Patterns)",
     BASELINE_QUIPU_COGNITIVE: "B3: Quipu Cognitive (+Sleep+LLM-Expand)",
     BASELINE_FULL_CONTEXT: "B4: Full-Context Brute-Force Ceiling",
+    BASELINE_QUIPU_THINKING_GRAPH: "B5: Quipu + Thinking Graph [Std, Online]",
     **COMPETITOR_LABELS,
 }
 
@@ -80,6 +84,23 @@ Return ONLY valid JSON with these exact keys:
   "cited_evidence": ["ses_XXXX or q_XXXX", ...],
   "excluded_confounders": ["brief note on any third-party/client/functional red herrings discounted", ...]
 }"""
+
+
+ENGINEERED_READER_SYSTEM_PROMPT = BRAIN_SYNTHESIS_SYSTEM_PROMPT
+
+STANDARD_READER_SYSTEM_PROMPT = """You are a helpful assistant answering the user's question using the provided memory context.
+Ground your response in the retrieved memory items and cite relevant session or record IDs (`ses_XXXX` or `q_...`).
+
+Return ONLY valid JSON with these exact keys:
+{
+  "answer": "Clear, accurate answer grounded in the retrieved memory context",
+  "epistemic_status": "inferred_from_patterns | stated_vs_revealed_tension | longitudinal_drift | retrospective_synthesis | explicitly_stated | insufficient_personal_signal",
+  "confidence": 0.0 to 1.0,
+  "cited_evidence": ["ses_XXXX or q_XXXX", ...],
+  "excluded_confounders": ["optional notes on any discounted items", ...]
+}"""
+
+VALID_READER_PROMPT_MODES: frozenset[str] = frozenset({"engineered", "standard", "both"})
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1197,7 +1218,7 @@ def _make_store(
             skip_extract=skip_extract,
             progress=progress,
         )
-    if baseline_id == BASELINE_QUIPU_COGNITIVE:
+    if baseline_id in (BASELINE_QUIPU_COGNITIVE, BASELINE_QUIPU_THINKING_GRAPH):
         db_p = (db_dir / f"emergent_{scale_id.lower()}_s{seed}_b3_cognitive{ckpt_suffix}.lattice") if db_dir else None
         return PureQuipuDaemonStore(
             enable_sleep_cognition=True,
@@ -1283,9 +1304,16 @@ def run_emergent_benchmark(
     skip_extract: bool = False,
     full_context_max_tokens: int = 160000,
     full_context_overflow: str = "strict",
+    reader_prompt: str = "engineered",
+    no_llm_cache: bool = False,
     progress: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    reader_prompt_norm = (reader_prompt or "engineered").strip().lower()
+    if reader_prompt_norm not in VALID_READER_PROMPT_MODES:
+        raise ValueError(
+            f"Unsupported reader_prompt '{reader_prompt}'; expected one of {sorted(VALID_READER_PROMPT_MODES)}"
+        )
     eff_emb_provider = resolve_effective_embedding_provider(embedding_provider, offline_ci_mode=offline_ci_mode)
     explicit_local_model = (
         resolve_explicit_local_embedding_model(embedding_model) if eff_emb_provider == "local" else None
@@ -1311,7 +1339,7 @@ def run_emergent_benchmark(
             model=answer_model,
             judge_model=judge_model or answer_model,
             embedding_model=embedding_model if eff_emb_provider in {"openrouter", "openai"} else None,
-            cache_dir=default_eval_cache_dir(),
+            cache_dir=None if no_llm_cache else default_eval_cache_dir(),
         )
         if use_llm_judge:
             judge_client = llm_client
@@ -1351,25 +1379,182 @@ def run_emergent_benchmark(
                 full_context_overflow=full_context_overflow,
                 progress=progress,
                 llm_client=llm_client,
-                seed_checkpoint_db=shared_b2_ckpt if b_id == BASELINE_QUIPU_COGNITIVE else None,
+                seed_checkpoint_db=(
+                    shared_b2_ckpt
+                    if b_id in (BASELINE_QUIPU_COGNITIVE, BASELINE_QUIPU_THINKING_GRAPH)
+                    else None
+                ),
             )
             try:
                 ingest_stats = store.ingest_corpus(corpus)
                 if (
                     b_id == BASELINE_QUIPU_ARCHIVAL
-                    and BASELINE_QUIPU_COGNITIVE in baselines
+                    and (BASELINE_QUIPU_COGNITIVE in baselines or BASELINE_QUIPU_THINKING_GRAPH in baselines)
                     and isinstance(store, PureQuipuDaemonStore)
                 ):
                     store.export_clean_checkpoint(ckpt_target)
                     shared_b2_ckpt = ckpt_target
 
+                if b_id == BASELINE_QUIPU_THINKING_GRAPH:
+                    tg_db_path = (
+                        db_dir / f"emergent_{corpus.scale.scale_id.lower()}_s{seed}_b5_thinking_graph_{eff_emb_provider}.lattice"
+                        if db_dir is not None
+                        else None
+                    )
+                    tg_emb_prov = "local" if eff_emb_provider == "local" else "hash"
+                    tg = SidecarThinkingGraph(
+                        quipu_binary=quipu_binary,
+                        db_path=tg_db_path,
+                        embedding_provider=tg_emb_prov,
+                        explicit_local_embedding_model=explicit_local_model,
+                    )
+                    try:
+                        ep_client = store._client if isinstance(store, PureQuipuDaemonStore) else None
+                        ep_scope = store.scope if isinstance(store, PureQuipuDaemonStore) else {}
+                        stream_probes = interleave_probes_by_faculty(corpus.probes)
+                        eval_map_b5: dict[str, ProbeEvaluation] = {}
+                        ctx_map_b5: dict[str, str] = {}
+                        probe_latencies_ms: dict[str, float] = {}
+                        tg_overheads_ms: list[float] = []
+
+                        for step_idx, p in enumerate(stream_probes, start=1):
+                            t_step0 = time.perf_counter()
+                            base_ctx = store.retrieve_for_probe(p, budget_tokens=budget_tokens)
+                            retrieve_ms = (time.perf_counter() - t_step0) * 1000.0
+
+                            active_checks, tg_ms = tg.activate_checks(p.question, limit=2)
+                            aug_ctx, expand_ms = tg.augment_context(ep_client, base_ctx, active_checks)
+                            ctx_map_b5[p.probe_id] = aug_ctx
+                            tg_overheads_ms.append(tg_ms + expand_ms)
+
+                            t_llm0 = time.perf_counter()
+                            if offline_ci_mode or llm_client is None:
+                                raw_ans = _offline_deterministic_reader_fallback(p, aug_ctx)
+                            else:
+                                user_prompt = (
+                                    f"Question:\n{p.question}\n\n"
+                                    f"Retrieved Memory Context ({_estimate_tokens(aug_ctx)} est. tokens):\n{aug_ctx}"
+                                )
+                                raw_ans = llm_client.chat_completion(
+                                    STANDARD_READER_SYSTEM_PROMPT,
+                                    user_prompt,
+                                    temperature=0.0,
+                                )
+                            reader_ms = (time.perf_counter() - t_llm0) * 1000.0
+                            total_online_ms = retrieve_ms + tg_ms + expand_ms + reader_ms
+                            probe_latencies_ms[p.probe_id] = total_online_ms
+
+                            # Score BLIND before any post-turn feedback or autopsy runs
+                            ev = grade_emergent_response(
+                                p,
+                                raw_ans,
+                                retrieved_context=aug_ctx,
+                                session_texts_by_id=session_texts_by_id,
+                                llm_judge=judge_client,
+                            )
+                            eval_map_b5[p.probe_id] = ev
+                            tg.update_posteriors(active_checks, passed=ev.passed)
+
+                            if progress:
+                                print(
+                                    f"[emergent][B5 step {step_idx:02d}/{len(stream_probes)}] {p.probe_id}: "
+                                    f"score={ev.composite_score * 100:.1f} active={[c.check_id for c in active_checks]} "
+                                    f"online={total_online_ms:.0f}ms (tg={tg_ms + expand_ms:.1f}ms)",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+
+                            # Post-turn corrective feedback -> offline/async investigative autopsy
+                            if (not ev.passed or ev.composite_score < 0.78) and ev.failure_mode != "retrieval_miss":
+                                autopsy_evt = tg.run_feedback_autopsy(
+                                    episodic_client=ep_client,
+                                    episodic_scope=ep_scope,
+                                    llm_client=llm_client,
+                                    probe=p,
+                                    eval_res=ev,
+                                    retrieved_context=base_ctx,
+                                    offline_ci_mode=offline_ci_mode,
+                                )
+                                if progress and autopsy_evt.get("inducedCheckId"):
+                                    print(
+                                        f"  -> [autopsy] induced {autopsy_evt['inducedCheckId']}: "
+                                        f"{autopsy_evt.get('checkTitle')} ({autopsy_evt['autopsyDurationMs']:.0f}ms)",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+
+                        ordered_b5 = [eval_map_b5[p.probe_id] for p in corpus.probes]
+                        n_b5 = max(1, len(ordered_b5))
+                        sig_b5 = [e for e, pr in zip(ordered_b5, corpus.probes) if pr.signal_session_ids]
+                        tax_b5 = Counter(e.failure_mode for e in ordered_b5 if e.failure_mode != "none")
+                        fac_b5: dict[str, dict[str, float]] = {}
+                        for fac in EMERGENT_FACULTIES:
+                            bucket = [e for e in ordered_b5 if e.faculty == fac]
+                            if bucket:
+                                fac_b5[fac] = {
+                                    "count": len(bucket),
+                                    "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
+                                    "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
+                                    "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
+                                }
+                        lat_vals_b5 = [probe_latencies_ms[p.probe_id] for p in corpus.probes]
+                        probe_rows_b5 = []
+                        for p, e in zip(corpus.probes, ordered_b5):
+                            pj = e.to_json()
+                            pj["onlineLatencyMs"] = round(probe_latencies_ms[p.probe_id], 1)
+                            probe_rows_b5.append(pj)
+
+                        b5_summary: dict[str, Any] = {
+                            "baseline": b_id,
+                            "label": disp_label,
+                            "readerPromptMode": "standard",
+                            "status": "completed",
+                            "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
+                            "meanOnlineLatencyMs": round(statistics.mean(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
+                            "p50OnlineLatencyMs": round(statistics.median(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
+                            "meanThinkingGraphOverheadMs": round(statistics.mean(tg_overheads_ms), 2) if tg_overheads_ms else 0.0,
+                            "ingestStats": ingest_stats,
+                            "thinkingGraphTelemetry": {
+                                "dbPath": str(tg.db_path),
+                                "checksInducedCount": len(tg.checks_by_id),
+                                "learnedChecks": [c.to_json() for c in tg.checks_by_id.values()],
+                                "autopsyEvents": tg.autopsy_events,
+                            },
+                            "contextOverflowCount": 0,
+                            "truncated": False,
+                            "compositeScore": round(100.0 * sum(e.composite_score for e in ordered_b5) / n_b5, 2),
+                            "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in ordered_b5) / n_b5, 2),
+                            "epistemicHonesty": round(100.0 * sum(e.epistemic_honesty for e in ordered_b5) / n_b5, 2),
+                            "inferenceAccuracy": round(100.0 * sum(e.inference_accuracy for e in ordered_b5) / n_b5, 2),
+                            "evidenceTriangulation": round(100.0 * sum(e.evidence_triangulation for e in ordered_b5) / n_b5, 2),
+                            "calibrationScore": round(100.0 * sum(e.calibration_score for e in ordered_b5) / n_b5, 2),
+                            "retrievedSignalRecall": round(
+                                100.0 * sum(e.retrieved_signal_recall for e in sig_b5) / len(sig_b5)
+                                if sig_b5
+                                else 100.0,
+                                2,
+                            ),
+                            "meanContextTokens": round(sum(_estimate_tokens(ctx_map_b5[p.probe_id]) for p in corpus.probes) / n_b5, 1),
+                            "failureTaxonomy": dict(tax_b5),
+                            "byFaculty": fac_b5,
+                            "probes": probe_rows_b5,
+                        }
+                        baseline_reports[b_id] = b5_summary
+                        leaderboard.append(b5_summary)
+                        continue
+                    finally:
+                        tg.close()
+
                 contexts_by_probe: dict[str, str] = {}
+                retrieve_ms_by_probe: dict[str, float] = {}
                 overflow_error: str | None = None
                 for probe in corpus.probes:
                     try:
+                        t_r0 = time.perf_counter()
                         contexts_by_probe[probe.probe_id] = store.retrieve_for_probe(
                             probe, budget_tokens=budget_tokens
                         )
+                        retrieve_ms_by_probe[probe.probe_id] = (time.perf_counter() - t_r0) * 1000.0
                     except OverflowError as exc:
                         overflow_error = str(exc)
                         break
@@ -1406,145 +1591,174 @@ def run_emergent_benchmark(
                 store_raw_overflow = bool(
                     isinstance(store, FullContextCeilingStore) and store.raw_overflow
                 )
-                runtime_truncated_probes: set[str] = set()
-                runtime_overflow_errors: dict[str, str] = {}
+                prompt_variants: list[tuple[str, str, str, str]] = []
+                if reader_prompt_norm == "engineered":
+                    prompt_variants.append((b_id, disp_label, "engineered", ENGINEERED_READER_SYSTEM_PROMPT))
+                elif reader_prompt_norm == "standard":
+                    prompt_variants.append((b_id, f"{disp_label} [Std]", "standard", STANDARD_READER_SYSTEM_PROMPT))
+                else:
+                    prompt_variants.append((f"{b_id}__standard", f"{disp_label} [Std]", "standard", STANDARD_READER_SYSTEM_PROMPT))
+                    prompt_variants.append((f"{b_id}__engineered", f"{disp_label} [Eng]", "engineered", ENGINEERED_READER_SYSTEM_PROMPT))
 
-                def _eval_single_probe(p: EmergentProbe) -> ProbeEvaluation:
-                    ctx = contexts_by_probe[p.probe_id]
-                    if offline_ci_mode or llm_client is None:
-                        raw_ans = _offline_deterministic_reader_fallback(p, ctx)
-                        return grade_emergent_response(
-                            p,
-                            raw_ans,
-                            retrieved_context=ctx,
-                            session_texts_by_id=session_texts_by_id,
-                            llm_judge=judge_client,
-                        )
+                for variant_key, variant_label, variant_mode, active_sys_prompt in prompt_variants:
+                    v_t0 = time.perf_counter()
+                    v_contexts = dict(contexts_by_probe)
+                    runtime_truncated_probes: set[str] = set()
+                    runtime_overflow_errors: dict[str, str] = {}
+                    probe_online_ms: dict[str, float] = {}
 
-                    cur_ctx = ctx
-                    for trunc_attempt in range(3):
-                        user_prompt = (
-                            f"Question:\n{p.question}\n\n"
-                            f"Retrieved Memory Context ({_estimate_tokens(cur_ctx)} est. tokens):\n{cur_ctx}"
-                        )
-                        try:
-                            raw_ans = llm_client.chat_completion(
-                                BRAIN_SYNTHESIS_SYSTEM_PROMPT,
-                                user_prompt,
-                                temperature=0.0,
-                            )
-                            contexts_by_probe[p.probe_id] = cur_ctx
+                    def _eval_single_probe(p: EmergentProbe) -> ProbeEvaluation:
+                        ctx = v_contexts[p.probe_id]
+                        ret_ms = retrieve_ms_by_probe.get(p.probe_id, 0.0)
+                        if offline_ci_mode or llm_client is None:
+                            t_a0 = time.perf_counter()
+                            raw_ans = _offline_deterministic_reader_fallback(p, ctx)
+                            probe_online_ms[p.probe_id] = ret_ms + (time.perf_counter() - t_a0) * 1000.0
                             return grade_emergent_response(
                                 p,
                                 raw_ans,
-                                retrieved_context=cur_ctx,
+                                retrieved_context=ctx,
                                 session_texts_by_id=session_texts_by_id,
                                 llm_judge=judge_client,
                             )
-                        except Exception as exc:
-                            if not _is_context_overflow_error(exc):
-                                raise
-                            runtime_overflow_errors[p.probe_id] = str(exc)
-                            if (
-                                b_id == BASELINE_FULL_CONTEXT
-                                and full_context_overflow in {"truncate_middle", "truncate_tail"}
-                                and trunc_attempt < 2
-                            ):
-                                shrink_tokens = max(
-                                    4096,
-                                    int(_estimate_tokens(cur_ctx) * (0.68 if trunc_attempt == 0 else 0.50)),
+
+                        cur_ctx = ctx
+                        for trunc_attempt in range(3):
+                            user_prompt = (
+                                f"Question:\n{p.question}\n\n"
+                                f"Retrieved Memory Context ({_estimate_tokens(cur_ctx)} est. tokens):\n{cur_ctx}"
+                            )
+                            try:
+                                t_a0 = time.perf_counter()
+                                raw_ans = llm_client.chat_completion(
+                                    active_sys_prompt,
+                                    user_prompt,
+                                    temperature=0.0,
                                 )
-                                shrunk_archive = _truncate_archive_text(
-                                    store._full_text if isinstance(store, FullContextCeilingStore) else cur_ctx,
-                                    shrink_tokens,
-                                    full_context_overflow,
+                                probe_online_ms[p.probe_id] = ret_ms + (time.perf_counter() - t_a0) * 1000.0
+                                v_contexts[p.probe_id] = cur_ctx
+                                return grade_emergent_response(
+                                    p,
+                                    raw_ans,
+                                    retrieved_context=cur_ctx,
+                                    session_texts_by_id=session_texts_by_id,
+                                    llm_judge=judge_client,
                                 )
-                                cur_ctx = (
-                                    f"<full_historical_archive>\n{shrunk_archive}\n</full_historical_archive>\n\n"
-                                    f"(End of historical archive. Now answer ONLY this target question in JSON: {p.question})"
-                                )
-                                runtime_truncated_probes.add(p.probe_id)
-                                continue
-                            return _make_context_overflow_evaluation(p, str(exc))
-                    return _make_context_overflow_evaluation(
-                        p, runtime_overflow_errors.get(p.probe_id, "Context window exceeded")
+                            except Exception as exc:
+                                if not _is_context_overflow_error(exc):
+                                    raise
+                                runtime_overflow_errors[p.probe_id] = str(exc)
+                                if (
+                                    b_id == BASELINE_FULL_CONTEXT
+                                    and full_context_overflow in {"truncate_middle", "truncate_tail"}
+                                    and trunc_attempt < 2
+                                ):
+                                    shrink_tokens = max(
+                                        4096,
+                                        int(_estimate_tokens(cur_ctx) * (0.68 if trunc_attempt == 0 else 0.50)),
+                                    )
+                                    shrunk_archive = _truncate_archive_text(
+                                        store._full_text if isinstance(store, FullContextCeilingStore) else cur_ctx,
+                                        shrink_tokens,
+                                        full_context_overflow,
+                                    )
+                                    cur_ctx = (
+                                        f"<full_historical_archive>\n{shrunk_archive}\n</full_historical_archive>\n\n"
+                                        f"(End of historical archive. Now answer ONLY this target question in JSON: {p.question})"
+                                    )
+                                    runtime_truncated_probes.add(p.probe_id)
+                                    continue
+                                return _make_context_overflow_evaluation(p, str(exc))
+                        return _make_context_overflow_evaluation(
+                            p, runtime_overflow_errors.get(p.probe_id, "Context window exceeded")
+                        )
+
+                    eval_map: dict[str, ProbeEvaluation] = {}
+                    if offline_ci_mode or max_workers <= 1:
+                        for p in corpus.probes:
+                            eval_map[p.probe_id] = _eval_single_probe(p)
+                    else:
+                        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                            fut_map = {pool.submit(_eval_single_probe, p): p for p in corpus.probes}
+                            for fut in as_completed(fut_map):
+                                pr = fut_map[fut]
+                                eval_map[pr.probe_id] = fut.result()
+
+                    ordered_evals = [eval_map[p.probe_id] for p in corpus.probes]
+                    n = max(1, len(ordered_evals))
+                    mean_comp = 100.0 * sum(e.composite_score for e in ordered_evals) / n
+                    pass_rate = sum(1.0 if e.passed else 0.0 for e in ordered_evals) / n
+                    mean_ep = 100.0 * sum(e.epistemic_honesty for e in ordered_evals) / n
+                    mean_acc = 100.0 * sum(e.inference_accuracy for e in ordered_evals) / n
+                    mean_tri = 100.0 * sum(e.evidence_triangulation for e in ordered_evals) / n
+                    mean_cal = 100.0 * sum(e.calibration_score for e in ordered_evals) / n
+                    sig_probes = [e for e, pr in zip(ordered_evals, corpus.probes) if pr.signal_session_ids]
+                    mean_rec = (
+                        100.0 * sum(e.retrieved_signal_recall for e in sig_probes) / len(sig_probes)
+                        if sig_probes
+                        else 100.0
                     )
+                    mean_ctx_toks = sum(_estimate_tokens(v_contexts[p.probe_id]) for p in corpus.probes) / n
 
-                eval_map: dict[str, ProbeEvaluation] = {}
-                if offline_ci_mode or max_workers <= 1:
-                    for p in corpus.probes:
-                        eval_map[p.probe_id] = _eval_single_probe(p)
-                else:
-                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                        fut_map = {pool.submit(_eval_single_probe, p): p for p in corpus.probes}
-                        for fut in as_completed(fut_map):
-                            pr = fut_map[fut]
-                            eval_map[pr.probe_id] = fut.result()
+                    taxonomy = Counter(e.failure_mode for e in ordered_evals if e.failure_mode != "none")
+                    hard_overflow_probes = sum(1 for e in ordered_evals if e.failure_mode == "context_overflow")
+                    was_truncated = bool(store_pre_truncated or runtime_truncated_probes)
+                    if store_raw_overflow:
+                        overflow_count = len(ordered_evals)
+                    else:
+                        overflow_count = len(
+                            {e.probe_id for e in ordered_evals if e.failure_mode == "context_overflow"}
+                            | runtime_truncated_probes
+                        )
+                    all_overflowed = bool(ordered_evals) and hard_overflow_probes == len(ordered_evals)
 
-                ordered_evals = [eval_map[p.probe_id] for p in corpus.probes]
-                n = max(1, len(ordered_evals))
-                mean_comp = 100.0 * sum(e.composite_score for e in ordered_evals) / n
-                pass_rate = sum(1.0 if e.passed else 0.0 for e in ordered_evals) / n
-                mean_ep = 100.0 * sum(e.epistemic_honesty for e in ordered_evals) / n
-                mean_acc = 100.0 * sum(e.inference_accuracy for e in ordered_evals) / n
-                mean_tri = 100.0 * sum(e.evidence_triangulation for e in ordered_evals) / n
-                mean_cal = 100.0 * sum(e.calibration_score for e in ordered_evals) / n
-                sig_probes = [e for e, pr in zip(ordered_evals, corpus.probes) if pr.signal_session_ids]
-                mean_rec = (
-                    100.0 * sum(e.retrieved_signal_recall for e in sig_probes) / len(sig_probes)
-                    if sig_probes
-                    else 100.0
-                )
-                mean_ctx_toks = sum(_estimate_tokens(contexts_by_probe[p.probe_id]) for p in corpus.probes) / n
+                    by_faculty: dict[str, dict[str, float]] = {}
+                    for fac in EMERGENT_FACULTIES:
+                        bucket = [e for e in ordered_evals if e.faculty == fac]
+                        if not bucket:
+                            continue
+                        by_faculty[fac] = {
+                            "count": len(bucket),
+                            "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
+                            "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
+                            "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
+                        }
 
-                taxonomy = Counter(e.failure_mode for e in ordered_evals if e.failure_mode != "none")
-                hard_overflow_probes = sum(1 for e in ordered_evals if e.failure_mode == "context_overflow")
-                was_truncated = bool(store_pre_truncated or runtime_truncated_probes)
-                if store_raw_overflow:
-                    overflow_count = len(ordered_evals)
-                else:
-                    overflow_count = len(
-                        {e.probe_id for e in ordered_evals if e.failure_mode == "context_overflow"}
-                        | runtime_truncated_probes
-                    )
-                all_overflowed = bool(ordered_evals) and hard_overflow_probes == len(ordered_evals)
+                    lat_list = [probe_online_ms.get(p.probe_id, 0.0) for p in corpus.probes]
+                    probe_rows = []
+                    for p, e in zip(corpus.probes, ordered_evals):
+                        pj = e.to_json()
+                        pj["onlineLatencyMs"] = round(probe_online_ms.get(p.probe_id, 0.0), 1)
+                        probe_rows.append(pj)
 
-                by_faculty: dict[str, dict[str, float]] = {}
-                for fac in EMERGENT_FACULTIES:
-                    bucket = [e for e in ordered_evals if e.faculty == fac]
-                    if not bucket:
-                        continue
-                    by_faculty[fac] = {
-                        "count": len(bucket),
-                        "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
-                        "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
-                        "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
+                    summary: dict[str, Any] = {
+                        "baseline": b_id,
+                        "variantKey": variant_key,
+                        "label": variant_label,
+                        "readerPromptMode": variant_mode,
+                        "status": "context_overflow" if all_overflowed else "completed",
+                        "durationMs": round((time.perf_counter() - v_t0) * 1000.0, 2),
+                        "meanOnlineLatencyMs": round(statistics.mean(lat_list), 1) if lat_list else 0.0,
+                        "p50OnlineLatencyMs": round(statistics.median(lat_list), 1) if lat_list else 0.0,
+                        "ingestStats": ingest_stats,
+                        "contextOverflowCount": overflow_count,
+                        "truncated": was_truncated,
+                        "compositeScore": round(mean_comp, 2),
+                        "passRate": round(100.0 * pass_rate, 2),
+                        "epistemicHonesty": round(mean_ep, 2),
+                        "inferenceAccuracy": round(mean_acc, 2),
+                        "evidenceTriangulation": round(mean_tri, 2),
+                        "calibrationScore": round(mean_cal, 2),
+                        "retrievedSignalRecall": round(mean_rec, 2),
+                        "meanContextTokens": round(mean_ctx_toks, 1),
+                        "failureTaxonomy": dict(taxonomy),
+                        "byFaculty": by_faculty,
+                        "probes": probe_rows,
                     }
-
-                summary: dict[str, Any] = {
-                    "baseline": b_id,
-                    "label": disp_label,
-                    "status": "context_overflow" if all_overflowed else "completed",
-                    "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
-                    "ingestStats": ingest_stats,
-                    "contextOverflowCount": overflow_count,
-                    "truncated": was_truncated,
-                    "compositeScore": round(mean_comp, 2),
-                    "passRate": round(100.0 * pass_rate, 2),
-                    "epistemicHonesty": round(mean_ep, 2),
-                    "inferenceAccuracy": round(mean_acc, 2),
-                    "evidenceTriangulation": round(mean_tri, 2),
-                    "calibrationScore": round(mean_cal, 2),
-                    "retrievedSignalRecall": round(mean_rec, 2),
-                    "meanContextTokens": round(mean_ctx_toks, 1),
-                    "failureTaxonomy": dict(taxonomy),
-                    "byFaculty": by_faculty,
-                    "probes": [e.to_json() for e in ordered_evals],
-                }
-                if all_overflowed and runtime_overflow_errors:
-                    summary["error"] = next(iter(runtime_overflow_errors.values()))
-                baseline_reports[b_id] = summary
-                leaderboard.append(summary)
+                    if all_overflowed and runtime_overflow_errors:
+                        summary["error"] = next(iter(runtime_overflow_errors.values()))
+                    baseline_reports[variant_key] = summary
+                    leaderboard.append(summary)
             finally:
                 store.close()
 
@@ -1567,6 +1781,8 @@ def run_emergent_benchmark(
             if reranker_norm == "local"
             else None
         ),
+        "readerPromptMode": reader_prompt_norm,
+        "useLlmJudge": use_llm_judge,
         "budgetTokens": budget_tokens,
         "corpus": corpus.to_metadata_json(),
         "durationMs": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1596,28 +1812,30 @@ def format_emergent_leaderboard(report: Mapping[str, Any]) -> str:
             f"RetrievedBudget={report['budgetTokens']} tok | "
             f"ZeroExplicitLeakage={corp['leakageAuditPassed']} | Duration={report['durationMs']:.0f}ms"
         ),
-        "-" * 120,
-        f"{'Rank':<5}{'Memory System':<40}{'Score':>7}{'Pass%':>8}{'Epist%':>8}{'Synth%':>8}{'Triang%':>9}{'SigRec%':>9}{'CtxTok':>9}",
-        "-" * 120,
+        "-" * 128,
+        f"{'Rank':<5}{'Memory System':<44}{'Score':>7}{'Pass%':>8}{'Epist%':>8}{'Synth%':>8}{'Triang%':>9}{'SigRec%':>9}{'CtxTok':>8}{'p50Ms':>8}",
+        "-" * 128,
     ]
     for idx, row in enumerate(report["leaderboard"], start=1):
         if row.get("status") == "context_overflow":
             lines.append(
-                f"#{idx:<4}{row['label']:<40}{'OVFL':>7}{'0.0%':>8}{'--':>8}{'--':>8}{'--':>9}{'--':>9}{row['meanContextTokens']:>9.0f}"
+                f"#{idx:<4}{row['label']:<44}{'OVFL':>7}{'0.0%':>8}{'--':>8}{'--':>8}{'--':>9}{'--':>9}{row['meanContextTokens']:>8.0f}{'--':>8}"
             )
             continue
-        disp_lbl = f"{row['label'][:31]} [TRUNC]" if row.get("truncated") else row["label"]
+        disp_lbl = f"{row['label'][:35]} [TRUNC]" if row.get("truncated") else row["label"][:43]
+        p50_ms = row.get("p50OnlineLatencyMs", 0.0)
         lines.append(
-            f"#{idx:<4}{disp_lbl:<40}"
+            f"#{idx:<4}{disp_lbl:<44}"
             f"{row['compositeScore']:>7.2f}"
             f"{row['passRate']:>7.1f}%"
             f"{row['epistemicHonesty']:>7.1f}%"
             f"{row['inferenceAccuracy']:>7.1f}%"
             f"{row['evidenceTriangulation']:>8.1f}%"
             f"{row['retrievedSignalRecall']:>8.1f}%"
-            f"{row['meanContextTokens']:>9.0f}"
+            f"{row['meanContextTokens']:>8.0f}"
+            f"{p50_ms:>8.0f}"
         )
-    lines.append("-" * 120)
+    lines.append("-" * 128)
 
     for row in report["leaderboard"]:
         if row.get("status") == "context_overflow" or row.get("contextOverflowCount", 0) > 0 or row.get("truncated"):
@@ -1638,4 +1856,14 @@ def format_emergent_leaderboard(report: Mapping[str, Any]) -> str:
             lines.append(f"Diagnostic Failure Taxonomy for {row['label']}: {row['failureTaxonomy']}")
             fac_parts = [f"{k}={v['score']:.1f} (rec {v['signalRecall']:.0f}%)" for k, v in row["byFaculty"].items()]
             lines.append("By Faculty: " + " | ".join(fac_parts))
+        if row["baseline"] == BASELINE_QUIPU_THINKING_GRAPH:
+            tgt = row.get("thinkingGraphTelemetry") or {}
+            titles = [f"{c['checkId']}:{c['title']}" for c in (tgt.get("learnedChecks") or [])]
+            lines.append(
+                f"Sidecar Thinking Graph Telemetry: checksInduced={tgt.get('checksInducedCount', 0)}, "
+                f"meanGraphOverheadMs={row.get('meanThinkingGraphOverheadMs', 0.0)}ms, checks={titles}"
+            )
+            lines.append(f"Diagnostic Failure Taxonomy for {row['label']}: {row['failureTaxonomy']}")
+            fac_parts = [f"{k}={v['score']:.1f} (rec {v['signalRecall']:.0f}%)" for k, v in row["byFaculty"].items()]
+            lines.append("By Faculty (B5): " + " | ".join(fac_parts))
     return "\n".join(lines)

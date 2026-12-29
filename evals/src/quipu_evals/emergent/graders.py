@@ -343,7 +343,8 @@ def grade_emergent_response(
     if llm_judge is not None:
         rubric_expected = (
             f"Faculty={probe.faculty} | ExpectedEpistemic={probe.expected_epistemic_status} | "
-            f"GoldSynthesis={probe.gold_summary}"
+            f"GoldSynthesis={probe.gold_summary} | "
+            f"ForbiddenConfoundersMustNotBeEndorsedAsAnswer={list(probe.forbidden_confounder_concepts)}"
         )
         try:
             jres = llm_judge.judge_answer(probe.question, rubric_expected, parsed.answer)
