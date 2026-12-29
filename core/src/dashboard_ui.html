@@ -3404,7 +3404,7 @@
 
     listEl.innerHTML = items.map((it) => {
       const selected = it.qid === state.selectedMemoryQid ? " selected" : "";
-      const isInquiry = it.label === "Inquiry";
+      const isInquiry = it.label === "Inquiry" || it.label === "CognitiveCheck";
       const pillCls = isInquiry ? "pill-inquiry" : pillClassForCategory(it.category, it.deleted);
       const badgeIcon = isInquiry
         ? '<svg class="ico" style="width:10.5px;height:10.5px" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><polygon points="8,4.2 9.4,8 8,11.8 6.6,8"/></svg>'
@@ -3875,6 +3875,20 @@
                 `).join("")}
               </div>
             ` : ""}
+          </div>
+        `;
+      } else if (node.label === "CognitiveCheck") {
+        const stage = props.targetStage || "retrieve";
+        const alpha = typeof props.alpha === "number" ? props.alpha : 2.0;
+        const beta = typeof props.beta === "number" ? props.beta : 1.0;
+        const rel = ((alpha / Math.max(0.1, alpha + beta)) * 100).toFixed(1);
+        cognitiveDetailHtml = `
+          <div class="study-block">
+            <div class="study-block-title">Learned Cognitive Check · <span class="pill pill-inquiry mono">${escapeHtml(stage)}</span> <span class="mono" style="font-size:11px;color:var(--ink-muted)">reliability ${rel}% (a=${alpha.toFixed(1)}, b=${beta.toFixed(1)})</span></div>
+            ${props.triggerSignature ? `<div style="font-size:12px;line-height:1.5;margin-bottom:6px;color:var(--ink-secondary)"><strong>Trigger Signature:</strong> ${escapeHtml(props.triggerSignature)}</div>` : ""}
+            ${props.consolidationCheck ? `<div style="font-size:12px;line-height:1.5;margin-bottom:6px"><strong>Sleep Consolidation Check:</strong> ${escapeHtml(props.consolidationCheck)}</div>` : ""}
+            ${props.readerCheck ? `<div style="font-size:12px;line-height:1.5;margin-bottom:6px"><strong>Retrieve Verification Lens:</strong> ${escapeHtml(props.readerCheck)}</div>` : ""}
+            ${props.rootCause ? `<div style="font-size:11.5px;color:var(--ink-muted)"><strong>Autopsy Diagnosis:</strong> ${escapeHtml(props.rootCause)}</div>` : ""}
           </div>
         `;
       }
@@ -4821,12 +4835,12 @@
         stroke: "#DC2626", tag: "TENSION",
       };
     }
-    if (n.label === "Inquiry") {
+    if (n.label === "Inquiry" || n.label === "CognitiveCheck") {
       return {
         fill: "#F0FAFC", darkFill: "#0F2630",
         badgeBg: "#CFFAFE", darkBadgeBg: "#153E4D",
         badgeInk: "#0E7490", darkBadgeInk: "#67E8F9",
-        stroke: "#0891B2", tag: "INQUIRY",
+        stroke: "#0891B2", tag: n.label === "CognitiveCheck" ? "CHECK" : "INQUIRY",
       };
     }
     if (["Pattern", "Mechanism", "Hypothesis", "CausalRule"].includes(n.label)) {
@@ -4865,7 +4879,7 @@
   function orbRadius(n) {
     const degBoost = Math.min(8, Math.sqrt(n.degree || 0) * 1.8);
     if (n.label === "Core" || n.label === "Entity") return 18 + degBoost;
-    if (["CausalRule", "Mechanism", "Playbook", "Contradiction", "Inquiry", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
+    if (["CausalRule", "Mechanism", "Playbook", "Contradiction", "Inquiry", "CognitiveCheck", "Summary", "Fact", "Preference", "Procedure"].includes(n.label)) return 15 + degBoost * 0.8;
     return 12.5 + degBoost * 0.6;
   }
 
@@ -5382,7 +5396,7 @@
         },
       ];
       state.graphNodes.forEach((n) => {
-        if (["Core", "Playbook", "Contradiction", "Inquiry", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
+        if (["Core", "Playbook", "Contradiction", "Inquiry", "CognitiveCheck", "Pattern", "Mechanism", "Hypothesis", "CausalRule", "Summary"].includes(n.label)) tiers[0].nodes.push(n);
         else if (["Fact", "Preference", "Procedure", "Assertion", "Entity"].includes(n.label)) tiers[1].nodes.push(n);
         else tiers[2].nodes.push(n);
       });
@@ -6648,12 +6662,15 @@
       if (Object.keys(scope).length) body.scope = scope;
       const res = await api("/api/metathink", { method: "POST", body });
       const inqQids = Array.isArray(res.inquiryQids) ? res.inquiryQids : [];
+      const chkQids = Array.isArray(res.checkQids) ? res.checkQids : [];
+      const allQids = [...chkQids, ...inqQids];
       out.innerHTML = `
         <div style="font-weight:700;margin-bottom:4px">Metathink cycle completed (${escapeHtml(res.mode || mode)})</div>
-        <div>Autopsy: ${res.retrievalsAudited || 0} retrievals audited · +${res.searchCuesAdded || 0} latent searchCues</div>
+        <div>Autopsy: ${res.retrievalsAudited || 0} retrievals audited · +${res.searchCuesAdded || 0} latent searchCues · ${res.evidenceMissesSkipped || 0} evidence misses gated</div>
+        <div>Cognitive Checks: +${res.checksWritten || 0} written · ${res.checksUpdated || 0} merged · ${res.pollutedNodesDemoted || 0} polluted syntheses demoted</div>
         <div>Hygiene: ${res.factsAudited || 0} claims audited · ${res.factsQualified || 0} scope-qualified</div>
         <div>Lines of Thought: +${res.inquiriesWritten || 0} written (${res.inquiriesOpen || 0} open)</div>
-        ${inqQids.length ? `<div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">${inqQids.map((iq) => `<span class="qid-chip" data-mt-jump="${escapeHtml(iq)}">${escapeHtml(iq)}</span>`).join("")}</div>` : ""}
+        ${allQids.length ? `<div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">${allQids.map((iq) => `<span class="qid-chip" data-mt-jump="${escapeHtml(iq)}">${escapeHtml(iq)}</span>`).join("")}</div>` : ""}
       `;
       out.querySelectorAll("[data-mt-jump]").forEach((chip) => {
         chip.addEventListener("click", () => {
@@ -6663,7 +6680,7 @@
           inspectMemoryNode(chip.dataset.mtJump, "studyDrawerBody", "studyQuickActions");
         });
       });
-      toast(`Metathink complete: +${res.searchCuesAdded || 0} cues, ${res.factsQualified || 0} qualified, +${res.inquiriesWritten || 0} lines of thought`);
+      toast(`Metathink complete: +${res.checksWritten || 0} checks, +${res.searchCuesAdded || 0} cues, +${res.inquiriesWritten || 0} lines of thought`);
       await refreshGlobalHeader();
       if (state.activeWorkspace === "memories") loadMemoriesWorkspace();
       else if (state.activeWorkspace === "graph") loadGraphSnapshot(true);

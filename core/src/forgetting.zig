@@ -17,6 +17,7 @@ pub const multi_evidence_labels = [_][]const u8{
     "Hypothesis",
     "CausalRule",
     "Inquiry",
+    "CognitiveCheck",
 };
 /// Edge type from a compiled core block to each memory it summarizes.
 pub const compiled_edge_type = "COMPILED_FROM";

@@ -343,6 +343,7 @@ class TestEmergentZeroCrutchRunner(unittest.TestCase):
         b5 = rep["baselines"][BASELINE_QUIPU_THINKING_GRAPH]
         self.assertEqual(b5["readerPromptMode"], "quipu_custom")
         self.assertIn("thinkingGraphTelemetry", b5)
+        self.assertTrue(b5["thinkingGraphTelemetry"]["singleDbNative"])
         for evt in b5["thinkingGraphTelemetry"]["autopsyEvents"]:
             self.assertTrue(evt["zeroLeakageVerified"])
 

@@ -1,16 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-import json
 from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
-from ..core_client import CoreStdioClient
-from ..crucible.agents import resolve_quipu_binary
-from ..provider_clients import LlmClient
 from .compiler import EMERGENT_FACULTIES, EmergentProbe
 from .graders import ProbeEvaluation
 
@@ -68,66 +62,6 @@ _GENERIC_EPISTEMIC_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 
-AUTOPSY_INDUCTION_SYSTEM_PROMPT = """You are Quipu's Metathinking Autopsy Engine.
-A memory-backed answer just failed evaluation or received corrective user feedback.
-You are given:
-1. The question and the flawed answer that was produced.
-2. Corrective feedback describing WHY the answer failed.
-3. Expanded raw provenance (`Message` turns) behind cited derived claims and a raw gap search.
-
-Your task:
-1. Diagnose the structural cognitive/epistemic error in how the retrieved records were interpreted or combined.
-2. Synthesize ONE concise, 100% domain-general `CognitiveCheck` node for Quipu's Thinking Graph.
-
-STRICT ZERO-LEAKAGE & CALIBRATION RULES:
-- Do NOT include ANY specific entities, proper nouns, domain objects, or literal values from this episode (strictly obey `FORBIDDEN_INSTANCE_WORDS`).
-- Phrase `reader_check` constructively (<= 38 words) so future single-pass reasoning verifies raw provenance, checks context/scope of each clue while keeping valid evidence, and sets `epistemic_status` accurately without over-abstaining when real patterns exist.
-- If mentioning `epistemic_status` labels, NEVER invent new enum strings — use ONLY: `explicitly_stated`, `inferred_from_patterns`, `stated_vs_revealed_tension`, `longitudinal_drift`, `retrospective_synthesis`, or `insufficient_personal_signal`.
-
-Return ONLY valid JSON:
-{
-  "root_cause": "1-2 sentence structural diagnosis",
-  "check_title": "3-6 word abstract cognitive check title",
-  "trigger_query_signature": "Abstract question/task types where this check applies",
-  "consolidation_check": "Concise rule (<= 32 words) for filtering/partitioning raw turns before pooling into a summary",
-  "reader_check": "Concise verification & epistemic-status calibration check (<= 38 words) for answering",
-  "requires_raw_provenance": true
-}"""
-
-
-@dataclass
-class CognitiveCheckNode:
-    check_id: str
-    title: str
-    trigger_signature: str
-    consolidation_check: str
-    reader_check: str
-    requires_raw_provenance: bool = True
-    alpha: float = 2.0
-    beta: float = 1.0
-    learned_from_probe: str = ""
-    root_cause: str = ""
-
-    @property
-    def reliability(self) -> float:
-        return self.alpha / max(1e-6, self.alpha + self.beta)
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "checkId": self.check_id,
-            "title": self.title,
-            "triggerSignature": self.trigger_signature,
-            "consolidationCheck": self.consolidation_check,
-            "readerCheck": self.reader_check,
-            "requiresRawProvenance": self.requires_raw_provenance,
-            "alpha": round(self.alpha, 2),
-            "beta": round(self.beta, 2),
-            "reliability": round(self.reliability, 3),
-            "learnedFromProbe": self.learned_from_probe,
-            "rootCause": self.root_cause,
-        }
-
-
 def interleave_probes_by_faculty(probes: Sequence[EmergentProbe]) -> list[EmergentProbe]:
     """Interleave probes round-robin across faculties for online pre-quential streams.
 
@@ -150,28 +84,6 @@ def interleave_probes_by_faculty(probes: Sequence[EmergentProbe]) -> list[Emerge
                 ordered.append(buckets[fac][idx])
     ordered.extend(extras)
     return ordered
-
-
-def _parse_json_obj(raw: str) -> dict[str, Any]:
-    cleaned = (raw or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.S)
-    if fence:
-        cleaned = fence.group(1)
-    else:
-        brace = re.search(r"\{.*\}", cleaned, re.S)
-        if brace:
-            cleaned = brace.group(0)
-    return json.loads(cleaned)
-
-
-def _token_set(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9#]{3,}", text.lower()))
-
-
-def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
 
 
 def build_banned_instance_words(probe: EmergentProbe) -> set[str]:
@@ -267,383 +179,156 @@ def build_post_turn_feedback(probe: EmergentProbe, eval_res: ProbeEvaluation) ->
     return " ".join(parts)
 
 
-class SidecarThinkingGraph:
-    """Separate `.lattice` database storing learned `CognitiveCheck` nodes (zero episodic memories)."""
+class NativeSingleDbThinkingGraph:
+    """Drives Quipu's native single-DB `CognitiveCheck` & feedback-driven metathinking engine."""
 
-    def __init__(
-        self,
-        *,
-        quipu_binary: Path | None = None,
-        db_path: Path | None = None,
-        embedding_provider: str = "local",
-        explicit_local_embedding_model: str | None = None,
-    ) -> None:
-        self.binary = quipu_binary or resolve_quipu_binary()
-        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if db_path is None:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix="quipu-sidecar-thinking-graph-")
-            self.db_path = Path(self._temp_dir.name) / "thinking_graph.lattice"
-        else:
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            self.db_path = db_path
-            # Always start an online evaluation run from a clean tabula-rasa Thinking Graph
-            for p in (self.db_path, Path(f"{self.db_path}-wal")):
-                if p.exists():
-                    p.unlink()
-
-        args: list[str] = [
-            "--config",
-            "/dev/null",
-            "--db",
-            str(self.db_path),
-            "--embedding-provider",
-            embedding_provider,
-            "--background",
-            "off",
-        ]
-        if embedding_provider == "local" and explicit_local_embedding_model:
-            args.extend(["--embedding-model", explicit_local_embedding_model])
-
-        self.scope = {"tenantId": "agent_procedural", "projectId": "thinking_graph"}
-        self._client: CoreStdioClient | None = CoreStdioClient(self.binary, extra_args=tuple(args))
-        self._client.__enter__()
-        self.checks_by_id: dict[str, CognitiveCheckNode] = {}
+    def __init__(self, *, db_path: Path, scope: Mapping[str, Any]) -> None:
+        self.db_path = db_path
+        self.scope = dict(scope)
+        self.checks_by_id: dict[str, dict[str, Any]] = {}
         self.autopsy_events: list[dict[str, Any]] = []
 
-    def close(self) -> None:
-        try:
-            if self._client is not None:
-                self._client.__exit__(None, None, None)
-                self._client = None
-        finally:
-            if self._temp_dir is not None:
-                self._temp_dir.cleanup()
-                self._temp_dir = None
+    def refresh_check_snapshot(self, rpc_call: Any, check_qids: Sequence[str]) -> list[str]:
+        refreshed: list[str] = []
+        for cqid in check_qids:
+            if not cqid:
+                continue
+            try:
+                insp = rpc_call("memory.inspect", {"qid": cqid, "includeRaw": True})
+                node = insp.get("node") or {}
+                props = node.get("properties") or {}
+                alpha = float(props.get("alpha", 2.0) or 2.0)
+                beta = float(props.get("beta", 1.0) or 1.0)
+                self.checks_by_id[cqid] = {
+                    "checkId": cqid,
+                    "title": str(props.get("title") or ""),
+                    "targetStage": str(props.get("targetStage") or "retrieve"),
+                    "triggerSignature": str(props.get("triggerSignature") or ""),
+                    "consolidationCheck": str(props.get("consolidationCheck") or ""),
+                    "readerCheck": str(props.get("readerCheck") or ""),
+                    "failureClass": str(props.get("failureClass") or ""),
+                    "rootCause": str(props.get("rootCause") or ""),
+                    "alpha": round(alpha, 2),
+                    "beta": round(beta, 2),
+                    "reliability": round(alpha / max(1e-6, alpha + beta), 3),
+                }
+                refreshed.append(cqid)
+            except Exception:
+                continue
+        return refreshed
 
-    def activate_checks(self, query: str, *, limit: int = 2) -> tuple[list[CognitiveCheckNode], float]:
-        if not self.checks_by_id or self._client is None:
-            return [], 0.0
+    def record_turn_outcome_and_autopsy(
+        self,
+        *,
+        rpc_call: Any,
+        retrieval_id: str,
+        active_check_qids: Sequence[str],
+        retrieved_items: Sequence[Mapping[str, Any]],
+        probe: EmergentProbe,
+        eval_res: ProbeEvaluation,
+        offline_ci_mode: bool = False,
+    ) -> dict[str, Any] | None:
+        if not retrieval_id:
+            return None
+
+        # On clean pass, credit ONLY cited retrieved items (plus activated CognitiveChecks via retrievalId),
+        # never crediting uncited haystack distractors that merely sat in the context window.
+        if eval_res.passed and eval_res.composite_score >= 0.78:
+            cited_raw = " ".join(str(x) for x in (eval_res.parsed_response.cited_evidence or ()))
+            cited_qids_set = set(re.findall(r"\bq_[a-zA-Z0-9_]+\b", cited_raw))
+            cited_sids_set = set(re.findall(r"\bses_\d+\b", cited_raw))
+            used_qids: list[str] = []
+            for it in retrieved_items:
+                iqid = str(it.get("qid") or "")
+                itxt = str(it.get("text") or "")
+                if not iqid:
+                    continue
+                if iqid in cited_qids_set or any(sid in itxt for sid in cited_sids_set):
+                    used_qids.append(iqid)
+            if used_qids or active_check_qids:
+                fb_params: dict[str, Any] = {
+                    "retrievalId": retrieval_id,
+                    "rating": "helpful",
+                }
+                if used_qids:
+                    fb_params["usedItemQids"] = used_qids[:8]
+                rpc_call("memory.feedback", fb_params)
+            if active_check_qids:
+                self.refresh_check_snapshot(rpc_call, active_check_qids)
+            return None
+
         t0 = time.perf_counter()
-        res = self._client.call(
-            "memory.retrieve",
+        feedback_text = build_post_turn_feedback(probe, eval_res)
+        is_evidence_miss = eval_res.failure_mode == "retrieval_miss"
+        rating = (
+            "harmful"
+            if eval_res.failure_mode in ("fooled_by_confounder", "apophenia_hallucination")
+            else "not_helpful"
+        )
+        correction_type = "evidence_miss" if is_evidence_miss else "feedback"
+
+        rpc_call(
+            "memory.feedback",
             {
-                "query": query,
-                "scope": self.scope,
-                "mode": "hybrid",
-                "budgetTokens": 500,
-                "needs": ["raw"],
-                "options": {
-                    "facts": False,
-                    "factKeys": False,
-                    "temporalHints": False,
-                    "queryExpansion": "off",
-                    "logRetrieval": False,
-                    "logAudit": False,
-                    "rerank": False,
+                "retrievalId": retrieval_id,
+                "rating": rating,
+                "corrections": [{"type": correction_type, "text": feedback_text[:480]}],
+                "metadata": {
+                    "answerText": (eval_res.parsed_response.answer or "")[:800],
+                    "epistemicStatus": eval_res.parsed_response.epistemic_status,
                 },
             },
         )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        activated: list[CognitiveCheckNode] = []
-        seen: set[str] = set()
-        for item in res.get("items") or []:
-            txt = str(item.get("text") or "")
-            m = re.search(r"CHECK_ID:(chk_\d+)", txt)
-            if not m:
-                continue
-            cid = m.group(1)
-            if cid in seen or cid not in self.checks_by_id:
-                continue
-            chk = self.checks_by_id[cid]
-            if chk.reliability < 0.35:
-                continue
-            seen.add(cid)
-            activated.append(chk)
-            if len(activated) >= limit:
-                break
-        return activated, elapsed_ms
+        if active_check_qids:
+            self.refresh_check_snapshot(rpc_call, active_check_qids)
 
-    def augment_context(
-        self,
-        episodic_client: CoreStdioClient | None,
-        retrieved_context: str,
-        activated_checks: Sequence[CognitiveCheckNode],
-    ) -> tuple[str, float]:
-        """Zero-LLM online augmentation: expand missing raw provenance QIDs + append compact check block."""
-        if not activated_checks:
-            return retrieved_context, 0.0
-        t0 = time.perf_counter()
-        augmented = retrieved_context
-
-        if episodic_client is not None and any(c.requires_raw_provenance for c in activated_checks):
-            # Find `q_msg_...` cited inside derived summaries/facts whose full raw turn isn't already present
-            all_mentioned_msgs = list(dict.fromkeys(re.findall(r"\bq_msg_[a-zA-Z0-9_]+\b", retrieved_context)))
-            expanded_lines: list[str] = []
-            for mqid in all_mentioned_msgs:
-                # If raw turn header `[q_msg_X] [ses_...]` is already verbatim in `<sessions>`/`<raw_evidence>`, skip
-                if re.search(rf"\[{re.escape(mqid)}\]\s*\[ses_", retrieved_context):
-                    continue
-                try:
-                    insp = episodic_client.call("memory.inspect", {"qid": mqid})
-                    props = (insp.get("node") or {}).get("properties") or {}
-                    content = props.get("content") or props.get("text")
-                    if content and str(content).strip() not in retrieved_context:
-                        expanded_lines.append(f"[{mqid}] {str(content).strip()}")
-                except Exception:
-                    continue
-                if len(expanded_lines) >= 4:
-                    break
-            if expanded_lines:
-                augmented += (
-                    "\n\n<expanded_raw_provenance>\n"
-                    + "\n".join(expanded_lines)
-                    + "\n</expanded_raw_provenance>"
-                )
-
-        check_lines = [f"- [{c.title}]: {c.reader_check}" for c in activated_checks]
-        augmented += (
-            "\n\n<activated_thinking_checks>\n"
-            + "\n".join(check_lines)
-            + "\n</activated_thinking_checks>"
-        )
-        expand_ms = (time.perf_counter() - t0) * 1000.0
-        return augmented, expand_ms
-
-    def update_posteriors(self, activated: Sequence[CognitiveCheckNode], *, passed: bool) -> None:
-        for chk in activated:
-            if passed:
-                chk.alpha += 1.0
-            else:
-                chk.beta += 0.5
-
-    def _persist_check_node(self, chk: CognitiveCheckNode) -> None:
-        assert self._client is not None
-        self.checks_by_id[chk.check_id] = chk
-        index_doc = (
-            f"CHECK_ID:{chk.check_id} | {chk.title}\n"
-            f"Triggers: {chk.trigger_signature}\n"
-            f"Consolidation: {chk.consolidation_check}\n"
-            f"Verification: {chk.reader_check}"
-        )
-        self._client.call(
-            "memory.remember",
+        mt_mode = "deterministic" if offline_ci_mode else "llm"
+        mt_res = rpc_call(
+            "memory.metathink.run",
             {
                 "scope": self.scope,
-                "sessionId": f"thinking_node_{chk.check_id}",
-                "extract": False,
-                "messages": [{"role": "assistant", "content": index_doc}],
+                "mode": mt_mode,
+                "limit": 4,
             },
         )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    def register_deterministic_check_for_offline_ci(self, probe: EmergentProbe, eval_res: ProbeEvaluation) -> CognitiveCheckNode | None:
-        """Offline-CI fallback (no network LLM): induces generic template check cleanly for unit tests."""
-        title = (
-            "Audit Volitional Agency Versus External Constraints"
-            if eval_res.failure_mode in ("fooled_by_confounder", "apophenia_hallucination")
-            else "Calibrate Epistemic Provenance Against Raw Evidence"
-        )
-        new_tokens = _token_set(title)
-        for existing in self.checks_by_id.values():
-            if _jaccard(new_tokens, _token_set(existing.title)) >= 0.50:
-                return existing
-        cid = f"chk_{len(self.checks_by_id) + 1:02d}"
-        node = CognitiveCheckNode(
-            check_id=cid,
-            title=title,
-            trigger_signature="inferring preferences, rules, behavioral tensions, or drift across sessions",
-            consolidation_check="Verify actor attribution, scope, and all episodes before pooling into a summary.",
-            reader_check="Cross-check derived claims against raw turns, verify scope/context of each record, and calibrate epistemic_status.",
-            requires_raw_provenance=True,
-            learned_from_probe=probe.probe_id,
-            root_cause=f"offline_ci_{eval_res.failure_mode}",
-        )
-        self._persist_check_node(node)
-        return node
+        touched_qids = [str(q) for q in (mt_res.get("checkQids") or []) if q]
+        self.refresh_check_snapshot(rpc_call, touched_qids)
 
-    def run_feedback_autopsy(
-        self,
-        *,
-        episodic_client: CoreStdioClient | None,
-        episodic_scope: Mapping[str, Any],
-        llm_client: LlmClient | None,
-        probe: EmergentProbe,
-        eval_res: ProbeEvaluation,
-        retrieved_context: str,
-        offline_ci_mode: bool = False,
-    ) -> dict[str, Any]:
-        """Asynchronous post-feedback autopsy: expands graph provenance and induces a zero-leakage CognitiveCheck."""
-        t0 = time.perf_counter()
-        if offline_ci_mode or llm_client is None:
-            chk = self.register_deterministic_check_for_offline_ci(probe, eval_res)
-            evt = {
-                "probeId": probe.probe_id,
-                "failureMode": eval_res.failure_mode,
-                "inducedCheckId": chk.check_id if chk else None,
-                "autopsyDurationMs": round((time.perf_counter() - t0) * 1000.0, 2),
-                "zeroLeakageVerified": True,
-            }
-            self.autopsy_events.append(evt)
-            return evt
-
-        # 1. Expand cited derived & raw nodes in episodic `.lattice` DB
-        expanded_notes: list[str] = []
-        cited_qids = list(
-            dict.fromkeys(
-                [
-                    *re.findall(r"\bq_[a-zA-Z0-9_]+\b", " ".join(eval_res.parsed_response.cited_evidence)),
-                    *re.findall(r"\bq_(?:ins|hyp|mec|rul|sum|pat|fac|prf)_[a-zA-Z0-9_]+\b", retrieved_context),
-                ]
-            )
-        )
-        if episodic_client is not None:
-            for qid in cited_qids[:6]:
-                try:
-                    insp = episodic_client.call("memory.inspect", {"qid": qid})
-                    node = insp.get("node") or {}
-                    props = node.get("properties") or {}
-                    txt = props.get("content") or props.get("text") or ""
-                    if txt:
-                        expanded_notes.append(f"CITED [{qid}] ({node.get('type')}): {str(txt)[:360]}")
-                    ev_qids = list(props.get("evidenceQids") or [])
-                    if props.get("evidenceQid"):
-                        ev_qids.append(props["evidenceQid"])
-                    for eqid in ev_qids[:4]:
-                        einsp = episodic_client.call("memory.inspect", {"qid": eqid})
-                        eprops = (einsp.get("node") or {}).get("properties") or {}
-                        etxt = eprops.get("content") or eprops.get("text")
-                        if etxt:
-                            expanded_notes.append(f"  -> RAW_PROVENANCE [{eqid}]: {str(etxt)[:320]}")
-                except Exception:
-                    continue
-
-            try:
-                gap = episodic_client.call(
-                    "memory.retrieve",
-                    {
-                        "query": probe.question,
-                        "scope": dict(episodic_scope),
-                        "mode": "hybrid",
-                        "budgetTokens": 420,
-                        "needs": ["raw"],
-                        "options": {
-                            "facts": False,
-                            "queryExpansion": "off",
-                            "logRetrieval": False,
-                            "logAudit": False,
-                            "rerank": False,
-                        },
-                    },
-                )
-                for git in (gap.get("items") or [])[:4]:
-                    expanded_notes.append(f"RAW_SEARCH [{git.get('qid')}]: {str(git.get('text') or '')[:280]}")
-            except Exception:
-                pass
-
-        feedback_text = build_post_turn_feedback(probe, eval_res)
         banned_words = build_banned_instance_words(probe)
-        banned_preview = sorted(banned_words)[:60]
-
-        base_prompt = (
-            f"QUESTION: {probe.question}\n"
-            f"WRONG_ANSWER_JSON: {json.dumps({'answer': eval_res.parsed_response.answer[:500], 'epistemic_status': eval_res.parsed_response.epistemic_status, 'confidence': eval_res.parsed_response.confidence})}\n"
-            f"USER_FEEDBACK: {feedback_text}\n"
-            f"FORBIDDEN_INSTANCE_WORDS (MUST NOT appear anywhere in check_title, trigger_query_signature, consolidation_check, or reader_check): {banned_preview}\n\n"
-            "EXPANDED_PROVENANCE:\n" + ("\n".join(expanded_notes[:12]) or retrieved_context[:1400])
-        )
-
-        induced_obj: dict[str, Any] | None = None
-        leaked: list[str] = []
-        for attempt in range(3):
-            prompt_now = base_prompt if attempt == 0 else (
-                base_prompt
-                + f"\n\nRETRY #{attempt}: Your draft leaked forbidden episode words {leaked}. "
-                "Replace ALL domain-specific nouns with abstract epistemic terms!"
-            )
-            try:
-                raw_reply = llm_client.chat_completion(
-                    AUTOPSY_INDUCTION_SYSTEM_PROMPT,
-                    prompt_now,
-                    temperature=0.1 if attempt == 0 else 0.2,
-                    json_mode=True,
-                )
-                cand = _parse_json_obj(raw_reply)
-            except Exception:
-                continue
-
+        leaked_words: list[str] = []
+        for cqid in touched_qids:
+            meta = self.checks_by_id.get(cqid) or {}
             combined = " ".join(
                 [
-                    str(cand.get("check_title", "")),
-                    str(cand.get("trigger_query_signature", "")),
-                    str(cand.get("consolidation_check", "")),
-                    str(cand.get("reader_check", "")),
+                    str(meta.get("title") or ""),
+                    str(meta.get("triggerSignature") or ""),
+                    str(meta.get("consolidationCheck") or ""),
+                    str(meta.get("readerCheck") or ""),
                 ]
             ).lower()
             present_words = set(re.findall(r"[#a-z0-9_-]{4,}", combined))
-            leaked = sorted(w for w in banned_words if w in present_words)
-            if not leaked:
-                induced_obj = cand
-                break
+            for bw in sorted(banned_words):
+                if bw in present_words and bw not in leaked_words:
+                    leaked_words.append(bw)
 
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if induced_obj is None:
-            evt = {
-                "probeId": probe.probe_id,
-                "failureMode": eval_res.failure_mode,
-                "inducedCheckId": None,
-                "rejectedForLeakage": leaked,
-                "autopsyDurationMs": elapsed_ms,
-                "zeroLeakageVerified": False,
-            }
-            self.autopsy_events.append(evt)
-            return evt
-
-        # Deduplicate against existing checks in `thinking_graph.lattice` so graph stays compact
-        cand_sig_tokens = _token_set(f"{induced_obj.get('check_title', '')} {induced_obj.get('reader_check', '')}")
-        for existing in self.checks_by_id.values():
-            ex_tokens = _token_set(f"{existing.title} {existing.reader_check}")
-            if _jaccard(cand_sig_tokens, ex_tokens) >= 0.48:
-                evt = {
-                    "probeId": probe.probe_id,
-                    "failureMode": eval_res.failure_mode,
-                    "mergedIntoCheckId": existing.check_id,
-                    "autopsyDurationMs": elapsed_ms,
-                    "zeroLeakageVerified": True,
-                }
-                self.autopsy_events.append(evt)
-                return evt
-
-        # Cap total induced checks at 6 most-distinct checks to bound prompt token footprint
-        if len(self.checks_by_id) >= 6:
-            evt = {
-                "probeId": probe.probe_id,
-                "failureMode": eval_res.failure_mode,
-                "inducedCheckId": None,
-                "cappedAtMaxChecks": True,
-                "autopsyDurationMs": elapsed_ms,
-                "zeroLeakageVerified": True,
-            }
-            self.autopsy_events.append(evt)
-            return evt
-
-        cid = f"chk_{len(self.checks_by_id) + 1:02d}"
-        node = CognitiveCheckNode(
-            check_id=cid,
-            title=str(induced_obj.get("check_title") or "Epistemic Provenance Verification").strip(),
-            trigger_signature=str(induced_obj.get("trigger_query_signature") or "memory synthesis").strip(),
-            consolidation_check=str(induced_obj.get("consolidation_check") or "").strip(),
-            reader_check=str(induced_obj.get("reader_check") or "").strip(),
-            requires_raw_provenance=bool(induced_obj.get("requires_raw_provenance", True)),
-            learned_from_probe=probe.probe_id,
-            root_cause=str(induced_obj.get("root_cause") or "").strip(),
-        )
-        self._persist_check_node(node)
-        evt = {
+        primary_qid = touched_qids[0] if touched_qids else None
+        primary_meta = self.checks_by_id.get(primary_qid, {}) if primary_qid else {}
+        evt: dict[str, Any] = {
             "probeId": probe.probe_id,
             "failureMode": eval_res.failure_mode,
-            "inducedCheckId": node.check_id,
-            "checkTitle": node.title,
+            "checksWritten": int(mt_res.get("checksWritten", 0) or 0),
+            "checksUpdated": int(mt_res.get("checksUpdated", 0) or 0),
+            "pollutedNodesDemoted": int(mt_res.get("pollutedNodesDemoted", 0) or 0),
+            "evidenceMissesSkipped": int(mt_res.get("evidenceMissesSkipped", 0) or 0),
+            "searchCuesAdded": int(mt_res.get("searchCuesAdded", 0) or 0),
+            "inducedCheckId": primary_qid,
+            "targetStage": primary_meta.get("targetStage"),
+            "checkTitle": primary_meta.get("title"),
             "autopsyDurationMs": elapsed_ms,
-            "zeroLeakageVerified": True,
+            "leakedInstanceWords": leaked_words,
+            "zeroLeakageVerified": len(leaked_words) == 0,
         }
         self.autopsy_events.append(evt)
         return evt

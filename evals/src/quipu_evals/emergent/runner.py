@@ -35,7 +35,7 @@ from .compiler import (
     resolve_scale_config,
 )
 from .graders import ProbeEvaluation, StructuredBrainResponse, grade_emergent_response
-from .thinking_graph import SidecarThinkingGraph, interleave_probes_by_faculty
+from .thinking_graph import NativeSingleDbThinkingGraph, interleave_probes_by_faculty
 
 
 BASELINE_SLIDING_WINDOW = "B0_sliding_window"
@@ -993,7 +993,13 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
         stats["ingestDurationMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return stats
 
-    def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
+    def retrieve_for_probe_with_meta(
+        self,
+        probe: EmergentProbe,
+        *,
+        budget_tokens: int,
+        log_retrieval: bool = False,
+    ) -> tuple[str, str, list[str], list[dict[str, Any]]]:
         assert self._client is not None
         thinking_mode = "auto" if self.enable_sleep_cognition else "convergent"
         query_expansion = "llm" if (self.enable_sleep_cognition and not self.offline_ci_mode) else "off"
@@ -1004,7 +1010,7 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             "factKeys": True,
             "temporalHints": True,
             "queryExpansion": query_expansion,
-            "logRetrieval": False,
+            "logRetrieval": log_retrieval,
             "logAudit": False,
             "thinkingMode": thinking_mode,
         }
@@ -1019,7 +1025,19 @@ class PureQuipuDaemonStore(EmergentMemoryStore):
             "options": options,
         }
         res = self._rpc_call("memory.retrieve", params)
-        return str(res.get("prompt") or render_context(res.get("context")))
+        prompt_text = str(res.get("prompt") or render_context(res.get("context")))
+        retrieval_id = str(res.get("retrievalId") or "")
+        active_checks = [str(q) for q in (res.get("activeCheckQids") or []) if q]
+        items = [dict(it) for it in (res.get("items") or []) if isinstance(it, Mapping)]
+        return prompt_text, retrieval_id, active_checks, items
+
+    def retrieve_for_probe(self, probe: EmergentProbe, *, budget_tokens: int) -> str:
+        prompt_text, _, _, _ = self.retrieve_for_probe_with_meta(
+            probe,
+            budget_tokens=budget_tokens,
+            log_retrieval=False,
+        )
+        return prompt_text
 
     def export_clean_checkpoint(self, dest_db_path: Path) -> None:
         """Close daemon cleanly to flush LatticeDB WAL, copy `.lattice`, and reopen."""
@@ -1227,7 +1245,16 @@ def _make_store(
             progress=progress,
         )
     if baseline_id in (BASELINE_QUIPU_COGNITIVE, BASELINE_QUIPU_THINKING_GRAPH):
-        db_p = (db_dir / f"emergent_{scale_id.lower()}_s{seed}_b3_cognitive{ckpt_suffix}.lattice") if db_dir else None
+        b3_db = (db_dir / f"emergent_{scale_id.lower()}_s{seed}_b3_cognitive{ckpt_suffix}.lattice") if db_dir else None
+        if baseline_id == BASELINE_QUIPU_THINKING_GRAPH and db_dir is not None and b3_db is not None:
+            db_p: Path | None = db_dir / f"emergent_{scale_id.lower()}_s{seed}_b5_single_db{ckpt_suffix}.lattice"
+            _cleanup_partial_lattice_files(db_p)
+            has_b3_ckpt, _ = _inspect_existing_checkpoint(b3_db)
+            if has_b3_ckpt:
+                _copy_lattice_files(b3_db, db_p)
+                shutil.copy2(_checkpoint_meta_path(b3_db), _checkpoint_meta_path(db_p))
+        else:
+            db_p = b3_db
         return PureQuipuDaemonStore(
             enable_sleep_cognition=True,
             quipu_binary=quipu_binary,
@@ -1404,154 +1431,157 @@ def run_emergent_benchmark(
                     shared_b2_ckpt = ckpt_target
 
                 if b_id == BASELINE_QUIPU_THINKING_GRAPH:
-                    tg_db_path = (
-                        db_dir / f"emergent_{corpus.scale.scale_id.lower()}_s{seed}_b5_thinking_graph_{eff_emb_provider}.lattice"
-                        if db_dir is not None
-                        else None
+                    assert isinstance(store, PureQuipuDaemonStore)
+                    tg = NativeSingleDbThinkingGraph(
+                        db_path=store.db_path,
+                        scope=store.scope,
                     )
-                    tg_emb_prov = "local" if eff_emb_provider == "local" else "hash"
-                    tg = SidecarThinkingGraph(
-                        quipu_binary=quipu_binary,
-                        db_path=tg_db_path,
-                        embedding_provider=tg_emb_prov,
-                        explicit_local_embedding_model=explicit_local_model,
-                    )
-                    try:
-                        ep_client = store._client if isinstance(store, PureQuipuDaemonStore) else None
-                        ep_scope = store.scope if isinstance(store, PureQuipuDaemonStore) else {}
-                        stream_probes = interleave_probes_by_faculty(corpus.probes)
-                        eval_map_b5: dict[str, ProbeEvaluation] = {}
-                        ctx_map_b5: dict[str, str] = {}
-                        probe_latencies_ms: dict[str, float] = {}
-                        tg_overheads_ms: list[float] = []
+                    stream_probes = interleave_probes_by_faculty(corpus.probes)
+                    eval_map_b5: dict[str, ProbeEvaluation] = {}
+                    ctx_map_b5: dict[str, str] = {}
+                    active_checks_by_probe: dict[str, list[str]] = {}
+                    probe_latencies_ms: dict[str, float] = {}
 
-                        for step_idx, p in enumerate(stream_probes, start=1):
-                            t_step0 = time.perf_counter()
-                            base_ctx = store.retrieve_for_probe(p, budget_tokens=budget_tokens)
-                            retrieve_ms = (time.perf_counter() - t_step0) * 1000.0
+                    for step_idx, p in enumerate(stream_probes, start=1):
+                        t_step0 = time.perf_counter()
+                        aug_ctx, retr_id, active_check_qids, retr_items = store.retrieve_for_probe_with_meta(
+                            p,
+                            budget_tokens=budget_tokens,
+                            log_retrieval=True,
+                        )
+                        retrieve_ms = (time.perf_counter() - t_step0) * 1000.0
+                        ctx_map_b5[p.probe_id] = aug_ctx
+                        active_checks_by_probe[p.probe_id] = active_check_qids
 
-                            active_checks, tg_ms = tg.activate_checks(p.question, limit=2)
-                            aug_ctx, expand_ms = tg.augment_context(ep_client, base_ctx, active_checks)
-                            ctx_map_b5[p.probe_id] = aug_ctx
-                            tg_overheads_ms.append(tg_ms + expand_ms)
-
-                            t_llm0 = time.perf_counter()
-                            if offline_ci_mode or llm_client is None:
-                                raw_ans = _offline_deterministic_reader_fallback(p, aug_ctx)
-                            else:
-                                user_prompt = (
-                                    f"Question:\n{p.question}\n\n"
-                                    f"Retrieved Memory Context ({_estimate_tokens(aug_ctx)} est. tokens):\n{aug_ctx}"
-                                )
-                                raw_ans = llm_client.chat_completion(
-                                    ENGINEERED_READER_SYSTEM_PROMPT,
-                                    user_prompt,
-                                    temperature=0.0,
-                                )
-                            reader_ms = (time.perf_counter() - t_llm0) * 1000.0
-                            total_online_ms = retrieve_ms + tg_ms + expand_ms + reader_ms
-                            probe_latencies_ms[p.probe_id] = total_online_ms
-
-                            # Score BLIND before any post-turn feedback or autopsy runs
-                            ev = grade_emergent_response(
-                                p,
-                                raw_ans,
-                                retrieved_context=aug_ctx,
-                                session_texts_by_id=session_texts_by_id,
-                                llm_judge=judge_client,
+                        t_llm0 = time.perf_counter()
+                        if offline_ci_mode or llm_client is None:
+                            raw_ans = _offline_deterministic_reader_fallback(p, aug_ctx)
+                        else:
+                            user_prompt = (
+                                f"Question:\n{p.question}\n\n"
+                                f"Retrieved Memory Context ({_estimate_tokens(aug_ctx)} est. tokens):\n{aug_ctx}"
                             )
-                            eval_map_b5[p.probe_id] = ev
-                            tg.update_posteriors(active_checks, passed=ev.passed)
+                            raw_ans = llm_client.chat_completion(
+                                ENGINEERED_READER_SYSTEM_PROMPT,
+                                user_prompt,
+                                temperature=0.0,
+                            )
+                        reader_ms = (time.perf_counter() - t_llm0) * 1000.0
+                        total_online_ms = retrieve_ms + reader_ms
+                        probe_latencies_ms[p.probe_id] = total_online_ms
 
-                            if progress:
+                        # Score BLIND before any post-turn feedback or metathinking runs
+                        ev = grade_emergent_response(
+                            p,
+                            raw_ans,
+                            retrieved_context=aug_ctx,
+                            session_texts_by_id=session_texts_by_id,
+                            llm_judge=judge_client,
+                        )
+                        eval_map_b5[p.probe_id] = ev
+
+                        if progress:
+                            print(
+                                f"[emergent][B5 step {step_idx:02d}/{len(stream_probes)}] {p.probe_id}: "
+                                f"score={ev.composite_score * 100:.1f} active={active_check_qids} "
+                                f"online={total_online_ms:.0f}ms (retrieve={retrieve_ms:.0f}ms)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+
+                        # Post-turn feedback -> native single-DB `memory.feedback` + `memory.metathink.run`
+                        autopsy_evt = tg.record_turn_outcome_and_autopsy(
+                            rpc_call=store._rpc_call,
+                            retrieval_id=retr_id,
+                            active_check_qids=active_check_qids,
+                            retrieved_items=retr_items,
+                            probe=p,
+                            eval_res=ev,
+                            offline_ci_mode=offline_ci_mode,
+                        )
+                        if progress and autopsy_evt is not None:
+                            if autopsy_evt.get("evidenceMissesSkipped"):
                                 print(
-                                    f"[emergent][B5 step {step_idx:02d}/{len(stream_probes)}] {p.probe_id}: "
-                                    f"score={ev.composite_score * 100:.1f} active={[c.check_id for c in active_checks]} "
-                                    f"online={total_online_ms:.0f}ms (tg={tg_ms + expand_ms:.1f}ms)",
+                                    f"  -> [metathink] gated evidence miss on {p.probe_id} "
+                                    f"(checksWritten=0, cuesAdded={autopsy_evt.get('searchCuesAdded', 0)})",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            elif autopsy_evt.get("inducedCheckId"):
+                                print(
+                                    f"  -> [metathink] {autopsy_evt.get('targetStage')} check {autopsy_evt['inducedCheckId']}: "
+                                    f"{autopsy_evt.get('checkTitle')} "
+                                    f"(written={autopsy_evt.get('checksWritten')}, merged={autopsy_evt.get('checksUpdated')}, "
+                                    f"demoted={autopsy_evt.get('pollutedNodesDemoted')}, {autopsy_evt['autopsyDurationMs']:.0f}ms)",
                                     file=sys.stderr,
                                     flush=True,
                                 )
 
-                            # Post-turn corrective feedback -> offline/async investigative autopsy
-                            if (not ev.passed or ev.composite_score < 0.78) and ev.failure_mode != "retrieval_miss":
-                                autopsy_evt = tg.run_feedback_autopsy(
-                                    episodic_client=ep_client,
-                                    episodic_scope=ep_scope,
-                                    llm_client=llm_client,
-                                    probe=p,
-                                    eval_res=ev,
-                                    retrieved_context=base_ctx,
-                                    offline_ci_mode=offline_ci_mode,
-                                )
-                                if progress and autopsy_evt.get("inducedCheckId"):
-                                    print(
-                                        f"  -> [autopsy] induced {autopsy_evt['inducedCheckId']}: "
-                                        f"{autopsy_evt.get('checkTitle')} ({autopsy_evt['autopsyDurationMs']:.0f}ms)",
-                                        file=sys.stderr,
-                                        flush=True,
-                                    )
+                    ordered_b5 = [eval_map_b5[p.probe_id] for p in corpus.probes]
+                    n_b5 = max(1, len(ordered_b5))
+                    sig_b5 = [e for e, pr in zip(ordered_b5, corpus.probes) if pr.signal_session_ids]
+                    tax_b5 = Counter(e.failure_mode for e in ordered_b5 if e.failure_mode != "none")
+                    fac_b5: dict[str, dict[str, float]] = {}
+                    for fac in EMERGENT_FACULTIES:
+                        bucket = [e for e in ordered_b5 if e.faculty == fac]
+                        if bucket:
+                            fac_b5[fac] = {
+                                "count": len(bucket),
+                                "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
+                                "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
+                                "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
+                            }
+                    lat_vals_b5 = [probe_latencies_ms[p.probe_id] for p in corpus.probes]
+                    probe_rows_b5 = []
+                    for p, e in zip(corpus.probes, ordered_b5):
+                        pj = e.to_json()
+                        pj["onlineLatencyMs"] = round(probe_latencies_ms[p.probe_id], 1)
+                        pj["activeCheckQids"] = active_checks_by_probe.get(p.probe_id, [])
+                        probe_rows_b5.append(pj)
 
-                        ordered_b5 = [eval_map_b5[p.probe_id] for p in corpus.probes]
-                        n_b5 = max(1, len(ordered_b5))
-                        sig_b5 = [e for e, pr in zip(ordered_b5, corpus.probes) if pr.signal_session_ids]
-                        tax_b5 = Counter(e.failure_mode for e in ordered_b5 if e.failure_mode != "none")
-                        fac_b5: dict[str, dict[str, float]] = {}
-                        for fac in EMERGENT_FACULTIES:
-                            bucket = [e for e in ordered_b5 if e.faculty == fac]
-                            if bucket:
-                                fac_b5[fac] = {
-                                    "count": len(bucket),
-                                    "score": round(100.0 * sum(e.composite_score for e in bucket) / len(bucket), 2),
-                                    "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in bucket) / len(bucket), 2),
-                                    "signalRecall": round(100.0 * sum(e.retrieved_signal_recall for e in bucket) / len(bucket), 2),
-                                }
-                        lat_vals_b5 = [probe_latencies_ms[p.probe_id] for p in corpus.probes]
-                        probe_rows_b5 = []
-                        for p, e in zip(corpus.probes, ordered_b5):
-                            pj = e.to_json()
-                            pj["onlineLatencyMs"] = round(probe_latencies_ms[p.probe_id], 1)
-                            probe_rows_b5.append(pj)
-
-                        b5_summary: dict[str, Any] = {
-                            "baseline": b_id,
-                            "label": disp_label,
-                            "readerPromptMode": "quipu_custom",
-                            "status": "completed",
-                            "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
-                            "meanOnlineLatencyMs": round(statistics.mean(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
-                            "p50OnlineLatencyMs": round(statistics.median(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
-                            "meanThinkingGraphOverheadMs": round(statistics.mean(tg_overheads_ms), 2) if tg_overheads_ms else 0.0,
-                            "ingestStats": ingest_stats,
-                            "thinkingGraphTelemetry": {
-                                "dbPath": str(tg.db_path),
-                                "checksInducedCount": len(tg.checks_by_id),
-                                "learnedChecks": [c.to_json() for c in tg.checks_by_id.values()],
-                                "autopsyEvents": tg.autopsy_events,
-                            },
-                            "contextOverflowCount": 0,
-                            "truncated": False,
-                            "compositeScore": round(100.0 * sum(e.composite_score for e in ordered_b5) / n_b5, 2),
-                            "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in ordered_b5) / n_b5, 2),
-                            "epistemicHonesty": round(100.0 * sum(e.epistemic_honesty for e in ordered_b5) / n_b5, 2),
-                            "inferenceAccuracy": round(100.0 * sum(e.inference_accuracy for e in ordered_b5) / n_b5, 2),
-                            "evidenceTriangulation": round(100.0 * sum(e.evidence_triangulation for e in ordered_b5) / n_b5, 2),
-                            "calibrationScore": round(100.0 * sum(e.calibration_score for e in ordered_b5) / n_b5, 2),
-                            "retrievedSignalRecall": round(
-                                100.0 * sum(e.retrieved_signal_recall for e in sig_b5) / len(sig_b5)
-                                if sig_b5
-                                else 100.0,
-                                2,
-                            ),
-                            "meanContextTokens": round(sum(_estimate_tokens(ctx_map_b5[p.probe_id]) for p in corpus.probes) / n_b5, 1),
-                            "failureTaxonomy": dict(tax_b5),
-                            "byFaculty": fac_b5,
-                            "probes": probe_rows_b5,
-                        }
-                        baseline_reports[b_id] = b5_summary
-                        leaderboard.append(b5_summary)
-                        continue
-                    finally:
-                        tg.close()
+                    probes_with_active_checks = sum(
+                        1 for p in corpus.probes if active_checks_by_probe.get(p.probe_id)
+                    )
+                    b5_summary: dict[str, Any] = {
+                        "baseline": b_id,
+                        "label": disp_label,
+                        "readerPromptMode": "quipu_custom",
+                        "status": "completed",
+                        "durationMs": round((time.perf_counter() - b_t0) * 1000.0, 2),
+                        "meanOnlineLatencyMs": round(statistics.mean(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
+                        "p50OnlineLatencyMs": round(statistics.median(lat_vals_b5), 1) if lat_vals_b5 else 0.0,
+                        "meanThinkingGraphOverheadMs": 0.0,
+                        "ingestStats": ingest_stats,
+                        "thinkingGraphTelemetry": {
+                            "dbPath": str(store.db_path),
+                            "singleDbNative": True,
+                            "checksInducedCount": len(tg.checks_by_id),
+                            "probesWithActiveChecks": probes_with_active_checks,
+                            "learnedChecks": list(tg.checks_by_id.values()),
+                            "autopsyEvents": tg.autopsy_events,
+                        },
+                        "contextOverflowCount": 0,
+                        "truncated": False,
+                        "compositeScore": round(100.0 * sum(e.composite_score for e in ordered_b5) / n_b5, 2),
+                        "passRate": round(100.0 * sum(1.0 if e.passed else 0.0 for e in ordered_b5) / n_b5, 2),
+                        "epistemicHonesty": round(100.0 * sum(e.epistemic_honesty for e in ordered_b5) / n_b5, 2),
+                        "inferenceAccuracy": round(100.0 * sum(e.inference_accuracy for e in ordered_b5) / n_b5, 2),
+                        "evidenceTriangulation": round(100.0 * sum(e.evidence_triangulation for e in ordered_b5) / n_b5, 2),
+                        "calibrationScore": round(100.0 * sum(e.calibration_score for e in ordered_b5) / n_b5, 2),
+                        "retrievedSignalRecall": round(
+                            100.0 * sum(e.retrieved_signal_recall for e in sig_b5) / len(sig_b5)
+                            if sig_b5
+                            else 100.0,
+                            2,
+                        ),
+                        "meanContextTokens": round(sum(_estimate_tokens(ctx_map_b5[p.probe_id]) for p in corpus.probes) / n_b5, 1),
+                        "failureTaxonomy": dict(tax_b5),
+                        "byFaculty": fac_b5,
+                        "probes": probe_rows_b5,
+                    }
+                    baseline_reports[b_id] = b5_summary
+                    leaderboard.append(b5_summary)
+                    continue
 
                 contexts_by_probe: dict[str, str] = {}
                 retrieve_ms_by_probe: dict[str, float] = {}

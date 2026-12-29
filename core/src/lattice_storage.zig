@@ -27,6 +27,11 @@ const content_vector_key = "contentVec";
 /// Scoped 0.21.0 two-tier VSQ8 vector index dedicated to `Assertion` claims.
 const assertion_label = "Assertion";
 const assertion_vector_key = "assertionVec";
+/// Internal metathinking `CognitiveCheck` label kept in the single `.lattice` DB
+/// while isolated from user-content FTS/vector/GraphRAG queries unless
+/// `only_label == "CognitiveCheck"` is explicitly requested.
+const cognitive_check_label = "CognitiveCheck";
+const cognitive_check_vector_key = "checkVec";
 /// Fields that hold a node's searchable text, in priority order.
 const search_text_fields = [_][]const u8{ "searchText", "content", "text", "name", "question" };
 /// Lattice's tokenizer ignores tokens outside this length range.
@@ -220,6 +225,8 @@ pub const LatticeAdapter = struct {
     /// True when LatticeDB 0.21.0 Format-5 scoped VSQ8 vector indexes
     /// (`QuipuContent.contentVec` and `Assertion.assertionVec`) are active.
     scoped_vectors_enabled: bool = false,
+    /// True when the dedicated `CognitiveCheck.checkVec` scoped vector index is active.
+    check_vectors_enabled: bool = false,
     is_fork: bool = false,
     fork_base_qids: std.StringHashMapUnmanaged(u64) = .empty,
     fork_base_edges: std.StringHashMapUnmanaged(void) = .empty,
@@ -772,10 +779,12 @@ pub const LatticeAdapter = struct {
     fn detectScopedVectorIndexesReadOnly(self: *LatticeAdapter) !void {
         if (self.vector_dimensions == 0) {
             self.scoped_vectors_enabled = false;
+            self.check_vectors_enabled = false;
             return;
         }
         var content_exists = false;
         var assertion_exists = false;
+        var check_exists = false;
         if (c.lattice_node_vector_index_exists(self.db, content_label, content_vector_key, &content_exists) != c.LATTICE_OK) {
             self.scoped_vectors_enabled = false;
             return;
@@ -783,6 +792,9 @@ pub const LatticeAdapter = struct {
         if (c.lattice_node_vector_index_exists(self.db, assertion_label, assertion_vector_key, &assertion_exists) != c.LATTICE_OK) {
             self.scoped_vectors_enabled = false;
             return;
+        }
+        if (c.lattice_node_vector_index_exists(self.db, cognitive_check_label, cognitive_check_vector_key, &check_exists) == c.LATTICE_OK) {
+            self.check_vectors_enabled = check_exists;
         }
         self.scoped_vectors_enabled = content_exists and assertion_exists;
     }
@@ -910,6 +922,50 @@ pub const LatticeAdapter = struct {
         try self.ensureSearchFilterIndexes(content_label);
         try self.ensureSearchFilterIndexes(assertion_label);
         self.scoped_vectors_enabled = true;
+
+        var check_exists = false;
+        if (c.lattice_node_vector_index_exists(self.db, cognitive_check_label, cognitive_check_vector_key, &check_exists) == c.LATTICE_OK) {
+            if (!check_exists) {
+                const rc_chk = c.lattice_node_vector_index_create(
+                    self.db,
+                    cognitive_check_label,
+                    cognitive_check_vector_key,
+                    self.vector_dimensions,
+                    c.LATTICE_VECTOR_METRIC_COSINE,
+                    0,
+                    0,
+                );
+                if (rc_chk == c.LATTICE_OK) {
+                    check_exists = true;
+                    if (self.qid_to_node.count() > 0) {
+                        const tx = try self.beginWrite();
+                        errdefer self.rollbackQuiet(tx);
+                        var modified = false;
+                        var it = self.qid_to_node.iterator();
+                        while (it.next()) |entry| {
+                            const info = entry.value_ptr.*;
+                            if (!info.has_vector or !std.mem.eql(u8, info.label, cognitive_check_label)) continue;
+                            var vec_ptr: [*c]f32 = null;
+                            var dims: u32 = 0;
+                            try check(c.lattice_node_get_vector(tx, info.node_id, vector_key, &vec_ptr, &dims));
+                            defer c.lattice_free_vector(vec_ptr, dims);
+                            if (vec_ptr == null or dims != self.vector_dimensions) continue;
+                            try check(c.lattice_node_set_vector(tx, info.node_id, cognitive_check_vector_key, vec_ptr, dims));
+                            modified = true;
+                        }
+                        if (modified) {
+                            try check(c.lattice_commit(tx));
+                        } else {
+                            self.rollbackQuiet(tx);
+                        }
+                    }
+                }
+            }
+            if (check_exists) {
+                try self.ensureSearchFilterIndexes(cognitive_check_label);
+                self.check_vectors_enabled = true;
+            }
+        }
     }
 
     fn clearEdgeMeta(self: *LatticeAdapter) void {
@@ -1118,8 +1174,10 @@ pub const LatticeAdapter = struct {
         var was_searchable = false;
         var had_vector = false;
         var prev_was_assertion_vec = false;
+        var prev_was_check_vec = false;
         var prev_was_content_vec = false;
         const next_is_assertion_vec = has_vector and std.mem.eql(u8, node.label, assertion_label);
+        const next_is_check_vec = has_vector and std.mem.eql(u8, node.label, cognitive_check_label);
         const next_is_content_vec = has_vector and isContentVectorIndexedLabel(node.label);
         const prev_entry = self.qid_to_node.get(node.qid);
         const existed = prev_entry != null;
@@ -1127,6 +1185,7 @@ pub const LatticeAdapter = struct {
             was_searchable = entry.searchable;
             had_vector = entry.has_vector;
             prev_was_assertion_vec = had_vector and std.mem.eql(u8, entry.label, assertion_label);
+            prev_was_check_vec = had_vector and std.mem.eql(u8, entry.label, cognitive_check_label);
             prev_was_content_vec = had_vector and isContentVectorIndexedLabel(entry.label);
             // Scoped vector removal resolves the index via the node's current
             // labels in `tx`, so drop retired scoped vectors BEFORE removing labels.
@@ -1138,6 +1197,9 @@ pub const LatticeAdapter = struct {
                     try removeScopedVectorQuiet(tx, entry.node_id, content_vector_key);
                     try check(c.lattice_node_remove_label(tx, entry.node_id, content_label));
                 }
+            }
+            if (self.check_vectors_enabled and prev_was_check_vec and !next_is_check_vec) {
+                try removeScopedVectorQuiet(tx, entry.node_id, cognitive_check_vector_key);
             }
             if (!std.mem.eql(u8, entry.label, node.label)) {
                 const old_label_z = try self.allocator.dupeZ(u8, entry.label);
@@ -1180,6 +1242,9 @@ pub const LatticeAdapter = struct {
 
         if (plan.vector) |vector| {
             try check(c.lattice_node_set_vector(tx, node_id, vector_key, vector.ptr, @intCast(vector.len)));
+            if (self.check_vectors_enabled and next_is_check_vec) {
+                try check(c.lattice_node_set_vector(tx, node_id, cognitive_check_vector_key, vector.ptr, @intCast(vector.len)));
+            }
             if (self.scoped_vectors_enabled) {
                 if (next_is_assertion_vec) {
                     try check(c.lattice_node_set_vector(tx, node_id, assertion_vector_key, vector.ptr, @intCast(vector.len)));
@@ -1618,7 +1683,7 @@ pub const LatticeAdapter = struct {
         }
 
         const label_pushed_down = pushdown != null and std.mem.eql(u8, pushdown.?.key, "quipuLabel");
-        const has_post_filter = (query.only_label != null and !label_pushed_down) or query.exclude_assertions;
+        const has_post_filter = (query.only_label != null and !label_pushed_down) or query.exclude_assertions or query.only_label == null;
         var request_limit: usize = if (query.limit == storage.unlimited)
             std.math.maxInt(u32)
         else if (has_post_filter)
@@ -1666,6 +1731,8 @@ pub const LatticeAdapter = struct {
                 if (!entry.searchable) continue;
                 if (query.only_label) |lbl| {
                     if (!std.mem.eql(u8, entry.label, lbl)) continue;
+                } else if (std.mem.eql(u8, entry.label, cognitive_check_label)) {
+                    continue;
                 }
                 if (query.exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
                 if (query.scope_filter) |sf| {
@@ -1714,13 +1781,13 @@ pub const LatticeAdapter = struct {
         for (node_ids) |node_id| {
             if (hits.items.len >= limit) break;
             const qid = self.node_to_qid.get(node_id) orelse continue;
-            if (only_label != null or exclude_assertions) {
-                const entry = self.qid_to_node.get(qid) orelse continue;
-                if (only_label) |lbl| {
-                    if (!std.mem.eql(u8, entry.label, lbl)) continue;
-                }
-                if (exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
+            const entry = self.qid_to_node.get(qid) orelse continue;
+            if (only_label) |lbl| {
+                if (!std.mem.eql(u8, entry.label, lbl)) continue;
+            } else if (std.mem.eql(u8, entry.label, cognitive_check_label)) {
+                continue;
             }
+            if (exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
             try hits.append(allocator, .{ .qid = try allocator.dupe(u8, qid), .score = 1.0 });
         }
         return hits.toOwnedSlice(allocator);
@@ -1746,16 +1813,23 @@ pub const LatticeAdapter = struct {
             query.only_label != null and
             std.mem.eql(u8, query.only_label.?, assertion_label) and
             !query.exclude_assertions;
+        const use_check_scoped = self.check_vectors_enabled and
+            query.only_label != null and
+            std.mem.eql(u8, query.only_label.?, cognitive_check_label);
         const use_content_scoped = self.scoped_vectors_enabled and
             query.exclude_assertions and
-            (query.only_label == null or !std.mem.eql(u8, query.only_label.?, assertion_label));
+            (query.only_label == null or
+                (!std.mem.eql(u8, query.only_label.?, assertion_label) and
+                    !std.mem.eql(u8, query.only_label.?, cognitive_check_label)));
 
         const pushdown = resolveNativeFilterPushdown(
             query.scope_filter,
-            if (use_assertion_scoped) null else query.only_label,
+            if (use_assertion_scoped or use_check_scoped) null else query.only_label,
         );
-        const label_pushed_down = use_assertion_scoped or (pushdown != null and std.mem.eql(u8, pushdown.?.key, "quipuLabel"));
-        const needs_post_filter = (query.only_label != null and !label_pushed_down) or (query.exclude_assertions and !use_content_scoped);
+        const label_pushed_down = use_assertion_scoped or use_check_scoped or (pushdown != null and std.mem.eql(u8, pushdown.?.key, "quipuLabel"));
+        const needs_post_filter = (query.only_label != null and !label_pushed_down) or
+            (query.exclude_assertions and !use_content_scoped and !use_check_scoped) or
+            (query.only_label == null and !use_content_scoped);
         var request_k: usize = if (needs_post_filter) @min(query.limit *| 2, std.math.maxInt(u32)) else query.limit;
 
         while (true) {
@@ -1766,12 +1840,16 @@ pub const LatticeAdapter = struct {
                 var filter_val = stringValue(pd.value);
                 const idx_label: [*c]const u8 = if (use_assertion_scoped)
                     assertion_label
+                else if (use_check_scoped)
+                    cognitive_check_label
                 else if (use_content_scoped)
                     content_label
                 else
                     null;
                 const idx_prop: [*c]const u8 = if (use_assertion_scoped)
                     assertion_vector_key
+                else if (use_check_scoped)
+                    cognitive_check_vector_key
                 else if (use_content_scoped)
                     content_vector_key
                 else
@@ -1793,6 +1871,17 @@ pub const LatticeAdapter = struct {
                     read_tx.tx,
                     assertion_label,
                     assertion_vector_key,
+                    query.vector.ptr,
+                    @intCast(query.vector.len),
+                    k_u32,
+                    0,
+                    &result,
+                ));
+            } else if (use_check_scoped) {
+                try check(c.lattice_vector_search_index_txn(
+                    read_tx.tx,
+                    cognitive_check_label,
+                    cognitive_check_vector_key,
                     query.vector.ptr,
                     @intCast(query.vector.len),
                     k_u32,
@@ -1833,6 +1922,8 @@ pub const LatticeAdapter = struct {
                 if (!entry.searchable or !entry.has_vector) continue;
                 if (query.only_label) |lbl| {
                     if (!std.mem.eql(u8, entry.label, lbl)) continue;
+                } else if (std.mem.eql(u8, entry.label, cognitive_check_label)) {
+                    continue;
                 }
                 if (query.exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
                 if (query.scope_filter) |sf| {
@@ -2003,6 +2094,7 @@ pub const LatticeAdapter = struct {
             const qid = self.node_to_qid.get(@intCast(node_id)) orelse continue;
             const entry = self.qid_to_node.get(qid) orelse continue;
             if (!entry.searchable) continue;
+            if (std.mem.eql(u8, entry.label, cognitive_check_label)) continue;
             if (query.exclude_assertions and std.mem.eql(u8, entry.label, assertion_label)) continue;
             if (query.scope_filter) |sf| {
                 const prop_val = (try readNodeString(allocator, read_tx.tx, entry.node_id, "propertiesJson")) orelse continue;
@@ -2805,6 +2897,9 @@ pub const LatticeAdapter = struct {
             try removeScopedVectorQuiet(tx, node_id, assertion_vector_key);
             try removeScopedVectorQuiet(tx, node_id, content_vector_key);
         }
+        if (self.check_vectors_enabled) {
+            try removeScopedVectorQuiet(tx, node_id, cognitive_check_vector_key);
+        }
         try check(c.lattice_node_remove_vector(tx, node_id, vector_key));
     }
 
@@ -3138,6 +3233,7 @@ pub const LatticeAdapter = struct {
             .persisted_runtime_id = self.persisted_runtime_id,
             .next_runtime_id = self.next_runtime_id,
             .scoped_vectors_enabled = self.scoped_vectors_enabled,
+            .check_vectors_enabled = self.check_vectors_enabled,
             .is_fork = true,
         };
         fork_db_transferred = true;
@@ -3652,6 +3748,19 @@ fn searchTextFromObject(allocator: std.mem.Allocator, label: []const u8, object:
 
     const cues_val = object.get("searchCues");
     const has_cues = hasNonBlankStringArrayOrScalar(cues_val);
+
+    if (std.mem.eql(u8, label, cognitive_check_label)) {
+        for ([_][]const u8{ "triggerSignature", "title", "readerCheck", "consolidationCheck", "text" }) |chk_field| {
+            const val = jsonString(object.get(chk_field)) orelse continue;
+            if (isBlank(val)) continue;
+            if (!has_cues) return try allocator.dupe(u8, val);
+            var writer: std.Io.Writer.Allocating = .init(allocator);
+            errdefer writer.deinit();
+            try writer.writer.writeAll(val);
+            try appendStringArrayField(&writer.writer, cues_val);
+            return try writer.toOwnedSlice();
+        }
+    }
 
     if (std.mem.eql(u8, label, "Inquiry")) {
         const question = jsonString(object.get("question")) orelse jsonString(object.get("text"));
@@ -4644,11 +4753,14 @@ fn isVectorIndexedLabel(label: []const u8) bool {
         std.mem.eql(u8, label, "Mechanism") or
         std.mem.eql(u8, label, "Hypothesis") or
         std.mem.eql(u8, label, "CausalRule") or
-        std.mem.eql(u8, label, "Inquiry");
+        std.mem.eql(u8, label, "Inquiry") or
+        std.mem.eql(u8, label, cognitive_check_label);
 }
 
 fn isContentVectorIndexedLabel(label: []const u8) bool {
-    return isVectorIndexedLabel(label) and !std.mem.eql(u8, label, assertion_label);
+    return isVectorIndexedLabel(label) and
+        !std.mem.eql(u8, label, assertion_label) and
+        !std.mem.eql(u8, label, cognitive_check_label);
 }
 
 fn jsonString(value: ?std.json.Value) ?[]const u8 {
@@ -6972,4 +7084,46 @@ test "metathink Inquiry and searchCues index in LatticeDB FTS and VSQ8" {
     const inq_vec = try base.vectorSearch(allocator, .{ .vector = inq_vec_q, .limit = 5, .only_label = "Inquiry" });
     defer freeTestHits(inq_vec);
     try std.testing.expect(hitsContain(inq_vec, "q_inq_lat1"));
+
+    // 3. `CognitiveCheck` lives in the same `.lattice` file, stays out of `QuipuContent`
+    // and general searches (`only_label == null`), and is retrieved via `only_label == "CognitiveCheck"`.
+    try testPut(
+        base,
+        "q_chk_lat1",
+        "CognitiveCheck",
+        "{\"kind\":\"cognitive_check\",\"qtype\":\"cognitive_check\",\"state\":\"current\",\"title\":\"Speaker and condition attribution\",\"triggerSignature\":\"Inferring voluntary preference or global rule from mixed episodes\",\"readerCheck\":\"Verify speaker attribution and governing conditions on each supporting turn.\",\"targetStage\":\"retrieve\",\"alpha\":2.0,\"beta\":1.0,\"evidenceQid\":\"q_msg_cued\",\"evidenceQids\":[\"q_msg_cued\"],\"projectId\":\"repo:hw\",\"deleted\":false}",
+    );
+    try testEdge(base, "q_e_chklat", "q_chk_lat1", "q_msg_cued", "EVIDENCED_BY", "{}");
+
+    const general_fts = try base.fullTextSearch(allocator, .{ .text = "voluntary preference global rule", .limit = 10 });
+    defer freeTestHits(general_fts);
+    try std.testing.expect(!hitsContain(general_fts, "q_chk_lat1"));
+
+    const chk_vec_q = try base.embedText(allocator, "Inferring voluntary preference or global rule from mixed episodes");
+    defer allocator.free(chk_vec_q);
+    const general_vec = try base.vectorSearch(allocator, .{ .vector = chk_vec_q, .limit = 10, .exclude_assertions = true });
+    defer freeTestHits(general_vec);
+    try std.testing.expect(!hitsContain(general_vec, "q_chk_lat1"));
+
+    const only_chk_fts = try base.fullTextSearch(allocator, .{
+        .text = "voluntary preference global rule",
+        .limit = 5,
+        .only_label = "CognitiveCheck",
+    });
+    defer freeTestHits(only_chk_fts);
+    try std.testing.expect(hitsContain(only_chk_fts, "q_chk_lat1"));
+
+    const only_chk_vec = try base.vectorSearch(allocator, .{
+        .vector = chk_vec_q,
+        .limit = 5,
+        .only_label = "CognitiveCheck",
+        .exclude_assertions = false,
+    });
+    defer freeTestHits(only_chk_vec);
+    try std.testing.expect(hitsContain(only_chk_vec, "q_chk_lat1"));
+
+    const verify_issues = try base.verify(allocator);
+    defer freeIssues(allocator, verify_issues);
+    defer allocator.free(verify_issues);
+    try std.testing.expectEqual(@as(usize, 0), verify_issues.len);
 }

@@ -347,7 +347,7 @@ const TOOL_DEFINITIONS = [
     name: "quipu_metathink_run",
     method: "memory.metathink.run",
     description:
-      "Run second-order metathinking over the memory graph: retrieval autopsy & self-healing searchCues, abstraction hygiene audit, and epistemic Inquiry ('Lines of Thought') synthesis.",
+      "Run second-order metathinking over the memory graph: feedback-driven root-cause autopsy & CognitiveCheck induction, retrieval searchCues self-healing, abstraction hygiene audit, and epistemic Inquiry ('Lines of Thought') synthesis.",
     inputSchema: {
       type: "object",
       properties: {

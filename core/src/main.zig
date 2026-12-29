@@ -405,7 +405,7 @@ pub fn main(init: std.process.Init) !void {
                 lattice_options.adopt_existing_dimensions = true;
             }
         }
-        var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
+        var runtime_options = runtimeOptionsFromConfig(init.io, arena, init.environ_map, config, file_config);
         runtime_options.background_workers = if (dashboard_opts != null and dashboard_opts.?.read_only)
             false
         else
@@ -508,7 +508,7 @@ pub fn main(init: std.process.Init) !void {
     );
     defer mem_federated.deinit();
     const active_mem_store = if (mem_mounts.len > 0) mem_federated.adapter() else adapter_state.adapter();
-    var runtime_options = runtimeOptionsFromConfig(init.io, allocator, init.environ_map, config, file_config);
+    var runtime_options = runtimeOptionsFromConfig(init.io, arena, init.environ_map, config, file_config);
     runtime_options.background_workers = backgroundWorkersFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     runtime_options.consolidate_updates = consolidateFromConfig(cmd_args, config, file_config, init.environ_map, runtime_options.extract_provider);
     var runtime = runtime_mod.Runtime.initWithOptions(active_mem_store, protocol.Health.default(), runtime_options);

@@ -488,6 +488,8 @@ pub const InMemoryAdapter = struct {
             for (self.records.items) |entry| {
                 if (query.only_label) |lbl| {
                     if (!std.mem.eql(u8, entry.label, lbl)) continue;
+                } else if (std.mem.eql(u8, entry.label, "CognitiveCheck")) {
+                    continue;
                 }
                 if (query.exclude_assertions and std.mem.eql(u8, entry.label, "Assertion")) continue;
                 if (query.scope_filter) |sf| {
@@ -586,6 +588,8 @@ pub const InMemoryAdapter = struct {
             if (score <= 0) continue;
             if (query.only_label) |lbl| {
                 if (!std.mem.eql(u8, record.label, lbl)) continue;
+            } else if (std.mem.eql(u8, record.label, "CognitiveCheck")) {
+                continue;
             }
             if (query.exclude_assertions and std.mem.eql(u8, record.label, "Assertion")) continue;
             if (query.scope_filter) |sf| {
@@ -1384,6 +1388,21 @@ fn buildIndexFromObject(allocator: std.mem.Allocator, label: []const u8, object:
     const cues_val = object.get("searchCues");
     const has_cues = hasNonBlankListOrScalar(cues_val);
 
+    if (std.mem.eql(u8, label, "CognitiveCheck")) {
+        for ([_][]const u8{ "triggerSignature", "title", "readerCheck", "consolidationCheck", "text" }) |chk_field| {
+            if (object.get(chk_field)) |fv| {
+                if (fv == .string and !isBlankText(fv.string)) {
+                    if (!has_cues) return tokenize(allocator, fv.string);
+                    var writer: std.Io.Writer.Allocating = .init(allocator);
+                    defer writer.deinit();
+                    try writer.writer.writeAll(fv.string);
+                    try appendStringListOrScalar(&writer.writer, cues_val);
+                    return tokenize(allocator, writer.written());
+                }
+            }
+        }
+    }
+
     if (std.mem.eql(u8, label, "Inquiry")) {
         const q_val = object.get("question") orelse object.get("text");
         const r_val = object.get("rationale");
@@ -1899,4 +1918,41 @@ test "in-memory adapter forkAdapter isolates branch writes, computes diff, and m
     const issues = try base.verify(allocator);
     defer freeVerificationIssues(allocator, issues);
     try std.testing.expectEqual(@as(usize, 0), issues.len);
+}
+
+test "in-memory CognitiveCheck nodes stay isolated from general search and match only_label queries" {
+    const allocator = std.testing.allocator;
+    var adapter_state = InMemoryAdapter.init(allocator);
+    defer adapter_state.deinit();
+    const adapter = adapter_state.adapter();
+
+    try adapter.putNode(.{
+        .qid = "q_msg_pref",
+        .label = "Message",
+        .properties_json = "{\"content\":\"Personal preference for mechanical keyboards\"}",
+    });
+    try adapter.putNode(.{
+        .qid = "q_chk_1",
+        .label = "CognitiveCheck",
+        .properties_json = "{\"kind\":\"cognitive_check\",\"title\":\"Voluntary vs imposed attribution\",\"triggerSignature\":\"Inferring genuine personal preference from mixed history\",\"readerCheck\":\"Separate voluntary choices from external obligations.\",\"targetStage\":\"retrieve\",\"deleted\":false}",
+    });
+
+    const general_hits = try adapter.fullTextSearch(allocator, .{ .text = "personal preference", .limit = 10 });
+    defer freeTestHits(general_hits);
+    try std.testing.expectEqual(@as(usize, 1), general_hits.len);
+    try std.testing.expectEqualStrings("q_msg_pref", general_hits[0].qid);
+
+    const browse_hits = try adapter.fullTextSearch(allocator, .{ .text = "", .limit = 10 });
+    defer freeTestHits(browse_hits);
+    try std.testing.expectEqual(@as(usize, 1), browse_hits.len);
+    try std.testing.expectEqualStrings("q_msg_pref", browse_hits[0].qid);
+
+    const check_hits = try adapter.fullTextSearch(allocator, .{
+        .text = "genuine personal preference mixed history",
+        .only_label = "CognitiveCheck",
+        .limit = 10,
+    });
+    defer freeTestHits(check_hits);
+    try std.testing.expectEqual(@as(usize, 1), check_hits.len);
+    try std.testing.expectEqualStrings("q_chk_1", check_hits[0].qid);
 }

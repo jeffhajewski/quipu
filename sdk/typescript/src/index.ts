@@ -296,6 +296,11 @@ export type MetathinkRunResult = {
   inquiriesWritten: number;
   inquiriesOpen: number;
   inquiryQids: string[];
+  checksWritten?: number;
+  checksUpdated?: number;
+  pollutedNodesDemoted?: number;
+  evidenceMissesSkipped?: number;
+  checkQids?: string[];
 };
 
 export type WorldSyncParams = {
