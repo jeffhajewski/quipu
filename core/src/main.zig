@@ -17,11 +17,14 @@ const streams = @import("streams.zig");
 const LatticeOptions = if (build_options.enable_lattice) lattice_storage.Options else struct {};
 const LatticeEmbeddingProviderKind = if (build_options.enable_lattice) lattice_storage.EmbeddingProviderKind else enum {
     hash,
+    local,
     openai_compatible,
     ollama,
 };
 /// Native width of `text-embedding-3-small`, the default hosted embedding model.
 const default_hosted_embedding_dimensions: u16 = 1536;
+/// Native width of `bge-small`, the default built-in LatticeDB GGUF local model.
+const default_local_embedding_dimensions: u16 = 384;
 /// Native width of `nomic-embed-text`, the default local Ollama embedding model.
 const default_ollama_embedding_dimensions: u16 = 768;
 /// A rerank call past this deadline is abandoned and retrieval keeps fused order.
@@ -74,6 +77,7 @@ const RuntimeConfig = struct {
     reranker_model: ?[]const u8 = null,
     reranker_api_key: ?[]const u8 = null,
     reranker_timeout_ms: ?u32 = null,
+    encryption_key: ?[]const u8 = null,
     show_help: bool = false,
 };
 
@@ -83,6 +87,7 @@ const FileConfig = struct {
     http_listen: ?[]const u8 = null,
     page_size: ?u32 = null,
     vector_dimensions: ?u16 = null,
+    encryption_key: ?[]const u8 = null,
     background: ?[]const u8 = null,
     consolidate: ?[]const u8 = null,
     cognition_mode: ?[]const u8 = null,
@@ -352,6 +357,9 @@ pub fn main(init: std.process.Init) !void {
             try reportLatticeConfigError(init.io, err);
             std.process.exit(1);
         };
+        if (dashboard_opts != null and dashboard_opts.?.read_only) {
+            lattice_options.read_only = true;
+        }
         if (dashboard_opts != null and config.vector_dimensions == null) {
             if (lattice_storage.LatticeAdapter.storedVectorDimensions(init.io, config.db_path.?)) |stored_dims| {
                 lattice_options.vector_dimensions = stored_dims;
@@ -392,7 +400,9 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         defer adapter_state.deinit();
-        try schema.ensure(allocator, adapter_state.adapter());
+        if (!lattice_options.read_only) {
+            try schema.ensure(allocator, adapter_state.adapter());
+        }
         var health = protocol.Health.default();
         health.db_path = config.db_path;
         health.lattice_version = lattice_storage.LatticeAdapter.latticeVersion();
@@ -422,7 +432,7 @@ fn reportLatticeConfigError(io: std.Io, err: anyerror) !void {
     switch (err) {
         error.MissingOpenRouterApiKey => try printStartupError(io, "embedding provider 'openrouter' requires OPENROUTER_API_KEY or QUIPU_EMBEDDING_API_KEY"),
         error.MissingOpenAiApiKey => try printStartupError(io, "embedding provider 'openai' requires OPENAI_API_KEY or QUIPU_EMBEDDING_API_KEY"),
-        error.InvalidEmbeddingProvider => try printStartupError(io, "unsupported --embedding-provider; expected hash, ollama, openai, openrouter, or openai-compatible"),
+        error.InvalidEmbeddingProvider => try printStartupError(io, "unsupported --embedding-provider; expected hash, local, ollama, openai, openrouter, or openai-compatible"),
         else => try printStartupError(io, @errorName(err)),
     }
 }
@@ -435,7 +445,7 @@ fn printStartupError(io: std.Io, message: []const u8) !void {
     try stderr.print("quipu: {s}\n", .{message});
 }
 
-const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
+const usage_text = "quipu core\nusage: quipu [--config PATH] [--db PATH] [--encryption-key KEY] [--socket PATH] [--http [HOST:]PORT] [--llm-provider openai|anthropic|google|openrouter|azure|groq|ollama|together|mistral|deepseek|kimi|cohere|custom] [--llm-model MODEL] [--llm-base-url URL] [--llm-api-key KEY] [--llm-temperature N] [--llm-max-tokens N] [--vector-dimensions N] [--page-size BYTES] [--embedding-provider hash|local|ollama|openrouter|openai] [--embedding-url URL] [--embedding-model MODEL] [--embedding-api-key KEY] [--answer-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--answer-model MODEL] [--expand-provider PROVIDER] [--expand-url URL] [--expand-model MODEL] [--entity-provider deterministic|openrouter|openai|anthropic|google|ollama|custom] [--entity-model MODEL] [--extract-provider openrouter|openai|anthropic|google|ollama|custom] [--extract-url URL] [--extract-model MODEL] [--pattern-provider PROVIDER] [--pattern-url URL] [--pattern-model MODEL] [--background on|off] [--consolidate on|off] [--worker-interval-ms N] [--reranker-url URL|local] [--reranker-model MODEL] [--reranker-api-key KEY] [--reranker-timeout-ms N] init | quickstart | status | health | llm-check | reindex | remember --text TEXT [--project ID] | retrieve --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | answer --query TEXT [--mode fts|vector|hybrid|graph] [--need NEED] | inspect ID | forget --id ID|--query TEXT [--yes] | feedback --retrieval ID --rating RATING | consolidate [--project ID] | compile-core --project ID|--user ID | proxy --port 7337 | dashboard|studio [--host 127.0.0.1] [--port 7338] [--open] [--read-only] | verify [all|schema|provenance|temporal|forgetting|streams|leaks]... [--leaks] | jobs materialize|lease|complete|fail|run entity-resolve|extract|consolidate|summaries|patterns|cognition ... | rpc-stdin | serve | serve-stdio | stop\n";
 
 fn printUsageToStdout(io: std.Io) !void {
     var stdout_buffer: [4096]u8 = undefined;
@@ -489,6 +499,8 @@ fn parseCliArgs(
         }
         if (std.mem.eql(u8, arg, "--db")) {
             config.db_path = try requireFlagValue(allocator, args, &i, arg, err_out);
+        } else if (std.mem.eql(u8, arg, "--encryption-key")) {
+            config.encryption_key = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--socket")) {
             config.socket_path = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--http")) {
@@ -697,6 +709,7 @@ fn parseFileConfig(
         if (value == null) continue;
         if (indent == 0) {
             if (std.mem.eql(u8, key, "db") or std.mem.eql(u8, key, "db_path") or std.mem.eql(u8, key, "dbPath")) config.db_path = value.?;
+            if (std.mem.eql(u8, key, "encryption_key") or std.mem.eql(u8, key, "encryptionKey")) config.encryption_key = value.?;
             if (std.mem.eql(u8, key, "socket") or std.mem.eql(u8, key, "socket_path") or std.mem.eql(u8, key, "socketPath")) config.socket_path = value.?;
             if (std.mem.eql(u8, key, "http") or std.mem.eql(u8, key, "http_listen") or std.mem.eql(u8, key, "httpListen")) config.http_listen = value.?;
             if (std.mem.eql(u8, key, "background")) config.background = value.?;
@@ -783,23 +796,48 @@ fn latticeOptionsFromConfig(
     const is_openrouter = isProviderName(provider_name, "openrouter");
     const is_openai = isProviderName(provider_name, "openai");
     const is_ollama = provider == .ollama;
+    const is_local = provider == .local;
     const hosted_openai_embeddings = provider == .openai_compatible and (is_openrouter or is_openai);
+    const embedding_model = config.embedding_model orelse
+        (if (is_ollama) environ_map.get("OLLAMA_EMBEDDING_MODEL") else null) orelse
+        (if (is_local) environ_map.get("LATTICE_EMBED_MODEL") else null) orelse
+        environ_map.get("QUIPU_EMBEDDING_MODEL") orelse
+        (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_MODEL") else null) orelse
+        (if (is_openai) environ_map.get("OPENAI_EMBEDDING_MODEL") else null) orelse
+        file_config.embedding_model orelse
+        if (is_ollama)
+            "nomic-embed-text"
+        else if (is_local)
+            lattice_storage.default_local_embedding_model
+        else if (provider == .openai_compatible and is_openrouter)
+            "openai/text-embedding-3-small"
+        else if (provider == .openai_compatible and (is_openai or isProviderName(provider_name, "openai-compatible") or isProviderName(provider_name, "http")))
+            "text-embedding-3-small"
+        else
+            "lattice_hash_embed";
     const configured_dimensions = config.vector_dimensions orelse
         envU16(environ_map, "QUIPU_VECTOR_DIMENSIONS") orelse
         (if (is_openrouter) envU16(environ_map, "OPENROUTER_EMBEDDING_DIMENSIONS") else null) orelse
         (if (is_openai) envU16(environ_map, "OPENAI_EMBEDDING_DIMENSIONS") else null) orelse
         (if (is_ollama) envU16(environ_map, "OLLAMA_EMBEDDING_DIMENSIONS") else null) orelse
         file_config.vector_dimensions;
-    const existing_db_dimensions: ?u16 = if (is_ollama and configured_dimensions == null and inspect_existing_db and config.db_path != null)
+    const existing_db_dimensions: ?u16 = if ((is_ollama or is_local) and configured_dimensions == null and inspect_existing_db and config.db_path != null)
         lattice_storage.LatticeAdapter.storedVectorDimensions(io, config.db_path.?)
     else
         null;
-    // Hosted models and local Ollama default to their native widths; existing
-    // Ollama stores preserve their recorded dimensions when none were stated.
+    const local_model_dimensions: ?u16 = if (is_local and configured_dimensions == null and existing_db_dimensions == null)
+        lattice_storage.localEmbeddingDimensions(allocator, embedding_model, false)
+    else
+        null;
+    // Hosted models, built-in local GGUF models, and local Ollama default to
+    // their native widths; existing local/Ollama stores preserve recorded widths.
     const vector_dimensions = configured_dimensions orelse
         existing_db_dimensions orelse
+        local_model_dimensions orelse
         if (is_ollama)
             default_ollama_embedding_dimensions
+        else if (is_local)
+            default_local_embedding_dimensions
         else if (hosted_openai_embeddings)
             default_hosted_embedding_dimensions
         else
@@ -809,20 +847,6 @@ fn latticeOptionsFromConfig(
         file_config.page_size orelse
         @as(u32, 4096);
     const page_size = normalizePageSize(@max(requested_page_size, pageSizeForVectorDimensions(vector_dimensions)));
-    const embedding_model = config.embedding_model orelse
-        (if (is_ollama) environ_map.get("OLLAMA_EMBEDDING_MODEL") else null) orelse
-        environ_map.get("QUIPU_EMBEDDING_MODEL") orelse
-        (if (is_openrouter) environ_map.get("OPENROUTER_EMBEDDING_MODEL") else null) orelse
-        (if (is_openai) environ_map.get("OPENAI_EMBEDDING_MODEL") else null) orelse
-        file_config.embedding_model orelse
-        if (is_ollama)
-            "nomic-embed-text"
-        else if (provider == .openai_compatible and is_openrouter)
-            "openai/text-embedding-3-small"
-        else if (provider == .openai_compatible and (is_openai or isProviderName(provider_name, "openai-compatible") or isProviderName(provider_name, "http")))
-            "text-embedding-3-small"
-        else
-            "lattice_hash_embed";
     const embedding_url: []const u8 = if (is_ollama) blk: {
         if (config.embedding_url) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
         if (environ_map.get("OLLAMA_EMBEDDING_URL")) |raw| break :blk try lattice_storage.normalizeOllamaEmbeddingUrl(allocator, raw, false);
@@ -856,11 +880,16 @@ fn latticeOptionsFromConfig(
     if (provider == .openai_compatible and is_openai and embedding_api_key == null) {
         return error.MissingOpenAiApiKey;
     }
+    const encryption_key = config.encryption_key orelse
+        environ_map.get("QUIPU_ENCRYPTION_KEY") orelse
+        environ_map.get("LATTICE_ENCRYPTION_KEY") orelse
+        file_config.encryption_key;
     return .{
         .io = io,
         .page_size = page_size,
         .vector_dimensions = vector_dimensions,
-        .adopt_existing_dimensions = is_ollama and configured_dimensions == null and inspect_existing_db,
+        .adopt_existing_dimensions = (is_ollama or is_local) and configured_dimensions == null and inspect_existing_db,
+        .encryption_key = encryption_key,
         .embedding_provider = provider,
         .embedding_url = embedding_url,
         .embedding_model = embedding_model,
@@ -920,7 +949,7 @@ fn runtimeOptionsFromConfig(
             &ollama_probe_cache,
         ),
         .pattern_provider = patternEndpointFromConfig(allocator, io, environ_map, config, file_config, &ollama_probe_cache),
-        .reranker = rerankerEndpointFromConfig(environ_map, config, file_config),
+        .reranker = rerankerEndpointFromConfig(allocator, environ_map, config, file_config),
         .cognition_mode = cognition.CognitionMode.parse(
             config.cognition_mode orelse
                 environ_map.get("QUIPU_COGNITION_MODE") orelse
@@ -1032,17 +1061,51 @@ fn expansionEndpointFromConfig(
     );
 }
 
-/// The optional cross-encoder reranker: a Cohere/Jina-compatible `/rerank`
-/// endpoint, off unless `--reranker-url` or `QUIPU_RERANKER_URL` is set. The
-/// API key, when present, is sent as a Bearer token.
-fn rerankerEndpointFromConfig(environ_map: *std.process.Environ.Map, config: RuntimeConfig, file_config: FileConfig) providers.ProviderEndpoint {
+const LocalLatticeRerankContext = struct {
+    model: ?[]const u8 = null,
+
+    fn call(ctx_ptr: ?*anyopaque, alloc: std.mem.Allocator, request: providers.RerankRequest) anyerror![]providers.RerankResult {
+        if (comptime !build_options.enable_lattice) return error.ProviderUnavailable;
+        const self: *const LocalLatticeRerankContext = if (ctx_ptr) |p| @ptrCast(@alignCast(p)) else &.{};
+        return lattice_storage.localRerank(alloc, self.model, request);
+    }
+};
+
+/// The optional cross-encoder reranker: either LatticeDB 0.24.0's built-in
+/// local GGUF engine (`--reranker-url local` or `local://<model>`), or a
+/// Cohere/Jina-compatible `/rerank` HTTP endpoint.
+fn rerankerEndpointFromConfig(
+    allocator: std.mem.Allocator,
+    environ_map: *std.process.Environ.Map,
+    config: RuntimeConfig,
+    file_config: FileConfig,
+) providers.ProviderEndpoint {
     const url = config.reranker_url orelse environ_map.get("QUIPU_RERANKER_URL") orelse file_config.reranker_url orelse return .{};
     if (url.len == 0) return .{};
+    const configured_model = config.reranker_model orelse environ_map.get("QUIPU_RERANKER_MODEL") orelse file_config.reranker_model;
+    if (build_options.enable_lattice and (std.ascii.eqlIgnoreCase(url, "local") or std.mem.startsWith(u8, url, "local://"))) {
+        const url_model: ?[]const u8 = if (std.mem.startsWith(u8, url, "local://") and url.len > "local://".len)
+            url["local://".len..]
+        else
+            null;
+        const resolved_model = configured_model orelse url_model;
+        const ctx = allocator.create(LocalLatticeRerankContext) catch return .{};
+        ctx.* = .{ .model = resolved_model };
+        return .{
+            .kind = .callback,
+            .name = "lattice-local-reranker",
+            .model = resolved_model orelse "bge-small",
+            .rerank_callback = .{
+                .context = ctx,
+                .rerank = LocalLatticeRerankContext.call,
+            },
+        };
+    }
     return .{
         .kind = .http,
         .name = "reranker",
         .url = url,
-        .model = config.reranker_model orelse environ_map.get("QUIPU_RERANKER_MODEL") orelse file_config.reranker_model,
+        .model = configured_model,
         .api_key = config.reranker_api_key orelse environ_map.get("QUIPU_RERANKER_API_KEY") orelse file_config.reranker_api_key,
         .timeout_ms = config.reranker_timeout_ms orelse
             envU32(environ_map, "QUIPU_RERANKER_TIMEOUT_MS") orelse
@@ -1308,6 +1371,7 @@ fn ollamaAvailable(allocator: std.mem.Allocator, io: std.Io) bool {
 
 fn parseEmbeddingProvider(provider: []const u8) !LatticeEmbeddingProviderKind {
     if (isProviderName(provider, "hash") or isProviderName(provider, "lattice_hash_embed")) return .hash;
+    if (isProviderName(provider, "local") or isProviderName(provider, "gguf") or isProviderName(provider, "lattice_local_embed")) return .local;
     if (isProviderName(provider, "ollama")) return .ollama;
     if (isProviderName(provider, "openrouter") or
         isProviderName(provider, "openai") or
@@ -3262,4 +3326,42 @@ test "parseDashboardArgs supports dashboard and studio CLI flags" {
 
     try std.testing.expectError(error.InvalidArgs, parseDashboardArgs(&.{ "--port", "99999" }, null));
     try std.testing.expectError(error.InvalidArgs, parseDashboardArgs(&.{"--unknown"}, null));
+}
+
+test "LatticeDB 0.24.0 local GGUF embedding, local reranker, and encryption key CLI config" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var err_msg: ?[]const u8 = null;
+    const cli = try parseCliArgs(
+        arena,
+        &.{
+            "quipu",
+            "--embedding-provider",
+            "local",
+            "--encryption-key",
+            "vault-secret",
+            "--reranker-url",
+            "local://bge-reranker",
+            "status",
+        },
+        &err_msg,
+    );
+    try std.testing.expectEqualStrings("local", cli.config.embedding_provider.?);
+    try std.testing.expectEqualStrings("vault-secret", cli.config.encryption_key.?);
+    try std.testing.expectEqualStrings("local://bge-reranker", cli.config.reranker_url.?);
+
+    var env = std.process.Environ.Map.init(arena);
+    if (comptime build_options.enable_lattice) {
+        const opts = try latticeOptionsFromConfig(arena, std.testing.io, &env, cli.config, .{}, false);
+        try std.testing.expectEqual(LatticeEmbeddingProviderKind.local, opts.embedding_provider);
+        try std.testing.expectEqualStrings("bge-small", opts.embedding_model);
+        try std.testing.expectEqual(@as(u16, 384), opts.vector_dimensions);
+        try std.testing.expectEqualStrings("vault-secret", opts.encryption_key.?);
+
+        const reranker_ep = rerankerEndpointFromConfig(arena, &env, cli.config, .{});
+        try std.testing.expectEqual(providers.ProviderKind.callback, reranker_ep.kind);
+        try std.testing.expectEqualStrings("bge-reranker", reranker_ep.model.?);
+    }
 }

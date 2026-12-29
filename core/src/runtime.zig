@@ -9196,6 +9196,7 @@ pub const Runtime = struct {
         // compute the query embedding ONCE and run a pure `Message`-only BM25+Vector
         // RRF pass first so derived nodes (`Summary`, `Assertion`, `Hypothesis`, `Playbook`,
         // `CausalRule`) never crowd raw episodic turns out of the candidate window.
+        const scope_pushdown = mostSelectiveScopeFilter(filter.scope);
         var shared_qvec: ?[]f32 = null;
         defer if (shared_qvec) |v| allocator.free(v);
         if (mode == .hybrid and filter.labels_value == null) {
@@ -9205,7 +9206,7 @@ pub const Runtime = struct {
                     else => |e| return e,
                 };
             }
-            const raw_hits = try self.hybridSearchWithSharedVector(allocator, query, shared_qvec, search_cap, true, "Message");
+            const raw_hits = try self.hybridSearchWithSharedVectorFiltered(allocator, query, shared_qvec, search_cap, true, "Message", scope_pushdown);
             defer freeHits(allocator, raw_hits);
             for (raw_hits, 0..) |rhit, r_idx| {
                 const rnode = (try self.store.getNode(allocator, rhit.qid)) orelse continue;
@@ -9217,9 +9218,9 @@ pub const Runtime = struct {
         }
 
         const hits = if (mode == .hybrid and filter.labels_value == null)
-            try self.hybridSearchWithSharedVector(allocator, query, shared_qvec, search_cap, exclude_assertions, null)
+            try self.hybridSearchWithSharedVectorFiltered(allocator, query, shared_qvec, search_cap, exclude_assertions, null, scope_pushdown)
         else
-            try self.collectSearchHits(allocator, query, mode, search_cap, exclude_assertions);
+            try self.collectSearchHitsFiltered(allocator, query, mode, search_cap, exclude_assertions, null, scope_pushdown);
         defer freeHits(allocator, hits);
 
         const top_hit_score: f32 = if (hits.len > 0) hits[0].score else 0.0;
@@ -9298,7 +9299,7 @@ pub const Runtime = struct {
         if (windows.len == 0) return trace;
         trace.windows = windows.len;
 
-        const hits = try self.collectSearchHits(allocator, query, mode, time_anchor_hit_limit, !fact_keys);
+        const hits = try self.collectSearchHitsFiltered(allocator, query, mode, time_anchor_hit_limit, !fact_keys, null, mostSelectiveScopeFilter(filter.scope));
         defer freeHits(allocator, hits);
         var top_score: f32 = 0;
         for (owned.items.items) |item| top_score = @max(top_score, item.score);
@@ -9891,7 +9892,7 @@ pub const Runtime = struct {
         errdefer facts.items.deinit();
         if (!enabled or (needsCount(needs_value) > 0 and !needsIncludes(needs_value, "current_facts"))) return facts;
 
-        const hits = try self.collectSearchHitsScoped(allocator, query, mode, fact_search_limit, false, "Assertion");
+        const hits = try self.collectSearchHitsFiltered(allocator, query, mode, fact_search_limit, false, "Assertion", mostSelectiveScopeFilter(filter.scope));
         defer freeHits(allocator, hits);
         var tok_arena = std.heap.ArenaAllocator.init(allocator);
         defer tok_arena.deinit();
@@ -10229,8 +10230,24 @@ pub const Runtime = struct {
     /// `exclude_assertions`, each channel drops Assertion hits inside the
     /// storage adapter (using scoped LatticeDB 0.21.0 VSQ8 vector indexes and
     /// filtered native OR BM25 search) before fusion.
+    fn mostSelectiveScopeFilter(scope: Scope) ?storage.PropertyMatch {
+        if (scope.project_id) |pid| {
+            if (pid.len > 0) return .{ .name = "projectId", .value = pid };
+        }
+        if (scope.user_id) |uid| {
+            if (uid.len > 0) return .{ .name = "userId", .value = uid };
+        }
+        if (scope.agent_id) |aid| {
+            if (aid.len > 0) return .{ .name = "agentId", .value = aid };
+        }
+        if (scope.tenant_id) |tid| {
+            if (tid.len > 0) return .{ .name = "tenantId", .value = tid };
+        }
+        return null;
+    }
+
     fn collectSearchHits(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, mode: SearchMode, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        return self.collectSearchHitsScoped(allocator, query, mode, limit, exclude_assertions, null);
+        return self.collectSearchHitsFiltered(allocator, query, mode, limit, exclude_assertions, null, null);
     }
 
     fn collectSearchHitsScoped(
@@ -10242,21 +10259,34 @@ pub const Runtime = struct {
         exclude_assertions: bool,
         only_label: ?[]const u8,
     ) ![]storage.SearchHit {
+        return self.collectSearchHitsFiltered(allocator, query, mode, limit, exclude_assertions, only_label, null);
+    }
+
+    fn collectSearchHitsFiltered(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        mode: SearchMode,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
+    ) ![]storage.SearchHit {
         const hits = switch (mode) {
-            .fts => try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label),
+            .fts => try self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter),
             .graph => try self.graphSearchScoped(allocator, query, limit, exclude_assertions, only_label),
-            .vector => self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, only_label) catch |err| switch (err) {
+            .vector => self.vectorTextSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter) catch |err| switch (err) {
                 error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
                 else => |e| return e,
             },
-            .hybrid => try self.hybridSearchScoped(allocator, query, limit, exclude_assertions, only_label),
+            .hybrid => try self.hybridSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter),
         };
         sortHitsByScore(hits);
         return hits;
     }
 
     fn lexicalSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        return self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, null);
+        return self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, null, null);
     }
 
     fn lexicalSearchScoped(
@@ -10267,16 +10297,29 @@ pub const Runtime = struct {
         exclude_assertions: bool,
         only_label: ?[]const u8,
     ) ![]storage.SearchHit {
+        return self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, only_label, null);
+    }
+
+    fn lexicalSearchFiltered(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
+    ) ![]storage.SearchHit {
         return self.store.fullTextSearch(allocator, .{
             .text = query,
             .limit = limit,
             .only_label = only_label,
             .exclude_assertions = exclude_assertions,
+            .scope_filter = scope_filter,
         });
     }
 
     fn vectorTextSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        return self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, null);
+        return self.vectorTextSearchFiltered(allocator, query, limit, exclude_assertions, null, null);
     }
 
     fn vectorTextSearchScoped(
@@ -10287,6 +10330,18 @@ pub const Runtime = struct {
         exclude_assertions: bool,
         only_label: ?[]const u8,
     ) ![]storage.SearchHit {
+        return self.vectorTextSearchFiltered(allocator, query, limit, exclude_assertions, only_label, null);
+    }
+
+    fn vectorTextSearchFiltered(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
+    ) ![]storage.SearchHit {
         const vector = try self.store.embedText(allocator, query);
         defer allocator.free(vector);
         return self.store.vectorSearch(allocator, .{
@@ -10294,11 +10349,12 @@ pub const Runtime = struct {
             .limit = limit,
             .only_label = only_label,
             .exclude_assertions = exclude_assertions,
+            .scope_filter = scope_filter,
         });
     }
 
     fn hybridSearch(self: *Runtime, allocator: std.mem.Allocator, query: []const u8, limit: usize, exclude_assertions: bool) ![]storage.SearchHit {
-        return self.hybridSearchScoped(allocator, query, limit, exclude_assertions, null);
+        return self.hybridSearchFiltered(allocator, query, limit, exclude_assertions, null, null);
     }
 
     fn hybridSearchScoped(
@@ -10309,9 +10365,21 @@ pub const Runtime = struct {
         exclude_assertions: bool,
         only_label: ?[]const u8,
     ) ![]storage.SearchHit {
-        const fts_hits = try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label);
+        return self.hybridSearchFiltered(allocator, query, limit, exclude_assertions, only_label, null);
+    }
+
+    fn hybridSearchFiltered(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
+    ) ![]storage.SearchHit {
+        const fts_hits = try self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter);
         defer freeHits(allocator, fts_hits);
-        const vector_hits = self.vectorTextSearchScoped(allocator, query, limit, exclude_assertions, only_label) catch |err| switch (err) {
+        const vector_hits = self.vectorTextSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter) catch |err| switch (err) {
             error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
             else => |e| return e,
         };
@@ -10328,7 +10396,20 @@ pub const Runtime = struct {
         exclude_assertions: bool,
         only_label: ?[]const u8,
     ) ![]storage.SearchHit {
-        const fts_hits = try self.lexicalSearchScoped(allocator, query, limit, exclude_assertions, only_label);
+        return self.hybridSearchWithSharedVectorFiltered(allocator, query, shared_vector, limit, exclude_assertions, only_label, null);
+    }
+
+    fn hybridSearchWithSharedVectorFiltered(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        shared_vector: ?[]const f32,
+        limit: usize,
+        exclude_assertions: bool,
+        only_label: ?[]const u8,
+        scope_filter: ?storage.PropertyMatch,
+    ) ![]storage.SearchHit {
+        const fts_hits = try self.lexicalSearchFiltered(allocator, query, limit, exclude_assertions, only_label, scope_filter);
         defer freeHits(allocator, fts_hits);
         const vector_hits = if (shared_vector) |vec|
             (self.store.vectorSearch(allocator, .{
@@ -10336,6 +10417,7 @@ pub const Runtime = struct {
                 .limit = limit,
                 .only_label = only_label,
                 .exclude_assertions = exclude_assertions,
+                .scope_filter = scope_filter,
             }) catch |err| switch (err) {
                 error.Unsupported => try allocator.alloc(storage.SearchHit, 0),
                 else => |e| return e,

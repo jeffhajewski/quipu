@@ -39,6 +39,9 @@ pub const FullTextQuery = struct {
     only_label: ?[]const u8 = null,
     /// When true, exclude Assertion hits directly inside the search adapter.
     exclude_assertions: bool = false,
+    /// Optional indexed scope equality predicate (`projectId`, `userId`,
+    /// `agentId`, or `tenantId`) pushed down into native Top-K evaluation.
+    scope_filter: ?PropertyMatch = null,
 };
 
 /// Top-level string properties every adapter indexes for `findNodes`: a
@@ -309,10 +312,25 @@ pub const NodeIterator = struct {
 pub const VectorQuery = struct {
     vector: []const f32,
     limit: usize = 20,
-    /// Optional Quipu label filter (uses scoped 0.21.0 VSQ8 HNSW index when available).
+    /// Optional Quipu label filter (uses scoped VSQ8 HNSW index + pre-filter pushdown).
     only_label: ?[]const u8 = null,
     /// When true, searches the non-Assertion scoped VSQ8 HNSW index directly.
     exclude_assertions: bool = false,
+    /// Optional indexed scope equality predicate pushed down into native HNSW search.
+    scope_filter: ?PropertyMatch = null,
+};
+
+pub const CommunityQuery = struct {
+    resolution: f64 = 1.0,
+    max_passes: u32 = 10,
+    label: ?[]const u8 = null,
+    relationship_type: ?[]const u8 = null,
+};
+
+pub const CommunityHit = struct {
+    qid: []u8,
+    community_id: u64,
+    modularity: f64,
 };
 
 pub const PprSeed = struct {
@@ -427,6 +445,7 @@ pub const Adapter = struct {
         clear_prefetched_embeddings: *const fn (*anyopaque) void,
         vector_search: *const fn (*anyopaque, std.mem.Allocator, VectorQuery) anyerror![]SearchHit,
         graph_ppr: ?*const fn (*anyopaque, std.mem.Allocator, PprQuery) anyerror![]PprHit = null,
+        detect_communities: ?*const fn (*anyopaque, std.mem.Allocator, CommunityQuery) anyerror![]CommunityHit = null,
         engine_metrics_json: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8 = null,
         backing_allocator: ?*const fn (*anyopaque) std.mem.Allocator = null,
         fork_adapter: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!Adapter = null,
@@ -533,6 +552,16 @@ pub const Adapter = struct {
     }
 
     pub fn freePprHits(_: Adapter, allocator: std.mem.Allocator, hits: []const PprHit) void {
+        for (hits) |hit| allocator.free(hit.qid);
+        allocator.free(hits);
+    }
+
+    pub fn detectCommunities(self: Adapter, allocator: std.mem.Allocator, query: CommunityQuery) ![]CommunityHit {
+        const comm_fn = self.vtable.detect_communities orelse return error.Unsupported;
+        return comm_fn(self.context, allocator, query);
+    }
+
+    pub fn freeCommunityHits(_: Adapter, allocator: std.mem.Allocator, hits: []const CommunityHit) void {
         for (hits) |hit| allocator.free(hit.qid);
         allocator.free(hits);
     }

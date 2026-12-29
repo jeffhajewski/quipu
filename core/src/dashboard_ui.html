@@ -2247,11 +2247,11 @@
                 </div>
               </div>
 
-              <!-- LatticeDB 0.21.0 Native Engine Telemetry -->
+              <!-- LatticeDB Native Engine Telemetry -->
               <div class="panel-card" id="obsEnginePanel" style="display:none">
                 <div class="panel-head">
                   <div>
-                    <div class="panel-title">LatticeDB Engine Telemetry (<span id="obsEngineVersion" class="mono">0.21.0</span>)</div>
+                    <div class="panel-title">LatticeDB Engine Telemetry (<span id="obsEngineVersion" class="mono">0.24</span>)</div>
                     <div class="panel-sub">Buffer pool hit ratio, WAL frames &amp; checkpoints, scoped `VSQ8` vector indexes, and microsecond engine histograms</div>
                   </div>
                 </div>
@@ -7003,7 +7003,7 @@
     const engPanel = $("obsEnginePanel");
     if (em && typeof em === "object") {
       engPanel.style.display = "block";
-      $("obsEngineVersion").textContent = em.version || health.latticeVersion || "0.21.0";
+      $("obsEngineVersion").textContent = em.version || health.latticeVersion || "0.24";
       const bp = em.buffer_pool || {};
       const wal = em.wal || {};
       const qr = em.queries || {};

@@ -7,11 +7,13 @@ pub fn build(b: *std.Build) void {
     const lattice_include = b.option([]const u8, "lattice-include", "Directory containing lattice.h") orelse
         envPath(b, "LATTICE_INCLUDE") orelse
         envPrefixPath(b, "include") orelse
+        localArtifactPath(b, "../artifacts/lattice/latticedb-0.24.0/zig-out/include") orelse
         localArtifactPath(b, "../artifacts/lattice/latticedb-0.21.0/zig-out/include") orelse
         "";
     const lattice_lib = b.option([]const u8, "lattice-lib", "Directory containing liblattice") orelse
         envLatticeLibPath(b) orelse
         envPrefixPath(b, "lib") orelse
+        localArtifactPath(b, "../artifacts/lattice/latticedb-0.24.0/zig-out/lib") orelse
         localArtifactPath(b, "../artifacts/lattice/latticedb-0.21.0/zig-out/lib") orelse
         "";
 

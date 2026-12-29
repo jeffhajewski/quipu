@@ -486,6 +486,14 @@ pub const InMemoryAdapter = struct {
 
         if (query.text.len == 0) {
             for (self.records.items) |entry| {
+                if (query.only_label) |lbl| {
+                    if (!std.mem.eql(u8, entry.label, lbl)) continue;
+                }
+                if (query.exclude_assertions and std.mem.eql(u8, entry.label, "Assertion")) continue;
+                if (query.scope_filter) |sf| {
+                    const where = [_]storage.PropertyMatch{sf};
+                    if (!try recordMatches(allocator, &entry, .{ .where = &where })) continue;
+                }
                 try hits.append(allocator, .{
                     .qid = try allocator.dupe(u8, entry.qid),
                     .score = 1.0,
@@ -567,6 +575,10 @@ pub const InMemoryAdapter = struct {
                 if (!std.mem.eql(u8, record.label, lbl)) continue;
             }
             if (query.exclude_assertions and std.mem.eql(u8, record.label, "Assertion")) continue;
+            if (query.scope_filter) |sf| {
+                const where = [_]storage.PropertyMatch{sf};
+                if (!try recordMatches(allocator, record, .{ .where = &where })) continue;
+            }
             try hits.append(allocator, .{
                 .qid = try allocator.dupe(u8, record.qid),
                 .score = score,
