@@ -84,9 +84,9 @@ pub const llm_attribution_system_prompt =
     "Classify the user's next turn into EXACTLY ONE outcome:\n" ++
     "1. \"adopted\": The user explicitly or implicitly agrees with, acts on, continues, or builds upon the assistant's answer without contesting its core premises.\n" ++
     "   - confirmedQids: exact [q_...] IDs from Retrieved Candidates whose facts/preferences/rules supported the adopted answer.\n" ++
-    "2. \"selective_correction\": The user accepts the core direction or topic, OR answers what they actually want, while explicitly rejecting, discounting, or waving off specific retrieved item(s) as wrong, outdated, inapplicable, or off-target.\n" ++
+    "2. \"selective_correction\": The user pushes back on, corrects, or qualifies the assistant's answer—either discounting specific retrieved item(s) as wrong, outdated, third-party, mandated, or inapplicable, OR correcting how the assistant reasoned over or attributed the evidence (e.g. claiming an unstated inference was stated verbatim, or conflating separate events).\n" ++
     "   - confirmedQids: valid [q_...] IDs from Retrieved Candidates that remain relevant to the user's true intent.\n" ++
-    "   - rejectedQids: rejected [q_...] IDs from Retrieved Candidates.\n" ++
+    "   - rejectedQids: discounted/inapplicable [q_...] IDs from Retrieved Candidates (or [] when the user is correcting the assistant's synthesis/attribution over valid items).\n" ++
     "3. \"missing_context_nudge\": The user pushes back, hesitates, or reminds the assistant to check an overlooked constraint, rule, or earlier fact that was missing from the assistant's answer.\n" ++
     "   - anchorQids: primary [q_...] IDs from Retrieved Candidates representing the active topic/component being discussed.\n" ++
     "   - nudgeSearchQuery: concise 3-10 word search query capturing the overlooked earlier constraint/fact the user alluded to.\n" ++

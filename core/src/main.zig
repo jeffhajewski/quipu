@@ -668,11 +668,11 @@ fn parseCliArgs(
             config.answer_url = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--answer-model")) {
             config.answer_model = try requireFlagValue(allocator, args, &i, arg, err_out);
-        } else if (std.mem.eql(u8, arg, "--expand-provider")) {
+        } else if (std.mem.eql(u8, arg, "--expand-provider") or std.mem.eql(u8, arg, "--expansion-provider")) {
             config.expand_provider = try requireFlagValue(allocator, args, &i, arg, err_out);
-        } else if (std.mem.eql(u8, arg, "--expand-url")) {
+        } else if (std.mem.eql(u8, arg, "--expand-url") or std.mem.eql(u8, arg, "--expansion-url")) {
             config.expand_url = try requireFlagValue(allocator, args, &i, arg, err_out);
-        } else if (std.mem.eql(u8, arg, "--expand-model")) {
+        } else if (std.mem.eql(u8, arg, "--expand-model") or std.mem.eql(u8, arg, "--expansion-model")) {
             config.expand_model = try requireFlagValue(allocator, args, &i, arg, err_out);
         } else if (std.mem.eql(u8, arg, "--entity-provider")) {
             config.entity_provider = try requireFlagValue(allocator, args, &i, arg, err_out);

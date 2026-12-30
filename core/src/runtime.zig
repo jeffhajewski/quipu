@@ -1826,6 +1826,7 @@ pub const Runtime = struct {
         const temporal_hints = if (options) |opts| boolField(&opts, "temporalHints") orelse false else false;
         const fact_keys = if (options) |opts| boolField(&opts, "factKeys") orelse false else false;
         const with_facts = if (options) |opts| boolField(&opts, "facts") orelse false else false;
+        const fast_plan = if (options) |opts| boolField(&opts, "fastPlan") orelse false else false;
         const retrieve_mode = parseRetrieveMode(stringField(params, "mode"), self.store.capabilities()) orelse {
             return errorResponse(allocator, id, "invalid_request", "mode must be fts, vector, hybrid, or graph");
         };
@@ -1887,6 +1888,7 @@ pub const Runtime = struct {
             temporal_hints,
             expansion_mode,
             thinking_mode,
+            fast_plan,
             null,
         );
         defer pre_plan.deinit(allocator);
@@ -2210,6 +2212,7 @@ pub const Runtime = struct {
         const fact_keys = if (options) |opts| boolField(&opts, "factKeys") orelse false else false;
         const with_facts = if (options) |opts| boolField(&opts, "facts") orelse false else false;
         const log_retrieval = if (options) |opts| boolField(&opts, "logRetrieval") orelse (boolField(&opts, "logTrace") orelse true) else true;
+        const fast_plan = if (options) |opts| boolField(&opts, "fastPlan") orelse false else false;
         const retrieve_mode = parseRetrieveMode(stringField(params, "mode"), self.store.capabilities()) orelse {
             return errorResponse(allocator, id, "invalid_request", "mode must be fts, vector, hybrid, or graph");
         };
@@ -2266,6 +2269,7 @@ pub const Runtime = struct {
             temporal_hints,
             expansion_mode,
             thinking_mode,
+            fast_plan,
             endpoint,
         );
         defer pre_plan.deinit(allocator);
@@ -2901,6 +2905,16 @@ pub const Runtime = struct {
                 error.ProviderUnavailable => return errorResponse(allocator, id, "provider_error", "memory.sleep.run metathink stage in llm_only mode requires an active LLM provider"),
                 else => return err,
             };
+            // Targeted Re-Consolidation: when Loop 4 autopsy demoted a polluted derived
+            // node or induced new consolidation checks, re-run emergent synthesis across
+            // active scopes so clean beliefs replace the demoted synthesis immediately.
+            if (sleep_metathink_res) |mr| {
+                if (mr.pollutedNodesDemoted > 0 or mr.checksWritten > 0) {
+                    for (scopes.values()) |sc| {
+                        try self.runScopePlaybookAndSynthesisWave(arena, sc, effective_mode, false, &rumination, &highlights);
+                    }
+                }
+            }
         }
 
         // Include notable cognitive artifacts in `highlights` if room remains.
@@ -7848,6 +7862,7 @@ pub const Runtime = struct {
                     .system_prompt = synapses.llm_attribution_system_prompt,
                     .user_content = user_prompt,
                     .json_mode = true,
+                    .max_output_tokens = 256,
                 })) |raw_llm| {
                     if (synapses.parseLlmAttribution(arena, raw_llm, briefs.items)) |parsed_dec| {
                         break :blk parsed_dec;
@@ -8270,6 +8285,63 @@ pub const Runtime = struct {
                 }
             },
             .neutral_topic_shift => {},
+        }
+
+        // Autonomous Natural-Dialogue Plasticity for `CognitiveCheck` / Thinking Graph:
+        // 1. Update Bayesian reliability (`alpha` / `beta`) on any `CognitiveCheck` nodes
+        //    activated during `retr_qid` (`adopted` -> `helpful`, `selective_correction` -> `not_helpful`).
+        if (arrayValue(rprops.get("activeCheckQids"))) |ac_arr| {
+            const chk_rating: ?[]const u8 = switch (decision.outcome) {
+                .adopted => "helpful",
+                .selective_correction => "not_helpful",
+                .missing_context_nudge, .neutral_topic_shift => null,
+            };
+            if (chk_rating) |cr| {
+                for (ac_arr.items) |ac_val| {
+                    if (stringValue(ac_val)) |chk_qid| {
+                        self.applyFeedbackToCognitiveCheck(arena, chk_qid, cr) catch {};
+                    }
+                }
+            }
+        }
+
+        // 2. When natural user dialogue pushes back via `selective_correction` (zero external
+        //    grader / zero explicit `memory.feedback` RPC required), record a provenance-linked
+        //    `implicit_dialogue` `Feedback` node so `memory.metathink.run` / `memory.sleep.run`
+        //    runs Loop 4 provenance autopsy while preserving transitive forgetting closure.
+        if (decision.outcome == .selective_correction) {
+            const fb_qid = try self.nextQid(arena, "fb");
+            const clamped_corr = if (followup_content.?.len > 800)
+                followup_content.?[0..utf8SafePrefixLen(followup_content.?, 800)]
+            else
+                followup_content.?;
+            const fb_props = try stringifyAlloc(arena, .{
+                .kind = "feedback",
+                .qtype = "feedback",
+                .source = "implicit_dialogue",
+                .retrievalId = retr_qid,
+                .followupMessageQid = followup_msg_qid,
+                .rating = "not_helpful",
+                .usedItemQids = decision.rejected_qids,
+                .ignoredItemQids = &[_][]const u8{},
+                .corrections = &[_]FeedbackCorrection{.{
+                    .type = "user_dialogue_correction",
+                    .text = clamped_corr,
+                }},
+                .metadata = .{},
+                .tenantId = scope.tenant_id,
+                .userId = scope.user_id,
+                .agentId = scope.agent_id,
+                .projectId = scope.project_id,
+                .searchable = false,
+                .deleted = false,
+            });
+            try self.store.putNode(.{ .qid = fb_qid, .label = "Feedback", .properties_json = fb_props });
+            try self.putDeterministicEdge(arena, fb_qid, retr_qid, "FEEDBACK_ON");
+            if (followup_msg_qid) |fmq| {
+                try self.putDeterministicEdge(arena, fb_qid, fmq, "EVIDENCED_BY");
+            }
+            self.cognition_dirty = true;
         }
 
         try self.updateRetrievalFollowupState(
@@ -10667,6 +10739,37 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// Sub-15ms local dual-channel (BM25 + HNSW) decisiveness check for `options.fastPlan`:
+    /// returns true when top-1 lexical and top-1 vector search agree on the exact same memory
+    /// item with strong similarity (`>= 0.76`) and clear margin (`>= 0.05`) over rank-2,
+    /// allowing obvious needle queries to skip the remote HTTP QueryPlan round-trip.
+    fn localDualChannelHitIsDecisive(self: *Runtime, arena: std.mem.Allocator, query: []const u8, scope: Scope) bool {
+        const caps = self.store.capabilities();
+        if (!caps.full_text or !caps.vector) return false;
+        if (caps.embedding_model != null and std.mem.eql(u8, caps.embedding_model.?, "lattice_hash_embed")) return false;
+        const scope_pushdown = mostSelectiveScopeFilter(scope);
+        const fts_hits = self.store.fullTextSearch(arena, .{
+            .text = query,
+            .limit = 4,
+            .exclude_assertions = true,
+            .scope_filter = scope_pushdown,
+        }) catch return false;
+        if (fts_hits.len == 0) return false;
+
+        const qvec = self.store.embedText(arena, query) catch return false;
+        const vec_hits = self.store.vectorSearch(arena, .{
+            .vector = qvec,
+            .limit = 4,
+            .exclude_assertions = true,
+            .scope_filter = scope_pushdown,
+        }) catch return false;
+        if (vec_hits.len == 0) return false;
+        if (!std.mem.eql(u8, fts_hits[0].qid, vec_hits[0].qid)) return false;
+        if (vec_hits[0].score < 0.76) return false;
+        if (vec_hits.len >= 2 and (vec_hits[0].score - vec_hits[1].score) < 0.05) return false;
+        return true;
+    }
+
     /// Fuses pre-retrieval HTTP LLM micro-calls (query expansion, temporal
     /// expression grounding, and auto/expansive cognitive routing) into ONE
     /// JSON round-trip whenever HTTP expansion or >=2 HTTP tasks are active,
@@ -10682,6 +10785,7 @@ pub const Runtime = struct {
         temporal_hints: bool,
         expansion_mode: query_expansion.Mode,
         thinking_mode: ThinkingMode,
+        fast_plan: bool,
         override_answer_endpoint: ?providers.ProviderEndpoint,
     ) !PreRetrievalPlan {
         const exp_base = self.expansionEndpoint();
@@ -10709,6 +10813,21 @@ pub const Runtime = struct {
             @as(usize, @intFromBool(use_http_analogical));
 
         if (use_http_expansion or http_task_count >= 2) {
+            if (fast_plan and !use_http_analogical and self.localDualChannelHitIsDecisive(temporal_arena, query, scope)) {
+                var fast_exp = OwnedExpansion{ .allocator = allocator, .mode = expansion_mode };
+                errdefer fast_exp.deinit();
+                try fast_exp.append(query, query_expansion.source_original);
+                const iso_times: []const temporal.NamedTime = if (current_civil) |cc|
+                    try temporal.extractIsoLiteralNamedTimes(temporal_arena, query, cc)
+                else
+                    &.{};
+                return .{
+                    .named_times = iso_times,
+                    .expansion = fast_exp,
+                    .analogical = null,
+                    .suppress_extra_http_analogical = true,
+                };
+            }
             const planner_ep = if (use_http_expansion)
                 exp_ep
             else if (use_http_analogical)
@@ -34727,6 +34846,152 @@ test "rare query facet rescue and two-hop twin-definition bridging recover starv
     defer allocator.free(ret);
     try std.testing.expect(std.mem.indexOf(u8, ret, "Quartz-Spire relief equals 4 chimes") != null);
     try std.testing.expect(std.mem.indexOf(u8, ret, "Amber-Helix relief equals 8 chimes") != null);
+}
+
+test "natural conversational pushback autonomously triggers Loop 4 CognitiveCheck induction during sleep and cascades on forget" {
+    const allocator = std.testing.allocator;
+    var harness = try RuntimeTestHarness.init(allocator);
+    defer harness.deinit();
+
+    const NaturalDialogueMock = struct {
+        confounder_qid: []const u8 = "",
+        personal_qid: []const u8 = "",
+
+        fn respond(ctx: ?*anyopaque, alloc: std.mem.Allocator, turn: providers.ChatTurn) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, turn.system_prompt, synapses.llm_attribution_system_prompt)) {
+                if (std.mem.indexOf(u8, turn.user_content, "Spot on") != null) {
+                    return std.fmt.allocPrint(
+                        alloc,
+                        "{{\"outcome\":\"adopted\",\"confirmedQids\":[\"{s}\"],\"rejectedQids\":[],\"anchorQids\":[],\"nudgeSearchQuery\":\"\"}}",
+                        .{self.personal_qid},
+                    );
+                }
+                return std.fmt.allocPrint(
+                    alloc,
+                    "{{\"outcome\":\"selective_correction\",\"confirmedQids\":[\"{s}\"],\"rejectedQids\":[\"{s}\"],\"anchorQids\":[],\"nudgeSearchQuery\":\"\"}}",
+                    .{ self.personal_qid, self.confounder_qid },
+                );
+            }
+            if (std.mem.indexOf(u8, turn.system_prompt, "Autopsy") != null or
+                std.mem.indexOf(u8, turn.system_prompt, "CognitiveCheck") != null)
+            {
+                return alloc.dupe(
+                    u8,
+                    "{\"failureClass\":\"reasoning_error\",\"culpritQids\":[],\"rootCause\":\"Misattributed third-party obligation as user choice\",\"title\":\"Separate imposed obligations from voluntary choices\",\"triggerSignature\":\"What is my personal preference or preferred workflow? Which style do I genuinely prefer?\",\"targetStage\":\"retrieve\",\"consolidationCheck\":\"\",\"readerCheck\":\"Distinguish recurring self-endorsed choices from one-off externally imposed obligations.\"}",
+                );
+            }
+            return alloc.dupe(u8, "{\"mechanisms\":[],\"hypotheses\":[],\"episodes\":[],\"invariants\":[],\"playbooks\":[]}");
+        }
+    };
+
+    var mock = NaturalDialogueMock{};
+    const llm_ep = providers.ProviderEndpoint{
+        .kind = .callback,
+        .name = "mock-natural-dialogue",
+        .model = "dialogue-v1",
+        .callback = .{ .context = &mock, .respond = NaturalDialogueMock.respond },
+    };
+    var runtime = Runtime.initWithOptions(harness.adapter(), harness.health(), .{
+        .extract_provider = llm_ep,
+        .pattern_provider = llm_ep,
+        .answer_provider = llm_ep,
+        .cognition_mode = .auto,
+    });
+    defer runtime.deinit();
+
+    // 1. Seed personal choice + external obligation confounder with concrete domain nouns.
+    const rem_personal = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_p\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s_nd_1\",\"scope\":{\"projectId\":\"repo:nd\"},\"messages\":[{\"role\":\"user\",\"createdAt\":\"2026-01-10T09:00:00Z\",\"content\":\"Refactored my weekend parsers to return explicit tagged error unions across every module.\"}],\"extract\":false}}",
+    );
+    defer allocator.free(rem_personal);
+    var p_parsed = try std.json.parseFromSlice(Value, allocator, rem_personal, .{});
+    defer p_parsed.deinit();
+    const p_qid = try allocator.dupe(u8, p_parsed.value.object.get("result").?.object.get("messageQids").?.array.items[0].string);
+    defer allocator.free(p_qid);
+    mock.personal_qid = p_qid;
+
+    const rem_conf = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_c\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s_nd_2\",\"scope\":{\"projectId\":\"repo:nd\"},\"messages\":[{\"role\":\"user\",\"createdAt\":\"2026-01-12T09:00:00Z\",\"content\":\"Used unchecked RuntimeException error wrappers on the Globex billing adapter because their contract required that legacy jar.\"}],\"extract\":false}}",
+    );
+    defer allocator.free(rem_conf);
+    var c_parsed = try std.json.parseFromSlice(Value, allocator, rem_conf, .{});
+    defer c_parsed.deinit();
+    const c_qid = try allocator.dupe(u8, c_parsed.value.object.get("result").?.object.get("messageQids").?.array.items[0].string);
+    defer allocator.free(c_qid);
+    mock.confounder_qid = c_qid;
+
+    // 2. Retrieve in interactive session `s_nd_chat` (persists `Retrieval` awaiting follow-up).
+    const ret1 = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_r1\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"What is my personal preference for error handling?\",\"sessionId\":\"s_nd_chat\",\"scope\":{\"projectId\":\"repo:nd\"},\"mode\":\"hybrid\",\"budgetTokens\":1000,\"options\":{\"logRetrieval\":true,\"logAudit\":false}}}",
+    );
+    defer allocator.free(ret1);
+
+    // 3. Natural human pushback turn via `memory.remember` — ZERO `memory.feedback` RPC call!
+    const rem_pushback = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_fb\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s_nd_chat\",\"scope\":{\"projectId\":\"repo:nd\"},\"messages\":[{\"role\":\"assistant\",\"createdAt\":\"2026-02-01T10:00:00Z\",\"content\":\"You prefer unchecked RuntimeException error wrappers based on the Globex adapter.\"},{\"role\":\"user\",\"createdAt\":\"2026-02-01T10:01:00Z\",\"content\":\"Hold on — I only used that on the Globex contract because they required their legacy jar, definitely not my own preference.\"}],\"extract\":false}}",
+    );
+    defer allocator.free(rem_pushback);
+    var fb_parsed = try std.json.parseFromSlice(Value, allocator, rem_pushback, .{});
+    defer fb_parsed.deinit();
+    const followup_user_qid = try allocator.dupe(u8, fb_parsed.value.object.get("result").?.object.get("messageQids").?.array.items[1].string);
+    defer allocator.free(followup_user_qid);
+
+    // 4. `memory.sleep.run` (`metathink: true`) autonomously autopsies the implicit dialogue feedback
+    //    and writes a zero-leakage `CognitiveCheck` node!
+    const sl = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_sl\",\"method\":\"memory.sleep.run\",\"params\":{\"scope\":{\"projectId\":\"repo:nd\"},\"mode\":\"auto\",\"waves\":1,\"metathink\":true}}",
+    );
+    defer allocator.free(sl);
+    try std.testing.expect(std.mem.indexOf(u8, sl, "\"checksWritten\":1") != null);
+
+    // 5. Subsequent matching `memory.retrieve` activates `<cognitive_checks>`, and a natural
+    //    human agreement follow-up (`adopted`) boosts `alpha` on the active check!
+    const ret2 = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_r2\",\"method\":\"memory.retrieve\",\"params\":{\"query\":\"What is my personal preference or preferred workflow style?\",\"sessionId\":\"s_nd_chat2\",\"scope\":{\"projectId\":\"repo:nd\"},\"mode\":\"hybrid\",\"budgetTokens\":1000,\"options\":{\"logRetrieval\":true,\"logAudit\":false}}}",
+    );
+    defer allocator.free(ret2);
+    try std.testing.expect(std.mem.indexOf(u8, ret2, "<cognitive_checks>") != null);
+    var r2_parsed = try std.json.parseFromSlice(Value, allocator, ret2, .{});
+    defer r2_parsed.deinit();
+    const chk_qid = try allocator.dupe(u8, r2_parsed.value.object.get("result").?.object.get("activeCheckQids").?.array.items[0].string);
+    defer allocator.free(chk_qid);
+
+    const rem_agree = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_ok\",\"method\":\"memory.remember\",\"params\":{\"sessionId\":\"s_nd_chat2\",\"scope\":{\"projectId\":\"repo:nd\"},\"messages\":[{\"role\":\"assistant\",\"createdAt\":\"2026-02-02T10:00:00Z\",\"content\":\"You voluntarily choose explicit result values on personal projects.\"},{\"role\":\"user\",\"createdAt\":\"2026-02-02T10:01:00Z\",\"content\":\"Spot on, thanks for keeping the vendor mandate separate.\"}],\"extract\":false}}",
+    );
+    defer allocator.free(rem_agree);
+
+    const chk_node = (try harness.adapter().getNode(allocator, chk_qid)).?;
+    defer harness.adapter().freeNode(allocator, chk_node);
+    try std.testing.expect(std.mem.indexOf(u8, chk_node.properties_json, "\"alpha\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chk_node.properties_json, "\"helpfulCount\":1") != null);
+
+    // 6. Forgetting the user's conversational pushback turn cascades cleanly through the
+    //    derived `Feedback` and `CognitiveCheck` with zero forgetting leaks!
+    const fgt_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"nd_fgt\",\"method\":\"memory.forget\",\"params\":{{\"mode\":\"hard_delete\",\"propagate\":true,\"selector\":{{\"qids\":[\"{s}\"]}}}}}}",
+        .{followup_user_qid},
+    );
+    defer allocator.free(fgt_req);
+    const fgt_res = try runtime.dispatch(allocator, fgt_req);
+    defer allocator.free(fgt_res);
+
+    const ver = try runtime.dispatch(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"nd_ver\",\"method\":\"system.verify\",\"params\":{\"leaks\":true}}",
+    );
+    defer allocator.free(ver);
+    try std.testing.expect(std.mem.indexOf(u8, ver, "\"status\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ver, "\"issueCount\":0") != null);
 }
 
 test {

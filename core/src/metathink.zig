@@ -2156,7 +2156,10 @@ fn runCognitiveCheckAutopsyLoop(
             }
         }
 
-        const target_stage = if (diagnosis.failure_class == .consolidation_pollution or
+        const explicit_both = std.ascii.eqlIgnoreCase(diagnosis.target_stage, "both");
+        const base_stage = if (explicit_both)
+            "both"
+        else if (diagnosis.failure_class == .consolidation_pollution or
             std.ascii.eqlIgnoreCase(diagnosis.target_stage, "consolidation"))
             "consolidation"
         else
@@ -2164,14 +2167,20 @@ fn runCognitiveCheckAutopsyLoop(
 
         const clean_title = sanitizeCheckField(arena, diagnosis.title, 96) orelse continue;
         const clean_sig = sanitizeCheckField(arena, diagnosis.trigger_signature, 240) orelse continue;
-        const clean_cons = if (std.mem.eql(u8, target_stage, "consolidation"))
+        const clean_cons = if (std.mem.eql(u8, base_stage, "consolidation") or std.mem.eql(u8, base_stage, "both"))
             (sanitizeCheckField(arena, if (diagnosis.consolidation_check.len > 0) diagnosis.consolidation_check else diagnosis.reader_check, 360) orelse continue)
         else
             (sanitizeCheckField(arena, diagnosis.consolidation_check, 360) orelse "");
-        const clean_reader = if (std.mem.eql(u8, target_stage, "retrieve"))
+        const clean_reader = if (std.mem.eql(u8, base_stage, "retrieve"))
             (sanitizeConstructiveReaderCheck(arena, if (diagnosis.reader_check.len > 0) diagnosis.reader_check else diagnosis.consolidation_check, 360) orelse continue)
+        else if (std.mem.eql(u8, base_stage, "both"))
+            (sanitizeConstructiveReaderCheck(arena, diagnosis.reader_check, 360) orelse "")
         else
             "";
+        const target_stage = if (std.mem.eql(u8, base_stage, "both") and clean_reader.len == 0)
+            "consolidation"
+        else
+            base_stage;
 
         // Enforce strict Zero-Instance-Leakage across every persisted check field!
         if (checkViolatesBannedTokens(clean_title, banned_tokens) != null or
@@ -2197,6 +2206,11 @@ fn runCognitiveCheckAutopsyLoop(
                 if (try nodeIsLive(arena, store, item.qid)) {
                     try appendUniqueStr(arena, &ev_qids, item.qid);
                 }
+            }
+        }
+        if (nonEmptyStr(jsonString(fb_obj.get("followupMessageQid")))) |fmq| {
+            if (try nodeIsLive(arena, store, fmq)) {
+                try appendUniqueStr(arena, &ev_qids, fmq);
             }
         }
         try appendUniqueStr(arena, &ev_qids, fb_qid);
