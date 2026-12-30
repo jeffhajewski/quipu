@@ -347,6 +347,18 @@ class Daemon:
 
 def daemon_env(home: Path) -> dict[str, str]:
     env = {key: os.environ[key] for key in DAEMON_ENV_PASSTHROUGH if key in os.environ}
+    # Share cached local GGUF embedding/reranker models into the isolated HOME
+    # so per-question daemons never re-download weights from HuggingFace.
+    host_model_cache = Path.home() / ".cache" / "latticedb"
+    if host_model_cache.exists():
+        isolated_cache = home / ".cache"
+        isolated_cache.mkdir(parents=True, exist_ok=True)
+        target = isolated_cache / "latticedb"
+        if not target.exists():
+            try:
+                target.symlink_to(host_model_cache, target_is_directory=True)
+            except OSError:
+                pass
     # HOME/cwd isolation avoids ~/.quipu/config.yaml, ./quipu.yaml and the shared default DB.
     env.update({"HOME": str(home), "OPENROUTER_API_KEY": PROXY_KEY_PLACEHOLDER})
     return env
@@ -364,10 +376,11 @@ def daemon_command(config: Mapping[str, Any], *, answer_url: str, embedding_url:
                     "--embedding-model", config["embeddingModel"]]
     if config.get("vectorDimensions"):
         command += ["--vector-dimensions", str(config["vectorDimensions"])]
-    if config.get("llmExtract") and extract_url is not None:
+    extract_cfg = config.get("llmExtract") or config.get("sleep")
+    if extract_cfg and extract_url is not None:
         command += ["--extract-provider", "openrouter", "--extract-url", extract_url,
-                    "--extract-model", config["llmExtract"]["model"]]
-        if config.get("consolidate"):
+                    "--extract-model", extract_cfg["model"]]
+        if config.get("consolidate") or config.get("sleep"):
             command += ["--consolidate", "on"]
     if config.get("rerankerUrl"):
         command += ["--reranker-url", config["rerankerUrl"]]
@@ -378,9 +391,12 @@ def daemon_command(config: Mapping[str, Any], *, answer_url: str, embedding_url:
 
 
 def reranker_health(url: str | None, timeout: float = 5.0) -> dict[str, Any] | None:
-    """``GET /health`` of a ``rerank_server`` (model, max length, device); None if absent."""
+    """``GET /health`` of a ``rerank_server`` (model, max length, device); synthetic descriptor for ``local``."""
     if not url:
         return None
+    if url.lower() == "local" or url.lower().startswith("local://"):
+        local_model = url[len("local://"):] if url.lower().startswith("local://") and len(url) > len("local://") else "jina-reranker-v1-tiny-en"
+        return {"model": local_model, "maxLength": 640, "device": "local-gguf"}
     parts = urllib.parse.urlsplit(url)
     health_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/health", "", ""))
     try:
@@ -540,6 +556,14 @@ def run_question(case: Mapping[str, Any], config: Mapping[str, Any], proxy: Any,
                     record["rows"] = failed_rows("patterns", record["patterns"]["error"])
                     return record
 
+            # Asynchronous consolidative reflection (--sleep): memory.sleep.run
+            if config.get("sleep"):
+                record["sleep"] = run_sleep(daemon, case["scope"], config, proxy, tag)
+                if "error" in record["sleep"]:
+                    record["status"] = "error"
+                    record["rows"] = failed_rows("sleep", record["sleep"]["error"])
+                    return record
+
             # Answer + judge per budget ---------------------------------------
             for budget in budgets:
                 params: dict[str, Any] = {
@@ -693,6 +717,50 @@ def run_summary_jobs(daemon: Daemon, config: Mapping[str, Any], proxy: Any, tag:
 def run_pattern_jobs(daemon: Daemon, config: Mapping[str, Any], proxy: Any, tag: str) -> dict[str, Any]:
     """Run every pending pattern job through ``memory.patterns.run``."""
     return run_jobs(daemon, "memory.patterns.run", config, proxy, tag)
+
+
+def run_sleep(daemon: Daemon, scope: Mapping[str, Any], config: Mapping[str, Any],
+              proxy: Any, tag: str) -> dict[str, Any]:
+    """Run consolidative offline rumination through ``memory.sleep.run``."""
+    settings = config["sleep"]
+    mark = proxy.state.mark()
+    started = time.perf_counter()
+    try:
+        result = dict(daemon.call("memory.sleep.run", {
+            "scope": scope, "owner": "sota-harness",
+            "mode": settings.get("mode", "auto"),
+            "waves": int(settings.get("waves", 2)),
+            "metathink": bool(settings.get("metathink", False)),
+        }, timeout=settings["timeout"]))
+    except DaemonError as exc:
+        return {"seconds": time.perf_counter() - started, "error": str(exc)[:1000],
+                "calls": summarize_calls(proxy.state.records_for(tag, mark))}
+    return {"seconds": time.perf_counter() - started,
+            "calls": summarize_calls(proxy.state.records_for(tag, mark)),
+            "result": result}
+
+
+def summarize_sleep(records: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    runs = [r["sleep"] for r in records if isinstance(r.get("sleep"), Mapping)]
+    if not runs:
+        return None
+    ok = [run for run in runs if "result" in run]
+    rumination: Counter[str] = Counter()
+    for run in ok:
+        rum = run["result"].get("rumination") or {}
+        if isinstance(rum, Mapping):
+            rumination.update({k: v for k, v in rum.items() if isinstance(v, int)})
+    return {
+        "questions": len(runs), "errors": sum("error" in run for run in runs),
+        "secondsMean": mean(run["seconds"] for run in ok) if ok else None,
+        "secondsP50": percentile((run["seconds"] for run in ok), .5) if ok else None,
+        "chatCalls": sum(run["calls"]["chatCalls"] for run in runs),
+        "embeddingCalls": sum(run["calls"]["embeddingCalls"] for run in runs),
+        "costUsd": sum(run["calls"]["costUsd"] for run in runs),
+        "nominalCostUsd": sum(run["calls"]["nominalCostUsd"] for run in runs),
+        "costUsdPerQuestion": sum(run["calls"]["nominalCostUsd"] for run in runs) / len(runs),
+        "rumination": dict(rumination),
+    }
 
 
 def summarize_patterns(records: Sequence[Mapping[str, Any]], key: str = "patterns") -> dict[str, Any] | None:
@@ -1009,8 +1077,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("note: --lattice without --db-dir uses a fresh temporary DB per question", file=sys.stderr)
     run_dir = args.artifacts / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
-    data = {item["question_id"]: item for item in json.loads(args.dataset.read_text())}
-    selection = load_selection(args.selection)
+    raw_items = json.loads(args.dataset.read_text())
+    data = {item["question_id"]: item for item in raw_items}
+    selection = [str(item["question_id"]) for item in raw_items] if args.all else load_selection(args.selection)
     if args.limit:
         selection = selection[:args.limit]
     if args.questions:
@@ -1037,6 +1106,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.consolidate:
         # Only present with --consolidate, for the same reason.
         config["consolidate"] = True
+    if args.sleep:
+        # Only present with --sleep, so default runs keep their config hash.
+        config["sleep"] = {"model": args.extract_model, "mode": args.sleep_mode,
+                           "waves": args.sleep_waves, "metathink": args.sleep_metathink,
+                           "timeout": args.extract_timeout}
     reranker = reranker_health(args.reranker_url)
     if args.reranker_url:
         if reranker is None:
@@ -1044,7 +1118,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                   "answers will carry rerank_failed if it is unreachable", file=sys.stderr)
         elif not args.reranker_model:
             config["rerankerModel"] = reranker.get("model")
-        elif reranker.get("model") != args.reranker_model:
+        elif reranker.get("device") != "local-gguf" and reranker.get("model") != args.reranker_model:
             print(f"--reranker-model {args.reranker_model!r} does not match the server's "
                   f"{reranker.get('model')!r}", file=sys.stderr)
             return 2
@@ -1058,8 +1132,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "rerankerModel": config["rerankerModel"] if args.reranker_url else None,
         "rerankerServer": ({k: reranker.get(k) for k in ("model", "maxLength", "device")} if reranker else None),
         "tokenizer": TOKENIZER, "budgets": args.budgets,
-        "selection": str(args.selection), "selectionSha256": sha256_file(args.selection),
-        "selectionSeed": json.loads(args.selection.read_text()).get("seed") if args.selection.suffix == ".json" else None,
+        "selection": "ALL" if args.all else str(args.selection),
+        "selectionSha256": sha256_file(args.dataset) if args.all else sha256_file(args.selection),
+        "selectionSeed": None if args.all else (json.loads(args.selection.read_text()).get("seed") if args.selection.suffix == ".json" else None),
         "questions": len(selection), "datasetSha256": sha256_file(args.dataset),
         "graderSha256": sha256_file(args.upstream),
         "judge": "official LongMemEval get_anscheck_prompt (upstream 9e0b455f), via longmemeval_study.official_judge",
@@ -1067,7 +1142,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
     # The reranker URL only locates the server; its model and max length decide the scores.
     config_hash = digest([identity["binarySha256"], identity["datasetSha256"], identity["graderSha256"],
-                          {k: ({**v, "timeout": None} if k == "llmExtract" else v) for k, v in config.items()
+                          {k: ({**v, "timeout": None} if k in ("llmExtract", "sleep") else v) for k, v in config.items()
                            if k not in ("dbDir", "rememberTimeout", "answerTimeout", "rerankerUrl")},
                           *([{"rerankerMaxLength": reranker.get("maxLength")}] if reranker else [])])
     identity["configHash"] = config_hash
@@ -1122,6 +1197,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "consolidation": summarize_consolidation(records),
         "summaries": summarize_patterns(records, "summaries"),
         "patterns": summarize_patterns(records),
+        "sleep": summarize_sleep(records),
         "spend": {"thisInvocationProxy": proxy_totals,
                   "judgeFreshUsdAllRows": judge_fresh, "judgeNominalUsdAllRows": judge_nominal,
                   "note": "proxy costUsd/judgeFresh are new spend; nominal includes cache hits' original cost"},
@@ -1351,6 +1427,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--daemon-binary", required=True)
     run.add_argument("--run-name", required=True)
     run.add_argument("--selection", type=Path, default=DEFAULT_SELECTION)
+    run.add_argument("--all", action="store_true",
+                     help="evaluate all questions in --dataset (full 500-question LongMemEval-S benchmark)")
     run.add_argument("--budgets", type=lambda value: [int(v) for v in value.split(",")], default=[1024, 4096])
     run.add_argument("--reader-model", default=READER_MODEL)
     run.add_argument("--workers", type=int, default=8)
@@ -1366,7 +1444,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--consolidate", action="store_true",
                      help="with --extract: also run the consolidation jobs (memory.consolidate.run); "
                           "pair with --answer-option facts=true")
-    run.add_argument("--extract-model", default=EXTRACT_MODEL, help="extraction model (with --extract)")
+    run.add_argument("--sleep", action="store_true",
+                     help="after ingest (and optional --extract), run consolidative reflection (memory.sleep.run)")
+    run.add_argument("--sleep-mode", default="auto", choices=["auto", "llm_only", "deterministic"],
+                     help="cognition mode passed to memory.sleep.run (with --sleep)")
+    run.add_argument("--sleep-waves", type=int, default=2, help="rumination waves for memory.sleep.run (1..5)")
+    run.add_argument("--sleep-metathink", action="store_true", help="enable metathink during memory.sleep.run")
+    run.add_argument("--extract-model", default=EXTRACT_MODEL, help="extraction/sleep model (with --extract or --sleep)")
     run.add_argument("--extract-concurrency", type=int, default=8, help="extract jobs whose calls run at once")
     run.add_argument("--extract-timeout", type=float, default=1800)
     run.add_argument("--needs", nargs="+", help="memory.answer needs (default: omitted)")

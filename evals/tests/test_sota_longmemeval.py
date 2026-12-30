@@ -198,6 +198,10 @@ class RerankerTests(unittest.TestCase):
         with RerankServer(service) as server:
             info = reranker_health(server.url)
         self.assertEqual((info["model"], info["maxLength"]), ("fake-model", 256))
+        local_info = reranker_health("local")
+        self.assertEqual((local_info["device"], local_info["maxLength"]), ("local-gguf", 640))
+        local_named = reranker_health("local://ms-marco-minilm")
+        self.assertEqual(local_named["model"], "ms-marco-minilm")
         self.assertIsNone(reranker_health(None))
 
 
@@ -294,6 +298,22 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(summary["jsonRetries"], 1)
         self.assertEqual((summary["recallMessages"], summary["recallAssertions"]), (4, 2))
         self.assertIsNone(summarize_extraction([{"questionId": "q"}]))
+
+    def test_sleep_wires_extract_endpoint_and_summarizes_rumination(self):
+        from quipu_evals.sota_longmemeval import run_sleep, summarize_sleep
+        command = daemon_command({**self.CONFIG, "sleep": {"model": "anthropic/claude-haiku-4.5", "waves": 2}},
+                                 answer_url="http://proxy/chat", embedding_url=None, db_path=None,
+                                 extract_url="http://proxy/q/x/v1/chat/completions")
+        self.assertIn("--extract-url", command)
+        self.assertIn("--consolidate", command)
+        daemon = self.Daemon({"rumination": {"contradictionsDetected": 2, "hypothesesIlluminated": 3}})
+        res = run_sleep(daemon, {"tenantId": "t1"}, {"sleep": {"mode": "auto", "waves": 2, "metathink": False, "timeout": 60}},
+                        self.Proxy([{"tag": "q1", "endpoint": "chat/completions", "status": 200, "costUsd": 0.02, "nominalCostUsd": 0.02}]),
+                        "q1")
+        self.assertEqual(daemon.calls[0][0], "memory.sleep.run")
+        summary = summarize_sleep([{"sleep": res}])
+        self.assertEqual(summary["rumination"]["contradictionsDetected"], 2)
+        self.assertEqual(summary["rumination"]["hypothesesIlluminated"], 3)
 
 
 if __name__ == "__main__":

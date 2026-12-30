@@ -36,9 +36,10 @@ import urllib.request
 from .locomo import _parse_locomo_datetime
 from .representation_experiment import digest, write_json
 from .sota_longmemeval import (
-    DEFAULT_ARTIFACTS, EMBED_MODEL, READER_MODEL, ROOT, TOKENIZER, Daemon, DaemonError, coverage, daemon_command,
-    daemon_env, fmt, git_identity, item_turns, linked_message_qids, mean, parse_answer_options, percentile,
-    reader_context, sha256_file, summarize_calls, summarize_rows, tokenizer_counter,
+    DEFAULT_ARTIFACTS, EMBED_MODEL, EXTRACT_MODEL, READER_MODEL, ROOT, TOKENIZER, Daemon, DaemonError, coverage,
+    daemon_command, daemon_env, fmt, git_identity, item_turns, linked_message_qids, mean, parse_answer_options,
+    percentile, reader_context, run_consolidation, run_extraction, run_pattern_jobs, run_sleep, run_summary_jobs,
+    sha256_file, summarize_calls, summarize_rows, summarize_sleep, tokenizer_counter,
 )
 
 # ---------------------------------------------------------------------------
@@ -481,7 +482,8 @@ def start_daemon(config: Mapping[str, Any], proxy: Any, tag: str, db_path: Path 
                  stderr_path: Path) -> tuple[Any, list[str]]:
     command = daemon_command(
         config, answer_url=proxy.url(tag, "chat/completions"),
-        embedding_url=proxy.url(tag, "embeddings") if config["embeddingViaProxy"] else None, db_path=db_path)
+        embedding_url=proxy.url(tag, "embeddings") if config["embeddingViaProxy"] else None,
+        db_path=db_path, extract_url=proxy.url(tag, "chat/completions"))
     redacted = [part.replace(proxy.base_url, "<proxy>") for part in command]
     return Daemon(command, env=daemon_env(home), cwd=home, stderr_path=stderr_path), redacted
 
@@ -590,8 +592,31 @@ def run_conversation(conversation: Mapping[str, Any], questions: Sequence[Mappin
                 fail_all(todo, "ingest", str(exc))
                 return summary
             summary["ingest"] = ingest
+            if config.get("llmExtract"):
+                summary["extraction"] = run_extraction(daemon, config, proxy, tag)
+                if "error" in summary["extraction"]:
+                    fail_all(todo, "extract", summary["extraction"]["error"])
+                    return summary
+                if config.get("consolidate"):
+                    summary["consolidation"] = run_consolidation(daemon, config, proxy, tag)
+                    if "error" in summary["consolidation"]:
+                        fail_all(todo, "consolidate", summary["consolidation"]["error"])
+                        return summary
+                summary["summaries"] = run_summary_jobs(daemon, config, proxy, tag)
+                if "error" in summary["summaries"]:
+                    fail_all(todo, "summaries", summary["summaries"]["error"])
+                    return summary
+                summary["patterns"] = run_pattern_jobs(daemon, config, proxy, tag)
+                if "error" in summary["patterns"]:
+                    fail_all(todo, "patterns", summary["patterns"]["error"])
+                    return summary
+            if config.get("sleep"):
+                summary["sleep"] = run_sleep(daemon, conversation["scope"], config, proxy, tag)
+                if "error" in summary["sleep"]:
+                    fail_all(todo, "sleep", summary["sleep"]["error"])
+                    return summary
             write_json(conversation_path, {"configHash": config_hash, "status": "ok", "sampleId": sample,
-                                           "ingest": ingest, "daemonCommand": command,
+                                           "ingest": ingest, "sleep": summary.get("sleep"), "daemonCommand": command,
                                            "qidToTurn": {qid: list(turn) for qid, turn in qid_to_turn.items()},
                                            "diaToTurn": conversation["diaToTurn"]})
             if db_path is None:
@@ -914,6 +939,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         "speakerMode": args.speaker_mode, "captions": not args.no_captions,
         "rememberTimeout": args.remember_timeout, "answerTimeout": args.answer_timeout,
     }
+    if args.extract:
+        config["llmExtract"] = {"model": args.extract_model, "concurrency": args.extract_concurrency,
+                                "timeout": args.extract_timeout}
+    if args.consolidate:
+        config["consolidate"] = True
+    if args.sleep:
+        config["sleep"] = {"model": args.extract_model, "mode": args.sleep_mode,
+                           "waves": args.sleep_waves, "metathink": args.sleep_metathink,
+                           "timeout": args.extract_timeout}
     parallel, replicas = plan_parallelism(args.workers, len(plan), args.answer_replicas, args.lattice)
     identity = {
         "runName": args.run_name, "startedAt": datetime.now(timezone.utc).isoformat(),
@@ -938,7 +972,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
     config_hash = digest([identity["binarySha256"], dataset_sha, audit_sha, ACCURACY_PROMPT_SHA256, ADVERSARIAL_GOLD,
                           QUESTION_DELAY.total_seconds(),
-                          {k: v for k, v in config.items()
+                          {k: ({**v, "timeout": None} if k in ("llmExtract", "sleep") else v)
+                           for k, v in config.items()
                            if k not in ("dbDir", "rememberTimeout", "answerTimeout", "rerankerUrl")}])
     identity["configHash"] = config_hash
     write_json(run_dir / "manifest.json", identity)
@@ -991,6 +1026,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "title": f"Quipu daemon on LoCoMo: {args.run_name}",
         "identity": identity, "elapsedSeconds": time.perf_counter() - started,
         **aggregate(rows, args.budgets), "ingest": summarize_ingest(conversations),
+        "sleep": summarize_sleep(conversations),
         "spend": {"thisInvocationProxy": proxy_totals, "judgeFreshUsdThisInvocationRows": judge_fresh,
                   "note": "proxy costUsd is new spend (reader, embeddings and judge all go through the proxy); "
                           "nominal includes cache hits' original cost"},
@@ -1040,6 +1076,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                      help="role: speaker name is the message role (default); prefix: role user, 'Name: ' content")
     run.add_argument("--no-captions", action="store_true", help="drop BLIP image captions")
     run.add_argument("--no-extract", action="store_true", help="remember with extract=false (default: daemon default true)")
+    run.add_argument("--extract", action="store_true",
+                     help="after ingest, run LLM fact extraction (memory.extract.run) through the proxy")
+    run.add_argument("--consolidate", action="store_true",
+                     help="with --extract: also run consolidation jobs (memory.consolidate.run)")
+    run.add_argument("--sleep", action="store_true",
+                     help="after ingest (and optional --extract), run consolidative reflection (memory.sleep.run)")
+    run.add_argument("--sleep-mode", default="auto", choices=["auto", "llm_only", "deterministic"],
+                     help="cognition mode passed to memory.sleep.run (with --sleep)")
+    run.add_argument("--sleep-waves", type=int, default=2, help="rumination waves for memory.sleep.run (1..5)")
+    run.add_argument("--sleep-metathink", action="store_true", help="enable metathink during memory.sleep.run")
+    run.add_argument("--extract-model", default=EXTRACT_MODEL, help="extraction/sleep model (with --extract or --sleep)")
+    run.add_argument("--extract-concurrency", type=int, default=8)
+    run.add_argument("--extract-timeout", type=float, default=1800)
     run.add_argument("--needs", nargs="+", help="memory.answer needs (default: omitted)")
     run.add_argument("--mode", choices=["fts", "vector", "hybrid", "graph"], help="memory.answer mode (default: omitted)")
     run.add_argument("--daemon-arg", action="append", help="extra daemon CLI argument (repeatable)")
