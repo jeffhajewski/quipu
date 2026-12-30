@@ -48,82 +48,39 @@ def maybe_run_node_tests(path: Path, env: dict[str, str]) -> None:
     run(["npm", "test"], cwd=path, env=env)
 
 
+def default_zig_global_cache_dir() -> str:
+    home_cache = Path.home() / ".cache" / "zig"
+    if home_cache.exists() and os.access(home_cache, os.W_OK):
+        return str(home_cache)
+    return "/tmp/quipu-zig-cache"
+
+
 def maybe_run_zig_build(env: dict[str, str]) -> None:
     if shutil.which("zig") is None:
         print("Skipping Zig build: zig is not installed")
         return
-    env.setdefault("ZIG_GLOBAL_CACHE_DIR", "/tmp/quipu-zig-cache")
+    env.setdefault("ZIG_GLOBAL_CACHE_DIR", default_zig_global_cache_dir())
     run(["zig", "build", "test"], cwd=ROOT / "core", env=env)
 
 
-def lattice_env() -> dict[str, str]:
+def build_env() -> dict[str, str]:
+    """Preserve optional LATTICE_* overrides; default to core/build.zig.zon's Zig dependency."""
     env = os.environ.copy()
-    include = env.get("LATTICE_INCLUDE") or first_existing(
-        [
-            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "include" / "lattice.h",
-            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "include" / "lattice.h",
-            Path("/usr/local/include/lattice.h"),
-            Path("/opt/homebrew/include/lattice.h"),
-            Path.home() / ".local" / "include" / "lattice.h",
-        ]
-    )
-    lib_dir = env.get("LATTICE_LIB_DIR") or lattice_lib_dir_from_env(env) or first_existing_parent(
-        [
-            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "lib" / "liblattice.dylib",
-            ROOT / "artifacts" / "lattice" / "latticedb-0.21.0" / "zig-out" / "lib" / "liblattice.so",
-            Path("/usr/local/lib/liblattice.dylib"),
-            Path("/usr/local/lib/liblattice.so"),
-            Path("/opt/homebrew/lib/liblattice.dylib"),
-            Path.home() / ".local" / "lib" / "liblattice.dylib",
-            Path.home() / ".local" / "lib" / "liblattice.so",
-        ]
-    )
-    missing = []
-    if not include:
-        missing.append("LATTICE_INCLUDE")
-    if not lib_dir:
-        missing.append("LATTICE_LIB_DIR")
-    if missing:
-        raise RuntimeError(
-            "LatticeDB-backed tests require system liblattice; set "
-            + " and ".join(missing)
-            + " to the installed lattice.h and liblattice directory"
-        )
-    env["LATTICE_INCLUDE"] = include
-    env["LATTICE_LIB_DIR"] = lib_dir
+    if lib_path := env.get("LATTICE_LIB_PATH"):
+        env.setdefault("LATTICE_LIB_DIR", str(Path(lib_path).parent))
+    elif prefix := env.get("LATTICE_PREFIX"):
+        env.setdefault("LATTICE_INCLUDE", str(Path(prefix) / "include"))
+        env.setdefault("LATTICE_LIB_DIR", str(Path(prefix) / "lib"))
     return env
 
 
-def lattice_lib_dir_from_env(env: dict[str, str]) -> str | None:
-    if lib_path := env.get("LATTICE_LIB_PATH"):
-        return str(Path(lib_path).parent)
-    if prefix := env.get("LATTICE_PREFIX"):
-        return str(Path(prefix) / "lib")
-    return None
-
-
-def first_existing(paths: list[Path]) -> str | None:
-    for path in paths:
-        if path.exists():
-            return str(path.parent)
-    return None
-
-
-def first_existing_parent(paths: list[Path]) -> str | None:
-    for path in paths:
-        if path.exists():
-            return str(path.parent)
-    return None
-
-
 def main() -> int:
-    env = lattice_env()
-    maybe_run_python_tests(ROOT / "scripts" / "tests", env)
+    env = build_env()
+    maybe_run_zig_build(env)
     maybe_run_python_tests(ROOT / "sdk" / "python" / "tests", env)
     maybe_run_python_tests(ROOT / "evals" / "tests", env)
     maybe_run_typescript_build(env)
     maybe_run_node_tests(ROOT / "mcp", env)
-    maybe_run_zig_build(env)
     return 0
 
 

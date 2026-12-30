@@ -1377,7 +1377,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         command.append(f"-Dlattice-include={args.lattice_include}")
     if args.lattice_lib:
         command.append(f"-Dlattice-lib={args.lattice_lib}")
-    env = {**os.environ, "ZIG_GLOBAL_CACHE_DIR": os.environ.get("ZIG_GLOBAL_CACHE_DIR", "/tmp/quipu-zig-cache")}
+    default_zig_cache = str(Path.home() / ".cache" / "zig") if (Path.home() / ".cache" / "zig").exists() else "/tmp/quipu-zig-cache"
+    env = {**os.environ, "ZIG_GLOBAL_CACHE_DIR": os.environ.get("ZIG_GLOBAL_CACHE_DIR", default_zig_cache)}
     subprocess.run(command, cwd=str(args.core_dir), check=True, env=env)
     binary = args.out / "bin" / "quipu"
     info = {"coreGit": git_identity(args.core_dir), "command": command, "lattice": args.lattice,

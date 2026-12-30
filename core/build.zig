@@ -3,19 +3,36 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const lattice_optimize = b.option(
+        std.builtin.OptimizeMode,
+        "lattice-optimize",
+        "Optimization mode for LatticeDB dependency (defaults to ReleaseFast so GGUF/HNSW kernels run at native speed)",
+    ) orelse if (optimize == .Debug) .ReleaseFast else optimize;
     const enable_lattice = b.option(bool, "enable-lattice", "Enable the LatticeDB-backed storage adapter") orelse true;
-    const lattice_include = b.option([]const u8, "lattice-include", "Directory containing lattice.h") orelse
+    const explicit_include = b.option([]const u8, "lattice-include", "Optional override directory containing lattice.h") orelse
         envPath(b, "LATTICE_INCLUDE") orelse
         envPrefixPath(b, "include") orelse
-        localArtifactPath(b, "../artifacts/lattice/latticedb-0.24.0/zig-out/include") orelse
-        localArtifactPath(b, "../artifacts/lattice/latticedb-0.21.0/zig-out/include") orelse
         "";
-    const lattice_lib = b.option([]const u8, "lattice-lib", "Directory containing liblattice") orelse
+    const explicit_lib = b.option([]const u8, "lattice-lib", "Optional override directory containing liblattice") orelse
         envLatticeLibPath(b) orelse
         envPrefixPath(b, "lib") orelse
-        localArtifactPath(b, "../artifacts/lattice/latticedb-0.24.0/zig-out/lib") orelse
-        localArtifactPath(b, "../artifacts/lattice/latticedb-0.21.0/zig-out/lib") orelse
         "";
+
+    var zig_lattice_lib: ?*std.Build.Step.Compile = null;
+    var zig_lattice_include: ?std.Build.LazyPath = null;
+    if (enable_lattice and explicit_include.len == 0 and explicit_lib.len == 0) {
+        if (b.lazyDependency("lattice", .{
+            .target = target,
+            .optimize = lattice_optimize,
+        })) |lattice_dep| {
+            zig_lattice_include = lattice_dep.path("include");
+            zig_lattice_lib = b.addLibrary(.{
+                .name = "lattice",
+                .root_module = lattice_dep.module("lattice"),
+                .linkage = .static,
+            });
+        }
+    }
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_lattice", enable_lattice);
@@ -31,13 +48,7 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_module,
     });
     if (enable_lattice) {
-        if (lattice_include.len != 0) exe_module.addIncludePath(.{ .cwd_relative = lattice_include });
-        if (lattice_lib.len != 0) {
-            exe_module.addLibraryPath(.{ .cwd_relative = lattice_lib });
-            exe_module.addRPath(.{ .cwd_relative = lattice_lib });
-        }
-        exe_module.linkSystemLibrary("lattice", .{ .use_pkg_config = .no });
-        exe_module.link_libc = true;
+        linkLattice(exe_module, zig_lattice_lib, zig_lattice_include, explicit_include, explicit_lib);
     }
 
     b.installArtifact(exe);
@@ -49,13 +60,7 @@ pub fn build(b: *std.Build) void {
     });
     test_module.addOptions("build_options", build_options);
     if (enable_lattice) {
-        if (lattice_include.len != 0) test_module.addIncludePath(.{ .cwd_relative = lattice_include });
-        if (lattice_lib.len != 0) {
-            test_module.addLibraryPath(.{ .cwd_relative = lattice_lib });
-            test_module.addRPath(.{ .cwd_relative = lattice_lib });
-        }
-        test_module.linkSystemLibrary("lattice", .{ .use_pkg_config = .no });
-        test_module.link_libc = true;
+        linkLattice(test_module, zig_lattice_lib, zig_lattice_include, explicit_include, explicit_lib);
     }
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this text") orelse &.{};
     const unit_tests = b.addTest(.{
@@ -66,6 +71,30 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run core unit tests");
     test_step.dependOn(&run_unit_tests.step);
+}
+
+fn linkLattice(
+    mod: *std.Build.Module,
+    zig_lattice_lib: ?*std.Build.Step.Compile,
+    zig_lattice_include: ?std.Build.LazyPath,
+    explicit_include: []const u8,
+    explicit_lib: []const u8,
+) void {
+    if (zig_lattice_lib) |lib| {
+        if (zig_lattice_include) |inc| {
+            mod.addIncludePath(inc);
+        }
+        mod.linkLibrary(lib);
+        mod.link_libc = true;
+        return;
+    }
+    if (explicit_include.len != 0) mod.addIncludePath(.{ .cwd_relative = explicit_include });
+    if (explicit_lib.len != 0) {
+        mod.addLibraryPath(.{ .cwd_relative = explicit_lib });
+        mod.addRPath(.{ .cwd_relative = explicit_lib });
+    }
+    mod.linkSystemLibrary("lattice", .{ .use_pkg_config = .no });
+    mod.link_libc = true;
 }
 
 fn envPath(b: *std.Build, name: []const u8) ?[]const u8 {
@@ -81,9 +110,4 @@ fn envLatticeLibPath(b: *std.Build) ?[]const u8 {
     if (envPath(b, "LATTICE_LIB_DIR")) |path| return path;
     if (envPath(b, "LATTICE_LIB_PATH")) |path| return std.fs.path.dirname(path) orelse path;
     return null;
-}
-
-fn localArtifactPath(b: *std.Build, rel_path: []const u8) ?[]const u8 {
-    b.build_root.handle.access(b.graph.io, rel_path, .{}) catch return null;
-    return b.build_root.handle.realPathFileAlloc(b.graph.io, rel_path, b.allocator) catch b.pathFromRoot(rel_path);
 }

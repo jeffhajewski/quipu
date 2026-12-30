@@ -1,0 +1,18 @@
+.{
+    .name = .quipu,
+    .version = "0.1.0",
+    .fingerprint = 0x162762262045dde5,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .lattice = .{
+            .url = "https://github.com/jeffhajewski/latticedb/archive/23f53e68a617f564f12aa66cff93d45f7575c60d.tar.gz",
+            .hash = "lattice-0.24.0-HogrVgnJZQBbneh6vi3EeLsaOHJKfLF3pNjUlIRNuLW4",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

@@ -27,7 +27,7 @@ case "$zig_ver" in
     ;;
 esac
 
-lattice_include_dir() {
+optional_lattice_include_dir() {
   if [ -n "${LATTICE_INCLUDE:-}" ] && [ -f "$LATTICE_INCLUDE/lattice.h" ]; then
     printf '%s\n' "$LATTICE_INCLUDE"
     return
@@ -36,17 +36,9 @@ lattice_include_dir() {
     printf '%s\n' "$LATTICE_PREFIX/include"
     return
   fi
-  for dir in /usr/local/include /opt/homebrew/include /usr/include "$HOME/.local/include"; do
-    if [ -f "$dir/lattice.h" ]; then
-      printf '%s\n' "$dir"
-      return
-    fi
-  done
-  printf 'quipu install: could not find system lattice.h; set LATTICE_INCLUDE or LATTICE_PREFIX\n' >&2
-  exit 1
 }
 
-lattice_lib_dir() {
+optional_lattice_lib_dir() {
   if [ -n "${LATTICE_LIB_DIR:-}" ] && ls "$LATTICE_LIB_DIR"/liblattice.* >/dev/null 2>&1; then
     printf '%s\n' "$LATTICE_LIB_DIR"
     return
@@ -59,21 +51,6 @@ lattice_lib_dir() {
     printf '%s\n' "$LATTICE_PREFIX/lib"
     return
   fi
-  for dir in \
-    /usr/local/lib \
-    /opt/homebrew/lib \
-    /usr/lib \
-    /usr/lib64 \
-    /usr/lib/x86_64-linux-gnu \
-    /usr/lib/aarch64-linux-gnu \
-    "$HOME/.local/lib"; do
-    if ls "$dir"/liblattice.* >/dev/null 2>&1; then
-      printf '%s\n' "$dir"
-      return
-    fi
-  done
-  printf 'quipu install: could not find system liblattice; set LATTICE_LIB_DIR, LATTICE_LIB_PATH, or LATTICE_PREFIX\n' >&2
-  exit 1
 }
 
 mkdir -p "$bin_dir"
@@ -92,13 +69,15 @@ git clone --depth 1 "$repo_url" "$work_dir/quipu" >/dev/null
 
 build_args=(zig build "-Doptimize=$optimize_mode")
 if [ "$with_lattice" != "0" ]; then
-  lattice_include="$(lattice_include_dir)"
-  lattice_lib="$(lattice_lib_dir)"
-  build_args+=(
-    -Denable-lattice=true
-    "-Dlattice-include=$lattice_include"
-    "-Dlattice-lib=$lattice_lib"
-  )
+  build_args+=(-Denable-lattice=true)
+  lattice_include="$(optional_lattice_include_dir)"
+  lattice_lib="$(optional_lattice_lib_dir)"
+  if [ -n "$lattice_include" ]; then
+    build_args+=("-Dlattice-include=$lattice_include")
+  fi
+  if [ -n "$lattice_lib" ]; then
+    build_args+=("-Dlattice-lib=$lattice_lib")
+  fi
 else
   build_args+=(-Denable-lattice=false)
 fi
@@ -106,7 +85,7 @@ fi
 printf 'Building quipu (%s)...\n' "$optimize_mode"
 (
   cd "$work_dir/quipu/core"
-  ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$prefix/zig-cache}" "${build_args[@]}"
+  ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${HOME}/.cache/zig}" "${build_args[@]}"
 )
 
 cp "$work_dir/quipu/core/zig-out/bin/quipu" "$bin_dir/quipu"

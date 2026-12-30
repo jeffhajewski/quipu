@@ -39,6 +39,10 @@ const min_term_len: usize = 2;
 const max_term_len: usize = 64;
 
 const default_page_size: u32 = 4096;
+/// Payloads at or above 256 bytes are stored as 16B `LATTICE_VALUE_SPAN` handles
+/// inside LatticeDB 0.25.0's content-addressed LZ4 `BLOBS` B+Tree; shorter values
+/// remain inline strings so tiny metadata records pay zero indirection.
+const span_inline_threshold: usize = 256;
 const default_vector_dimensions: u16 = 128;
 pub const default_local_vector_dimensions: u16 = 384;
 pub const default_local_embedding_model = "bge-small";
@@ -1218,7 +1222,7 @@ pub const LatticeAdapter = struct {
             break :blk @intCast(created);
         };
 
-        try setNodeString(tx, node_id, "propertiesJson", node.properties_json);
+        const props_span = try setNodeTextOrSpan(tx, node_id, "propertiesJson", node.properties_json);
         try writeIndexedProperties(self.allocator, tx, node_id, plan.indexed, existed);
         try writeTypedProperties(tx, node_id, plan.typed, existed);
         if (std.mem.eql(u8, node.label, "Entity")) {
@@ -1231,7 +1235,7 @@ pub const LatticeAdapter = struct {
             }
         }
         if (plan.text) |text| {
-            try setNodeString(tx, node_id, search_property, text);
+            try setNodeSearchTextOrSubspan(tx, node_id, text, node.properties_json, props_span);
             if (!was_searchable) try check(c.lattice_node_add_label(tx, node_id, search_label));
         } else if (was_searchable) {
             // Dropping the label removes the node from the index at commit;
@@ -1378,7 +1382,7 @@ pub const LatticeAdapter = struct {
         };
         const has_custom_props = !std.mem.eql(u8, edge.properties_json, "{}");
         if (!is_new or has_custom_props) {
-            try setEdgeString(tx, edge_id, "propertiesJson", edge.properties_json);
+            try setEdgeTextOrSpan(tx, edge_id, "propertiesJson", edge.properties_json);
         }
         if (!write_tx.standalone) {
             self.trackRuntimeId(edge.qid);
@@ -2364,6 +2368,26 @@ pub const LatticeAdapter = struct {
             };
         }
 
+        const SpanReadCtx = struct {
+            db: *c.lattice_database,
+            tx: ?*c.lattice_txn,
+            fn resolve(ctx_ptr: *anyopaque, alloc: std.mem.Allocator, blob_id: u64, offset: u32, length: u32) anyerror![]u8 {
+                const sctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                if (length == 0) return try alloc.dupe(u8, "");
+                const buf = try alloc.alloc(u8, length);
+                errdefer alloc.free(buf);
+                var bytes_read: usize = 0;
+                const sp: c.lattice_span = .{ .blob_id = blob_id, .offset = offset, .length = length };
+                if (sctx.tx) |tx_handle| {
+                    try check(c.lattice_span_read(null, tx_handle, sp, 0, length, buf.ptr, &bytes_read, null));
+                } else {
+                    try check(c.lattice_span_read(sctx.db, null, sp, 0, length, buf.ptr, &bytes_read, null));
+                }
+                if (bytes_read != length) return error.InvalidLatticeValue;
+                return buf;
+            }
+        };
+
         if (self.active_tx) |active_tx| {
             const cypher_z = try allocator.dupeZ(u8, trimmed_cypher);
             defer allocator.free(cypher_z);
@@ -2381,7 +2405,12 @@ pub const LatticeAdapter = struct {
             var data_ptr: [*c]const u8 = null;
             var data_len: usize = 0;
             try check(c.lattice_packed_result_data(packed_res.?, &data_ptr, &data_len));
-            return storage.decodeLpr1PackedResult(allocator, if (data_len == 0) &.{} else data_ptr[0..data_len]);
+            var span_ctx = SpanReadCtx{ .db = db, .tx = active_tx };
+            return storage.decodeLpr1PackedResultWithSpans(
+                allocator,
+                if (data_len == 0) &.{} else data_ptr[0..data_len],
+                .{ .context = &span_ctx, .resolve = SpanReadCtx.resolve },
+            );
         }
 
         var packed_res: ?*c.lattice_packed_result = null;
@@ -2399,7 +2428,12 @@ pub const LatticeAdapter = struct {
         var data_ptr: [*c]const u8 = null;
         var data_len: usize = 0;
         try check(c.lattice_packed_result_data(packed_res.?, &data_ptr, &data_len));
-        return storage.decodeLpr1PackedResult(allocator, if (data_len == 0) &.{} else data_ptr[0..data_len]);
+        var span_ctx = SpanReadCtx{ .db = db, .tx = null };
+        return storage.decodeLpr1PackedResultWithSpans(
+            allocator,
+            if (data_len == 0) &.{} else data_ptr[0..data_len],
+            .{ .context = &span_ctx, .resolve = SpanReadCtx.resolve },
+        );
     }
 
     fn queryCypherVtable(
@@ -4218,8 +4252,66 @@ fn setNodeString(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, value: []
     try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &property));
 }
 
+fn setNodeTextOrSpan(tx: *c.lattice_txn, node_id: u64, key: [*:0]const u8, value: []const u8) !?c.lattice_span {
+    if (value.len < span_inline_threshold) {
+        try setNodeString(tx, node_id, key, value);
+        return null;
+    }
+    var span: c.lattice_span = std.mem.zeroes(c.lattice_span);
+    try check(c.lattice_blob_put(tx, value.ptr, value.len, true, &span));
+    var property: c.lattice_value = std.mem.zeroes(c.lattice_value);
+    property.type = c.LATTICE_VALUE_SPAN;
+    property.data = .{ .span_val = span };
+    try check(c.lattice_node_set_property(tx, @intCast(node_id), key, &property));
+    return span;
+}
+
+fn setNodeSearchTextOrSubspan(
+    tx: *c.lattice_txn,
+    node_id: u64,
+    text: []const u8,
+    parent_json: []const u8,
+    parent_span: ?c.lattice_span,
+) !void {
+    if (text.len < span_inline_threshold) {
+        try setNodeString(tx, node_id, search_property, text);
+        return;
+    }
+    if (parent_span) |ps| {
+        if (std.mem.indexOf(u8, parent_json, text)) |sub_off| {
+            if (sub_off + text.len <= ps.length) {
+                var property: c.lattice_value = std.mem.zeroes(c.lattice_value);
+                property.type = c.LATTICE_VALUE_SPAN;
+                property.data = .{
+                    .span_val = .{
+                        .blob_id = ps.blob_id,
+                        .offset = ps.offset + @as(u32, @intCast(sub_off)),
+                        .length = @as(u32, @intCast(text.len)),
+                    },
+                };
+                try check(c.lattice_node_set_property(tx, @intCast(node_id), search_property, &property));
+                return;
+            }
+        }
+    }
+    _ = try setNodeTextOrSpan(tx, node_id, search_property, text);
+}
+
 fn setEdgeString(tx: *c.lattice_txn, edge_id: c.lattice_edge_id, key: [*:0]const u8, value: []const u8) !void {
     var property = stringValue(value);
+    try check(c.lattice_edge_set_property(tx, edge_id, key, &property));
+}
+
+fn setEdgeTextOrSpan(tx: *c.lattice_txn, edge_id: c.lattice_edge_id, key: [*:0]const u8, value: []const u8) !void {
+    if (value.len < span_inline_threshold) {
+        try setEdgeString(tx, edge_id, key, value);
+        return;
+    }
+    var span: c.lattice_span = std.mem.zeroes(c.lattice_span);
+    try check(c.lattice_blob_put(tx, value.ptr, value.len, true, &span));
+    var property: c.lattice_value = std.mem.zeroes(c.lattice_value);
+    property.type = c.LATTICE_VALUE_SPAN;
+    property.data = .{ .span_val = span };
     try check(c.lattice_edge_set_property(tx, edge_id, key, &property));
 }
 
@@ -4239,7 +4331,7 @@ fn readNodeString(allocator: std.mem.Allocator, tx: *c.lattice_txn, node_id: u64
     if (rc == c.LATTICE_ERROR_NOT_FOUND) return null;
     try check(rc);
     defer c.lattice_value_free(&value);
-    return try ownedString(allocator, value);
+    return try ownedStringOrSpan(allocator, tx, value);
 }
 
 fn readEdgeString(allocator: std.mem.Allocator, tx: *c.lattice_txn, edge_id: c.lattice_edge_id, key: [*:0]const u8) !?[]u8 {
@@ -4248,6 +4340,20 @@ fn readEdgeString(allocator: std.mem.Allocator, tx: *c.lattice_txn, edge_id: c.l
     if (rc == c.LATTICE_ERROR_NOT_FOUND) return null;
     try check(rc);
     defer c.lattice_value_free(&value);
+    return try ownedStringOrSpan(allocator, tx, value);
+}
+
+fn ownedStringOrSpan(allocator: std.mem.Allocator, tx: *c.lattice_txn, value: c.lattice_value) ![]u8 {
+    if (value.type == c.LATTICE_VALUE_SPAN) {
+        const sp = value.data.span_val;
+        if (sp.length == 0) return try allocator.dupe(u8, "");
+        const buf = try allocator.alloc(u8, sp.length);
+        errdefer allocator.free(buf);
+        var bytes_read: usize = 0;
+        try check(c.lattice_span_read(null, tx, sp, 0, sp.length, buf.ptr, &bytes_read, null));
+        if (bytes_read != sp.length) return error.InvalidLatticeValue;
+        return buf;
+    }
     return try ownedString(allocator, value);
 }
 
@@ -7126,4 +7232,84 @@ test "metathink Inquiry and searchCues index in LatticeDB FTS and VSQ8" {
     defer freeIssues(allocator, verify_issues);
     defer allocator.free(verify_issues);
     try std.testing.expectEqual(@as(usize, 0), verify_issues.len);
+}
+
+test "lattice adapter stores large propertiesJson and searchText as zero-copy subspans and deduplicated blobs" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("span-blobs-subspan.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    const long_body =
+        "Tool output trace alpha-bravo-7741: verified BLAKE3 content-addressed 32 KiB LZ4 chunking " ++
+        "across multi-session longitudinal episodic memory without evicting hot HNSW or B+Tree graph " ++
+        "pages from the constrained buffer pool during speculative fork() metathinking runs. " ++
+        "Repeated payload segment for threshold verification and subspan offset sharing check.";
+    const json_payload = "{\"role\":\"tool\",\"salience\":91,\"content\":\"" ++ long_body ++ "\"}";
+
+    try testPut(adapter, "q_tool_1", "Observation", json_payload);
+    try testPut(adapter, "q_tool_2", "Observation", json_payload);
+
+    // Inspect underlying LatticeDB property types directly: both `propertiesJson`
+    // and `searchText` (>= 256 B) are `LATTICE_VALUE_SPAN`, and `searchText` is a
+    // zero-copy `subspan` sharing `propertiesJson`'s `blob_id`!
+    {
+        const rtx = try state.beginRead();
+        defer state.rollbackQuiet(rtx);
+        const nid1 = state.qid_to_node.get("q_tool_1").?.node_id;
+        const nid2 = state.qid_to_node.get("q_tool_2").?.node_id;
+
+        var p1: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        try check(c.lattice_node_get_property(rtx, @intCast(nid1), "propertiesJson", &p1));
+        defer c.lattice_value_free(&p1);
+        try std.testing.expectEqual(@as(c_uint, c.LATTICE_VALUE_SPAN), p1.type);
+
+        var s1: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        try check(c.lattice_node_get_property(rtx, @intCast(nid1), search_property, &s1));
+        defer c.lattice_value_free(&s1);
+        try std.testing.expectEqual(@as(c_uint, c.LATTICE_VALUE_SPAN), s1.type);
+        try std.testing.expectEqual(p1.data.span_val.blob_id, s1.data.span_val.blob_id);
+        try std.testing.expect(s1.data.span_val.offset > p1.data.span_val.offset);
+        try std.testing.expectEqual(@as(u32, long_body.len), s1.data.span_val.length);
+
+        var p2: c.lattice_value = std.mem.zeroes(c.lattice_value);
+        try check(c.lattice_node_get_property(rtx, @intCast(nid2), "propertiesJson", &p2));
+        defer c.lattice_value_free(&p2);
+        try std.testing.expectEqual(p1.data.span_val.blob_id, p2.data.span_val.blob_id);
+    }
+
+    // Verify full-text search, transparent node read hydration, CoW fork(), and store verify()
+    const hits = try adapter.fullTextSearch(allocator, .{ .text = "alpha-bravo-7741 metathinking", .limit = 10 });
+    defer freeTestHits(hits);
+    try std.testing.expect(hitsContain(hits, "q_tool_1"));
+    try std.testing.expect(hitsContain(hits, "q_tool_2"));
+
+    const loaded = (try adapter.getNode(allocator, "q_tool_1")).?;
+    defer adapter.freeNode(allocator, loaded);
+    try std.testing.expectEqualStrings(json_payload, loaded.properties_json);
+
+    const branch = try adapter.forkAdapter(allocator);
+    defer branch.destroyForkAdapter(allocator);
+    const branch_loaded = (try branch.getNode(allocator, "q_tool_2")).?;
+    defer branch.freeNode(allocator, branch_loaded);
+    try std.testing.expectEqualStrings(json_payload, branch_loaded.properties_json);
+
+    const issues = try adapter.verify(allocator);
+    defer freeIssues(allocator, issues);
+    defer allocator.free(issues);
+    try std.testing.expectEqual(@as(usize, 0), issues.len);
+
+    // Verify LPR1 packed Cypher queries over LATTICE_VALUE_SPAN properties (`tag == 9`) materialize transparently.
+    var cypher_res = try adapter.queryCypher(
+        allocator,
+        "MATCH (n:Observation) WHERE n.qid = 'q_tool_1' RETURN n.propertiesJson, n.searchText",
+        &.{},
+    );
+    defer cypher_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), cypher_res.rows.len);
+    try std.testing.expectEqualStrings(json_payload, cypher_res.rows[0][0].string);
+    try std.testing.expectEqualStrings(long_body, cypher_res.rows[0][1].string);
 }

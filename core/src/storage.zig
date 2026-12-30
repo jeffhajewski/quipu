@@ -586,7 +586,20 @@ pub const CypherResult = struct {
 
 /// Decodes a LatticeDB LPR1 packed binary query result buffer into an owned
 /// `CypherResult`.
+pub const Lpr1SpanResolver = struct {
+    context: *anyopaque,
+    resolve: *const fn (context: *anyopaque, allocator: std.mem.Allocator, blob_id: u64, offset: u32, length: u32) anyerror![]u8,
+};
+
 pub fn decodeLpr1PackedResult(allocator: std.mem.Allocator, data: []const u8) !CypherResult {
+    return decodeLpr1PackedResultWithSpans(allocator, data, null);
+}
+
+pub fn decodeLpr1PackedResultWithSpans(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    span_resolver: ?Lpr1SpanResolver,
+) !CypherResult {
     if (data.len < 16) return error.InvalidPackedResult;
     const magic = std.mem.readInt(u32, data[0..4], .little);
     if (magic != lpr1_magic) return error.InvalidPackedResult;
@@ -630,7 +643,7 @@ pub fn decodeLpr1PackedResult(allocator: std.mem.Allocator, data: []const u8) !C
             if (row.len > 0) allocator.free(row);
         }
         while (cells_built < col_count) : (cells_built += 1) {
-            row[cells_built] = try decodeLpr1Value(allocator, data, &cursor, 0);
+            row[cells_built] = try decodeLpr1Value(allocator, data, &cursor, 0, span_resolver);
         }
         rows[rows_built] = row;
     }
@@ -647,6 +660,7 @@ fn decodeLpr1Value(
     data: []const u8,
     cursor: *usize,
     depth: usize,
+    span_resolver: ?Lpr1SpanResolver,
 ) !CypherValue {
     if (depth > 32 or cursor.* >= data.len) return error.InvalidPackedResult;
     const tag = data[cursor.*];
@@ -714,7 +728,7 @@ fn decodeLpr1Value(
                 allocator.free(items);
             }
             while (built < count) : (built += 1) {
-                items[built] = try decodeLpr1Value(allocator, data, cursor, depth + 1);
+                items[built] = try decodeLpr1Value(allocator, data, cursor, depth + 1, span_resolver);
             }
             return .{ .list = items };
         },
@@ -739,10 +753,23 @@ fn decodeLpr1Value(
                 const key = try allocator.dupe(u8, data[cursor.* .. cursor.* + klen]);
                 cursor.* += klen;
                 errdefer allocator.free(key);
-                const val = try decodeLpr1Value(allocator, data, cursor, depth + 1);
+                const val = try decodeLpr1Value(allocator, data, cursor, depth + 1, span_resolver);
                 entries[built] = .{ .key = key, .value = val };
             }
             return .{ .map = entries };
+        },
+        9 => {
+            if (cursor.* + 16 > data.len) return error.InvalidPackedResult;
+            const blob_id = std.mem.readInt(u64, data[cursor.*..][0..8], .little);
+            const offset = std.mem.readInt(u32, data[cursor.* + 8 ..][0..4], .little);
+            const length = std.mem.readInt(u32, data[cursor.* + 12 ..][0..4], .little);
+            cursor.* += 16;
+            if (length == 0) {
+                return .{ .string = try allocator.dupe(u8, "") };
+            }
+            const resolver = span_resolver orelse return error.InvalidPackedResult;
+            const text = try resolver.resolve(resolver.context, allocator, blob_id, offset, length);
+            return .{ .string = text };
         },
         else => return error.InvalidPackedResult,
     }
