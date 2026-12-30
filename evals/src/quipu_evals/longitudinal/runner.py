@@ -18,13 +18,17 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import statistics
+import sys
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
+
+from ..caching_proxy import CachingProxy, ProxyState, summarize_records
 
 from ..competitors import (
     COMPETITOR_IDS,
@@ -297,6 +301,8 @@ class _QuipuLongitudinalDaemon:
         enable_sleep: bool,
         offline_ci_mode: bool,
         skip_extract: bool,
+        proxy_chat_url: str | None = None,
+        proxy_embed_url: str | None = None,
     ) -> None:
         self.quipu_binary = quipu_binary
         self.db_path = db_path
@@ -314,6 +320,8 @@ class _QuipuLongitudinalDaemon:
         self.enable_sleep = enable_sleep
         self.offline_ci_mode = offline_ci_mode
         self.skip_extract = skip_extract
+        self.proxy_chat_url = proxy_chat_url
+        self.proxy_embed_url = proxy_embed_url
         self._client: CoreStdioClient | None = None
         self.qid_to_session: dict[str, str] = {}
         self.session_to_qids: dict[str, list[str]] = defaultdict(list)
@@ -335,6 +343,8 @@ class _QuipuLongitudinalDaemon:
                     self.embedding_model,
                 ]
             )
+            if self.proxy_embed_url:
+                args.extend(["--embedding-url", self.proxy_embed_url])
 
         if self.reranker == "local" and not self.offline_ci_mode:
             args.extend(["--reranker-url", "local"])
@@ -368,18 +378,30 @@ class _QuipuLongitudinalDaemon:
                     self.llm_model,
                     "--llm-max-tokens",
                     "1200",
+                    *(["--llm-url", self.proxy_chat_url] if self.proxy_chat_url else []),
                     "--extract-provider",
                     "none" if self.skip_extract else self.provider,
                     *([] if self.skip_extract else ["--extract-model", self.llm_model]),
+                    *(
+                        ["--extract-url", self.proxy_chat_url]
+                        if (self.proxy_chat_url and not self.skip_extract)
+                        else []
+                    ),
                     "--expand-provider",
                     self.provider,
                     "--expand-model",
                     eff_expand,
+                    *(["--expand-url", self.proxy_chat_url] if self.proxy_chat_url else []),
                     "--pattern-provider",
                     self.provider if (self.enable_sleep or not self.skip_extract) else "none",
                     *(
                         ["--pattern-model", self.llm_model]
                         if (self.enable_sleep or not self.skip_extract)
+                        else []
+                    ),
+                    *(
+                        ["--pattern-url", self.proxy_chat_url]
+                        if (self.proxy_chat_url and (self.enable_sleep or not self.skip_extract))
                         else []
                     ),
                     "--entity-provider",
@@ -393,7 +415,11 @@ class _QuipuLongitudinalDaemon:
                 ]
             )
 
-        client = CoreStdioClient(binary=self.quipu_binary, extra_args=tuple(args))
+        daemon_env: dict[str, str] | None = None
+        if self.proxy_chat_url or self.proxy_embed_url:
+            daemon_env = dict(os.environ)
+            daemon_env["OPENROUTER_API_KEY"] = "sk-quipu-eval-proxy-injects-real-key"
+        client = CoreStdioClient(binary=self.quipu_binary, extra_args=tuple(args), env=daemon_env)
         client.__enter__()
         self._client = client
 
@@ -454,7 +480,7 @@ class _QuipuLongitudinalDaemon:
             self.rpc("memory.patterns.run", {"owner": "longitudinal-eval"})
 
         if self.enable_sleep:
-            self.run_sleep(waves=2, metathink=False)
+            self.run_sleep(waves=1, metathink=False)
 
     def run_sleep(self, *, waves: int = 2, metathink: bool = False) -> dict[str, Any]:
         mode = "deterministic" if self.offline_ci_mode else "auto"
@@ -744,7 +770,20 @@ def _run_single_arm_permutation(
     skip_extract: bool,
     faculties_filter: set[str] | None,
     max_probes_per_epoch: int | None,
+    proxy: CachingProxy | None = None,
+    persist_summary_dir: Path | None = None,
 ) -> dict[str, Any]:
+    if persist_summary_dir is not None:
+        cached_summary = persist_summary_dir / f"{arm_id}_perm{perm_idx}.summary.json"
+        if cached_summary.is_file():
+            try:
+                loaded = json.loads(cached_summary.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("armId") == arm_id:
+                    print(f"[longitudinal] reused completed checkpoint for {arm_id} (perm={perm_idx})", file=sys.stderr, flush=True)
+                    return loaded
+            except (OSError, ValueError):
+                pass
+    arm_t0 = time.perf_counter()
     rng = random.Random(perm_seed)
     scope = {"tenantId": "quipubench-longitudinal", "projectId": f"{arm_id.lower()}-p{perm_idx}"}
 
@@ -778,6 +817,13 @@ def _run_single_arm_permutation(
     try:
         if is_quipu:
             db_path = work_dir / f"{arm_id}_perm{perm_idx}.lattice"
+            tag = f"{arm_id}.p{perm_idx}"
+            p_chat = proxy.url(tag, "chat/completions") if proxy is not None else None
+            p_emb = (
+                proxy.url(tag, "embeddings")
+                if (proxy is not None and resolve_effective_embedding_provider(embedding_provider, offline_ci_mode=offline_ci_mode) == "openrouter")
+                else None
+            )
             daemon = _QuipuLongitudinalDaemon(
                 quipu_binary=quipu_binary,
                 db_path=db_path,
@@ -792,6 +838,8 @@ def _run_single_arm_permutation(
                 enable_sleep=enable_sleep,
                 offline_ci_mode=offline_ci_mode,
                 skip_extract=skip_extract,
+                proxy_chat_url=p_chat,
+                proxy_embed_url=p_emb,
             )
             daemon.start()
         elif arm_id == ARM_FLAT_HYBRID_RAG:
@@ -933,7 +981,7 @@ def _run_single_arm_permutation(
                         )
 
                 if daemon is not None and arm_id == ARM_QUIPU_GRAPH_METATHINK:
-                    sl_res = daemon.run_sleep(waves=2, metathink=True)
+                    sl_res = daemon.run_sleep(waves=1, metathink=True)
                     sleep_events.append({"epoch": epoch, "sleepResult": sl_res})
 
             # 4. Execute scheduled mid-stream `ForgetDirective` GDPR/NDA erasures equally across all arms!
@@ -958,11 +1006,21 @@ def _run_single_arm_permutation(
                         "result": f_res,
                     }
                 )
+            if not offline_ci_mode:
+                ep_evals = [e for e in evaluations if e.epoch == epoch]
+                ep_score = (100.0 * sum(e.composite_score for e in ep_evals) / len(ep_evals)) if ep_evals else 0.0
+                spent_note = f" proxy_spent=${proxy.state.spent_usd:.4f}" if proxy is not None else ""
+                print(
+                    f"[longitudinal] {arm_id} (p{perm_idx}) E{epoch}/5 complete: "
+                    f"epoch_score={ep_score:.1f} elapsed={time.perf_counter() - arm_t0:.1f}s{spent_note}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     finally:
         if daemon is not None:
             daemon.close()
 
-    return _summarize_arm_run(
+    summary = _summarize_arm_run(
         arm_id=arm_id,
         perm_idx=perm_idx,
         evaluations=evaluations,
@@ -972,6 +1030,13 @@ def _run_single_arm_permutation(
         forget_events=forget_events,
         scratchpad_snapshot=scratchpad.snapshot() if scratchpad is not None else None,
     )
+    if persist_summary_dir is not None:
+        persist_summary_dir.mkdir(parents=True, exist_ok=True)
+        tmp_p = persist_summary_dir / f"{arm_id}_perm{perm_idx}.summary.json.tmp"
+        out_p = persist_summary_dir / f"{arm_id}_perm{perm_idx}.summary.json"
+        tmp_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        tmp_p.replace(out_p)
+    return summary
 
 
 def _percentile(vals: Sequence[float], q: float) -> float:
@@ -1163,77 +1228,100 @@ def run_longitudinal_benchmark(
     with tempfile.TemporaryDirectory(prefix="quipu-longitudinal-") as tmp_root:
         work_dir = Path(db_dir) if db_dir is not None else Path(tmp_root)
         work_dir.mkdir(parents=True, exist_ok=True)
+        persist_summary_dir = (work_dir / "checkpoints") if db_dir is not None else None
 
-        jobs: list[tuple[str, int, int]] = [
-            (arm_id, p_idx, seed + p_idx * 997)
-            for arm_id in selected_arms
-            for p_idx in range(n_perms)
-        ]
+        proxy_cm: CachingProxy | None = None
+        proxy_state: ProxyState | None = None
+        if not offline_ci_mode and provider.lower() == "openrouter":
+            proxy_cache_dir = (
+                (cache_root / "longitudinal_proxy")
+                if cache_root is not None
+                else (Path(tmp_root) / "run_local_proxy_cache")
+            )
+            proxy_state = ProxyState(proxy_cache_dir, work_dir / "proxy.jsonl", timeout=180.0)
+            proxy_cm = CachingProxy(proxy_state)
+            proxy_cm.__enter__()
 
-        raw_runs: list[dict[str, Any]] = []
-        max_workers = max(1, min(concurrency, len(jobs)))
-        if max_workers == 1:
-            for arm_id, p_idx, p_seed in jobs:
-                raw_runs.append(
-                    _run_single_arm_permutation(
-                        arm_id=arm_id,
-                        corpus=corpus,
-                        perm_idx=p_idx,
-                        perm_seed=p_seed,
-                        budget_tokens=budget_tokens,
-                        feedback_mode=feedback_mode,
-                        fast_plan=fast_plan,
-                        reader_prompt_mode=reader_prompt,
-                        quipu_binary=binary,
-                        work_dir=work_dir,
-                        provider=provider,
-                        answer_model=answer_model,
-                        expand_model=expand_model,
-                        embedding_provider=embedding_provider,
-                        embedding_model=embedding_model,
-                        reranker=reranker,
-                        reranker_model=reranker_model,
-                        reader_llm=reader_llm,
-                        judge_llm=judge_llm,
-                        offline_ci_mode=offline_ci_mode,
-                        skip_extract=skip_extract,
-                        faculties_filter=fac_filter,
-                        max_probes_per_epoch=max_probes_per_epoch,
+        try:
+            jobs: list[tuple[str, int, int]] = [
+                (arm_id, p_idx, seed + p_idx * 997)
+                for arm_id in selected_arms
+                for p_idx in range(n_perms)
+            ]
+
+            raw_runs: list[dict[str, Any]] = []
+            max_workers = max(1, min(concurrency, len(jobs)))
+            if max_workers == 1:
+                for arm_id, p_idx, p_seed in jobs:
+                    raw_runs.append(
+                        _run_single_arm_permutation(
+                            arm_id=arm_id,
+                            corpus=corpus,
+                            perm_idx=p_idx,
+                            perm_seed=p_seed,
+                            budget_tokens=budget_tokens,
+                            feedback_mode=feedback_mode,
+                            fast_plan=fast_plan,
+                            reader_prompt_mode=reader_prompt,
+                            quipu_binary=binary,
+                            work_dir=work_dir,
+                            provider=provider,
+                            answer_model=answer_model,
+                            expand_model=expand_model,
+                            embedding_provider=embedding_provider,
+                            embedding_model=embedding_model,
+                            reranker=reranker,
+                            reranker_model=reranker_model,
+                            reader_llm=reader_llm,
+                            judge_llm=judge_llm,
+                            offline_ci_mode=offline_ci_mode,
+                            skip_extract=skip_extract,
+                            faculties_filter=fac_filter,
+                            max_probes_per_epoch=max_probes_per_epoch,
+                            proxy=proxy_cm,
+                            persist_summary_dir=persist_summary_dir,
+                        )
                     )
-                )
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                fut_map = {
-                    pool.submit(
-                        _run_single_arm_permutation,
-                        arm_id=arm_id,
-                        corpus=corpus,
-                        perm_idx=p_idx,
-                        perm_seed=p_seed,
-                        budget_tokens=budget_tokens,
-                        feedback_mode=feedback_mode,
-                        fast_plan=fast_plan,
-                        reader_prompt_mode=reader_prompt,
-                        quipu_binary=binary,
-                        work_dir=work_dir,
-                        provider=provider,
-                        answer_model=answer_model,
-                        expand_model=expand_model,
-                        embedding_provider=embedding_provider,
-                        embedding_model=embedding_model,
-                        reranker=reranker,
-                        reranker_model=reranker_model,
-                        reader_llm=reader_llm,
-                        judge_llm=judge_llm,
-                        offline_ci_mode=offline_ci_mode,
-                        skip_extract=skip_extract,
-                        faculties_filter=fac_filter,
-                        max_probes_per_epoch=max_probes_per_epoch,
-                    ): (arm_id, p_idx)
-                    for arm_id, p_idx, p_seed in jobs
-                }
-                for fut in as_completed(fut_map):
-                    raw_runs.append(fut.result())
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    fut_map = {
+                        pool.submit(
+                            _run_single_arm_permutation,
+                            arm_id=arm_id,
+                            corpus=corpus,
+                            perm_idx=p_idx,
+                            perm_seed=p_seed,
+                            budget_tokens=budget_tokens,
+                            feedback_mode=feedback_mode,
+                            fast_plan=fast_plan,
+                            reader_prompt_mode=reader_prompt,
+                            quipu_binary=binary,
+                            work_dir=work_dir,
+                            provider=provider,
+                            answer_model=answer_model,
+                            expand_model=expand_model,
+                            embedding_provider=embedding_provider,
+                            embedding_model=embedding_model,
+                            reranker=reranker,
+                            reranker_model=reranker_model,
+                            reader_llm=reader_llm,
+                            judge_llm=judge_llm,
+                            offline_ci_mode=offline_ci_mode,
+                            skip_extract=skip_extract,
+                            faculties_filter=fac_filter,
+                            max_probes_per_epoch=max_probes_per_epoch,
+                            proxy=proxy_cm,
+                            persist_summary_dir=persist_summary_dir,
+                        ): (arm_id, p_idx)
+                        for arm_id, p_idx, p_seed in jobs
+                    }
+                    for fut in as_completed(fut_map):
+                        raw_runs.append(fut.result())
+        finally:
+            if proxy_cm is not None:
+                proxy_cm.__exit__(None, None, None)
+
+        proxy_spend = summarize_records(proxy_state.records) if proxy_state is not None else None
 
     # Aggregate across permutations in arm order
     arm_summaries: dict[str, dict[str, Any]] = {}
@@ -1283,6 +1371,7 @@ def run_longitudinal_benchmark(
         "totalProbes": len(corpus.probes),
         "approxCorpusTokens": corpus.approx_total_tokens,
         "elapsedSeconds": round(time.perf_counter() - started, 2),
+        "proxySpend": proxy_spend,
         "arms": arm_summaries,
     }
 

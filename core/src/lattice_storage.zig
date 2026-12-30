@@ -3049,7 +3049,7 @@ pub const LatticeAdapter = struct {
         }
         var response_body: std.Io.Writer.Allocating = .init(allocator);
         defer response_body.deinit();
-        const result = self.http_client.?.fetch(.{
+        const result = providers.safeHttpFetch(&self.http_client.?, .{
             .location = .{ .url = self.embedding_url },
             .method = .POST,
             .payload = request_body,

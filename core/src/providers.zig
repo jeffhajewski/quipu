@@ -1450,6 +1450,74 @@ fn validateRerankResults(allocator: std.mem.Allocator, results: []const RerankRe
     }
 }
 
+/// Drop-in replacement for `std.http.Client.fetch` that avoids Zig 0.16.0's
+/// `response.bodyErr().?` null-unwrap panic when a TLS stream drops mid-body
+/// or is canceled by a deadline race (`chatCompletionWithDeadline`).
+pub fn safeHttpFetch(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+    const uri = switch (options.location) {
+        .url => |u| try std.Uri.parse(u),
+        .uri => |u| u,
+    };
+    const method: std.http.Method = options.method orelse
+        if (options.payload != null) .POST else .GET;
+    const redirect_behavior: std.http.Client.Request.RedirectBehavior = options.redirect_behavior orelse
+        if (options.payload == null) @enumFromInt(3) else .unhandled;
+
+    var req = try client.request(method, uri, .{
+        .redirect_behavior = redirect_behavior,
+        .headers = options.headers,
+        .extra_headers = options.extra_headers,
+        .privileged_headers = options.privileged_headers,
+        .keep_alive = options.keep_alive,
+    });
+    defer req.deinit();
+
+    if (options.payload) |payload| {
+        req.transfer_encoding = .{ .content_length = payload.len };
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(payload);
+        try body.end();
+        if (req.connection) |conn| {
+            try conn.flush();
+        }
+    } else {
+        try req.sendBodiless();
+    }
+
+    const redirect_buffer: []u8 = if (redirect_behavior == .unhandled) &.{} else options.redirect_buffer orelse
+        try client.allocator.alloc(u8, 8 * 1024);
+    defer if (options.redirect_buffer == null and redirect_buffer.len > 0) client.allocator.free(redirect_buffer);
+
+    var response = try req.receiveHead(redirect_buffer);
+
+    const response_writer = options.response_writer orelse {
+        const reader = response.reader(&.{});
+        _ = reader.discardRemaining() catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ProviderRequestFailed,
+        };
+        return .{ .status = response.head.status };
+    };
+
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => options.decompress_buffer orelse try client.allocator.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => options.decompress_buffer orelse try client.allocator.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (options.decompress_buffer == null and decompress_buffer.len > 0) client.allocator.free(decompress_buffer);
+
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+    _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr() orelse error.ProviderRequestFailed,
+        else => |e| return e,
+    };
+
+    return .{ .status = response.head.status };
+}
+
 /// POSTs a JSON body and returns the response body of a 2xx reply. Sends
 /// `Authorization: Bearer <key>` when a key is set.
 fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, api_key: ?[]const u8, body: []const u8) anyerror![]u8 {
@@ -1459,7 +1527,7 @@ fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, api_key: 
     defer client.deinit();
     var response_body: std.Io.Writer.Allocating = .init(allocator);
     defer response_body.deinit();
-    const result = try client.fetch(.{
+    const result = try safeHttpFetch(&client, .{
         .location = .{ .url = url },
         .method = .POST,
         .payload = body,
@@ -1814,7 +1882,7 @@ fn chatCompletion(
     defer client.deinit();
     var response_body: std.Io.Writer.Allocating = .init(allocator);
     defer response_body.deinit();
-    const result = try client.fetch(.{
+    const result = try safeHttpFetch(&client, .{
         .location = .{ .url = url },
         .method = .POST,
         .payload = request_body,
