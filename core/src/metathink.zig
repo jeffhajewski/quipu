@@ -368,8 +368,9 @@ fn runRetrievalAutopsyLoop(
         }
 
         // 2. Excitatory `SYNAPSE` hindsight bridge targets from `itemQids` / `candidateQids`
-        //    pointing to memories that were missed on a confirmed follow-up nudge/correction.
-        if (is_nudge or is_corr) {
+        //    pointing to memories that were missed on a confirmed `missing_context_nudge`
+        //    (never on `selective_correction`, where uncited neighbors are confounders).
+        if (is_nudge) {
             var anchors = std.ArrayList([]const u8).empty;
             for (item_qids) |iq| try appendUniqueStr(arena, &anchors, iq);
             for (cand_qids) |cq| {
@@ -386,11 +387,9 @@ fn runRetrievalAutopsyLoop(
                 for (syn_edges) |se| {
                     if (missed_targets.items.len >= 4) break;
                     const st = synapses.parseSynapseState(arena, se.properties_json);
-                    if (st.alpha <= 1.65 or st.alpha <= st.beta) continue;
-                    const was_shown = sliceContainsStr(item_qids, se.to_qid);
+                    if (st.excitatory_count == 0 or st.alpha <= 1.65 or st.alpha <= st.beta) continue;
                     const was_cited = sliceContainsStr(cited_qids, se.to_qid);
                     if (was_cited) continue;
-                    if (was_shown and !is_nudge) continue;
                     if (try isEligibleCueTarget(arena, store, se.to_qid, followup_msg_qid)) {
                         try appendUniqueStr(arena, &missed_targets, try arena.dupe(u8, se.to_qid));
                     }
@@ -398,9 +397,9 @@ fn runRetrievalAutopsyLoop(
             }
         }
 
-        // 3. Hindsight nudge message or `no_memory_items`: locate under-recalled scoped memories
-        //    matching the nudge delta or structural/entity neighborhood.
-        if ((is_nudge or has_no_items_warn) and missed_targets.items.len == 0) {
+        // 3. Empty-recall `no_memory_items` or zero-item hindsight nudge: locate under-recalled
+        //    scoped memories matching the nudge delta without spraying cues on populated retrievals.
+        if ((has_no_items_warn or (is_nudge and item_qids.len == 0)) and missed_targets.items.len == 0) {
             const found = try findScopedMissedTargets(
                 arena,
                 store,
@@ -853,6 +852,14 @@ fn runAbstractionHygieneLoop(
             if (std.mem.eql(u8, jsonString(obj.get("metathinkAudit")) orelse "", "scope_qualified")) {
                 continue;
             }
+            // Multi-episode Sleep syntheses (`emergent_insight` / `synthesisMethod != null`)
+            // intentionally integrate 2..5 disjoint sessions and are audited upstream by
+            // Loop 4 (`pollutedNodesDemoted`), not single-turn quote extraction checks.
+            if (std.mem.eql(u8, jsonString(obj.get("qtype")) orelse "", "emergent_insight") or
+                jsonString(obj.get("synthesisMethod")) != null)
+            {
+                continue;
+            }
 
             const claim_text = std.mem.trim(u8, jsonString(obj.get("text")) orelse "", " \t\r\n");
             if (claim_text.len == 0) continue;
@@ -938,6 +945,8 @@ fn resolveRawMessageEvidence(
     }
 
     var primary: ?ResolvedEvidence = null;
+    var joined_quotes = std.ArrayList(u8).empty;
+    var quote_count: usize = 0;
     var saw_any_message = false;
     var saw_user_speaker = false;
 
@@ -978,6 +987,11 @@ fn resolveRawMessageEvidence(
         if (!isNonUserSystemRole(role)) {
             saw_user_speaker = true;
         }
+        if (quote_count < 4) {
+            if (joined_quotes.items.len > 0) try joined_quotes.appendSlice(arena, " | ");
+            try joined_quotes.appendSlice(arena, quote);
+            quote_count += 1;
+        }
         if (primary == null) {
             primary = .{
                 .qid = try arena.dupe(u8, ev_node.qid),
@@ -989,6 +1003,9 @@ fn resolveRawMessageEvidence(
     }
 
     if (primary) |*p| {
+        if (quote_count > 1) {
+            p.quote = try joined_quotes.toOwnedSlice(arena);
+        }
         p.all_non_user = saw_any_message and !saw_user_speaker;
         return p.*;
     }
@@ -2099,6 +2116,7 @@ fn runCognitiveCheckAutopsyLoop(
 
         const banned_tokens = try extractEpisodeSpecificBannedTokens(
             arena,
+            store,
             query,
             answer_text,
             feedback_summary,
@@ -2173,11 +2191,11 @@ fn runCognitiveCheckAutopsyLoop(
             (sanitizeCheckField(arena, diagnosis.consolidation_check, 360) orelse "");
         const clean_reader = if (std.mem.eql(u8, base_stage, "retrieve"))
             (sanitizeConstructiveReaderCheck(arena, if (diagnosis.reader_check.len > 0) diagnosis.reader_check else diagnosis.consolidation_check, 360) orelse continue)
-        else if (std.mem.eql(u8, base_stage, "both"))
-            (sanitizeConstructiveReaderCheck(arena, diagnosis.reader_check, 360) orelse "")
         else
-            "";
-        const target_stage = if (std.mem.eql(u8, base_stage, "both") and clean_reader.len == 0)
+            (sanitizeConstructiveReaderCheck(arena, diagnosis.reader_check, 360) orelse "");
+        const target_stage = if (clean_cons.len > 0 and clean_reader.len > 0)
+            "both"
+        else if (std.mem.eql(u8, base_stage, "both") and clean_reader.len == 0)
             "consolidation"
         else
             base_stage;
@@ -2218,6 +2236,7 @@ fn runCognitiveCheckAutopsyLoop(
         const primary_ev_qid = ev_qids.items[0];
 
         // Vector-Cosine (`score >= 0.84` / `cosine >= 0.81`) + Jaccard (`>= 0.50`) Merge:
+        const active_check_qids = try parseStringArray(arena, robj.get("activeCheckQids"));
         if (try findMatchingCognitiveCheck(
             arena,
             store,
@@ -2227,7 +2246,18 @@ fn runCognitiveCheckAutopsyLoop(
             clean_sig,
             if (std.mem.eql(u8, target_stage, "consolidation")) clean_cons else clean_reader,
         )) |existing_chk_qid| {
-            if (try reinforceExistingCognitiveCheck(arena, store, existing_chk_qid, ev_qids.items)) {
+            const was_active_on_failure = sliceContainsStr(active_check_qids, existing_chk_qid);
+            if (try reinforceExistingCognitiveCheck(
+                arena,
+                store,
+                existing_chk_qid,
+                ev_qids.items,
+                was_active_on_failure,
+                target_stage,
+                clean_title,
+                clean_cons,
+                clean_reader,
+            )) {
                 result.checksUpdated += 1;
                 try appendUniqueStr(arena, &touched_checks, existing_chk_qid);
                 try markFeedbackAutopsyProcessed(arena, store, fb_qid, "merged_cognitive_check", existing_chk_qid);
@@ -2798,6 +2828,11 @@ fn reinforceExistingCognitiveCheck(
     store: storage.Adapter,
     chk_qid: []const u8,
     new_ev_qids: []const []const u8,
+    was_active_on_failure: bool,
+    new_target_stage: []const u8,
+    new_title: []const u8,
+    new_consolidation_check: []const u8,
+    new_reader_check: []const u8,
 ) !bool {
     const node = (try store.getNode(arena, chk_qid)) orelse return false;
     const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch return false;
@@ -2807,8 +2842,23 @@ fn reinforceExistingCognitiveCheck(
     };
     if (jsonBool(obj.get("deleted")) == true) return false;
 
-    const prev_alpha = jsonFloat(obj.get("alpha")) orelse 2.0;
-    try obj.put(arena, "alpha", .{ .float = prev_alpha + 0.5 });
+    if (!was_active_on_failure) {
+        // Independent failure when this check had not yet fired confirms its necessity.
+        const prev_alpha = jsonFloat(obj.get("alpha")) orelse 2.0;
+        try obj.put(arena, "alpha", .{ .float = prev_alpha + 0.5 });
+    } else {
+        // The check WAS active during this failed retrieval: never reward `alpha` (so
+        // posterior inhibition `alpha / (alpha + beta) < 0.55` remains honest), and refine
+        // its verification lens in-place with the newly diagnosed zero-leakage check.
+        if (new_title.len > 0) try obj.put(arena, "title", .{ .string = new_title });
+        if (new_target_stage.len > 0) try obj.put(arena, "targetStage", .{ .string = new_target_stage });
+        if (new_consolidation_check.len > 0) {
+            try obj.put(arena, "consolidationCheck", .{ .string = new_consolidation_check });
+        }
+        if (new_reader_check.len > 0) {
+            try obj.put(arena, "readerCheck", .{ .string = new_reader_check });
+        }
+    }
 
     var merged_ev = std.ArrayList([]const u8).empty;
     for (try parseStringArray(arena, obj.get("evidenceQids"))) |eq| {
@@ -2907,45 +2957,117 @@ fn sanitizeConstructiveReaderCheck(arena: std.mem.Allocator, raw: []const u8, ma
 
 pub fn extractEpisodeSpecificBannedTokens(
     arena: std.mem.Allocator,
+    store: storage.Adapter,
     query: []const u8,
     answer_text: ?[]const u8,
     feedback_summary: ?[]const u8,
     items: []const ExpandedRetrievedItem,
 ) ![][]const u8 {
-    const q_toks = try cognition.contentTokenSet(arena, query);
+    var lower_prose_words = std.ArrayList([]const u8).empty;
+    try collectLowercaseProseTokens(arena, query, &lower_prose_words);
+    if (answer_text) |at| try collectLowercaseProseTokens(arena, at, &lower_prose_words);
+    if (feedback_summary) |fs| try collectLowercaseProseTokens(arena, fs, &lower_prose_words);
+    for (items) |it| {
+        try collectLowercaseProseTokens(arena, it.text, &lower_prose_words);
+        for (it.raw_quotes) |rq| {
+            try collectLowercaseProseTokens(arena, rq.quote, &lower_prose_words);
+        }
+    }
+
     var banned = std.ArrayList([]const u8).empty;
 
-    // 1. Collect mid-sentence capitalized proper nouns from query, answer, feedback, and raw quotes.
-    try collectProperNounsAndNumericTokens(arena, query, &banned);
-    if (answer_text) |at| try collectProperNounsAndNumericTokens(arena, at, &banned);
-    if (feedback_summary) |fs| try collectProperNounsAndNumericTokens(arena, fs, &banned);
+    // 1. Collect true mid-sentence proper nouns, camelCase/snake_case code identifiers,
+    //    and numeric/QID tokens from the query, user feedback, and raw evidence quotes
+    //    (excluding Title-Cased markdown headings from LLM `answer_text` or derived summaries).
+    try collectProperNounsAndCodeSymbols(arena, query, lower_prose_words.items, &banned);
+    if (feedback_summary) |fs| try collectProperNounsAndCodeSymbols(arena, fs, lower_prose_words.items, &banned);
 
-    // 2. Collect concrete episode-specific tokens (`len >= 6`, not in `query`, not in generic epistemic vocabulary)
-    //    from expanded raw quotes and retrieved item texts.
     for (items) |it| {
-        try collectProperNounsAndNumericTokens(arena, it.text, &banned);
+        try collectLinkedEntityNames(arena, store, it.qid, lower_prose_words.items, &banned);
         for (it.raw_quotes) |rq| {
-            try collectProperNounsAndNumericTokens(arena, rq.quote, &banned);
-            try collectConcreteQuoteTokens(arena, rq.quote, q_toks, &banned);
+            try collectProperNounsAndCodeSymbols(arena, rq.quote, lower_prose_words.items, &banned);
+            try collectLinkedEntityNames(arena, store, rq.qid, lower_prose_words.items, &banned);
         }
         if (!it.is_derived) {
-            try collectConcreteQuoteTokens(arena, it.text, q_toks, &banned);
+            try collectProperNounsAndCodeSymbols(arena, it.text, lower_prose_words.items, &banned);
         }
     }
     return banned.toOwnedSlice(arena);
 }
 
-fn collectProperNounsAndNumericTokens(
+fn collectLowercaseProseTokens(
     arena: std.mem.Allocator,
     text: []const u8,
+    out: *std.ArrayList([]const u8),
+) !void {
+    var tok_it = std.mem.tokenizeAny(u8, text, " \t\r\n,.;:!?\"'`()[]{}<>/\\|*#");
+    while (tok_it.next()) |raw_tok| {
+        const trimmed = std.mem.trim(u8, raw_tok, "-_");
+        if (trimmed.len < 3) continue;
+        if (!std.ascii.isLower(trimmed[0])) continue;
+        if (hasInternalUppercaseOrUnderscore(trimmed)) continue;
+        var has_digit = false;
+        for (trimmed) |ch| {
+            if (std.ascii.isDigit(ch)) {
+                has_digit = true;
+                break;
+            }
+        }
+        if (has_digit) continue;
+        const lower = try asciiLowerCopy(arena, trimmed);
+        try appendUniqueStrCaseInsensitive(arena, out, lower);
+    }
+}
+
+fn hasInternalUppercaseOrUnderscore(tok: []const u8) bool {
+    var saw_lower = false;
+    for (tok, 0..) |ch, idx| {
+        if (ch == '_' and idx > 0 and idx + 1 < tok.len) return true;
+        if (std.ascii.isLower(ch)) {
+            saw_lower = true;
+        } else if (std.ascii.isUpper(ch) and (saw_lower or idx > 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn collectLinkedEntityNames(
+    arena: std.mem.Allocator,
+    store: storage.Adapter,
+    source_qid: []const u8,
+    lower_prose_words: []const []const u8,
     banned: *std.ArrayList([]const u8),
 ) !void {
-    var at_sentence_start = true;
+    for ([_][]const u8{ "MENTIONS", "ABOUT", "SUBJECT", "OBJECT" }) |etype| {
+        const edges = store.findEdges(arena, .{ .from_qid = source_qid, .edge_type = etype, .limit = 16 }) catch continue;
+        for (edges) |e| {
+            const enode = (store.getNode(arena, e.to_qid) catch null) orelse continue;
+            if (!std.mem.eql(u8, enode.label, "Entity")) continue;
+            const parsed = std.json.parseFromSliceLeaky(Value, arena, enode.properties_json, .{}) catch continue;
+            const obj = jsonObject(parsed) orelse continue;
+            const cname = nonEmptyStr(jsonString(obj.get("canonicalName"))) orelse
+                nonEmptyStr(jsonString(obj.get("name"))) orelse continue;
+            try collectProperNounsAndCodeSymbols(arena, cname, lower_prose_words, banned);
+        }
+    }
+}
+
+fn collectProperNounsAndCodeSymbols(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    lower_prose_words: []const []const u8,
+    banned: *std.ArrayList([]const u8),
+) !void {
+    var at_clause_start = true;
     var i: usize = 0;
     while (i < text.len) {
         const b = text[i];
-        if (b == '.' or b == '!' or b == '?' or b == '\n' or b == ':') {
-            at_sentence_start = true;
+        if (b == '.' or b == '!' or b == '?' or b == '\n' or b == ':' or b == ';' or
+            b == '"' or b == '\'' or b == '`' or b == '(' or b == '[' or b == '{' or
+            b == '#' or b == '*')
+        {
+            at_clause_start = true;
             i += 1;
             continue;
         }
@@ -2959,46 +3081,30 @@ fn collectProperNounsAndNumericTokens(
             if (std.ascii.isDigit(text[i])) has_digit = true;
         }
         const raw_tok = std.mem.trim(u8, text[start..i], "_-");
-        const was_sentence_start = at_sentence_start;
-        at_sentence_start = false;
+        const was_clause_start = at_clause_start;
+        at_clause_start = false;
         if (raw_tok.len < 2) continue;
 
         const lower = try asciiLowerCopy(arena, raw_tok);
-        if (std.mem.startsWith(u8, lower, "q_")) {
+        if (std.mem.startsWith(u8, lower, "q_") or std.mem.startsWith(u8, lower, "ses_")) {
             try appendUniqueStrCaseInsensitive(arena, banned, lower);
             continue;
         }
-        if (has_digit) {
+        if (has_digit or hasInternalUppercaseOrUnderscore(raw_tok)) {
             try appendUniqueStrCaseInsensitive(arena, banned, lower);
             continue;
         }
-        if (!was_sentence_start and raw_tok.len >= 3 and std.ascii.isUpper(raw_tok[0])) {
-            if (!isGenericEpistemicWord(lower)) {
+        if (!was_clause_start and raw_tok.len >= 3 and std.ascii.isUpper(raw_tok[0])) {
+            var appears_lowercase = false;
+            for (lower_prose_words) |lw| {
+                if (std.ascii.eqlIgnoreCase(lw, lower)) {
+                    appears_lowercase = true;
+                    break;
+                }
+            }
+            if (!appears_lowercase) {
                 try appendUniqueStrCaseInsensitive(arena, banned, lower);
             }
-        }
-    }
-}
-
-fn collectConcreteQuoteTokens(
-    arena: std.mem.Allocator,
-    quote: []const u8,
-    query_toks: []const []const u8,
-    banned: *std.ArrayList([]const u8),
-) !void {
-    var tok_it = std.mem.tokenizeAny(u8, quote, " \t\r\n,.;:!?\"'`()[]{}<>/\\|");
-    while (tok_it.next()) |raw_tok| {
-        const trimmed = std.mem.trim(u8, raw_tok, "-_");
-        if (trimmed.len < 6) continue;
-        const lower = try asciiLowerCopy(arena, trimmed);
-        var norm_buf: [65]u8 = undefined;
-        const norm = storage.normalizeSearchTerm(lower, &norm_buf);
-        if (norm.len < 5) continue;
-        if (sliceContainsStr(query_toks, norm) or sliceContainsStr(query_toks, lower)) continue;
-        if (isGenericEpistemicWord(lower) or isGenericEpistemicWord(norm)) continue;
-        try appendUniqueStrCaseInsensitive(arena, banned, lower);
-        if (!std.mem.eql(u8, norm, lower)) {
-            try appendUniqueStrCaseInsensitive(arena, banned, try arena.dupe(u8, norm));
         }
     }
 }
@@ -3011,11 +3117,12 @@ fn checkViolatesBannedTokens(text: []const u8, banned_tokens: []const []const u8
         for (trimmed) |ch| {
             if (std.ascii.isDigit(ch)) return trimmed;
         }
+        if (hasInternalUppercaseOrUnderscore(trimmed)) return trimmed;
         var lower_buf: [65]u8 = undefined;
         if (trimmed.len <= 64) {
             for (trimmed, 0..) |c, idx| lower_buf[idx] = std.ascii.toLower(c);
             const lower = lower_buf[0..trimmed.len];
-            if (std.mem.startsWith(u8, lower, "q_")) return trimmed;
+            if (std.mem.startsWith(u8, lower, "q_") or std.mem.startsWith(u8, lower, "ses_")) return trimmed;
             var norm_buf: [65]u8 = undefined;
             const norm = storage.normalizeSearchTerm(lower, &norm_buf);
             for (banned_tokens) |bt| {
@@ -3051,100 +3158,6 @@ fn asciiLowerCopy(arena: std.mem.Allocator, s: []const u8) ![]u8 {
     const out = try arena.alloc(u8, s.len);
     for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
     return out;
-}
-
-fn isGenericEpistemicWord(word: []const u8) bool {
-    const allowed = [_][]const u8{
-        "abstract",       "abstraction",    "action",         "active",         "actual",
-        "across",         "affirm",         "against",        "agent",          "align",
-        "alignment",      "ambiguous",      "anchor",         "answer",         "applicable",
-        "apply",          "assertion",      "assistant",      "associated",     "assume",
-        "assumption",     "attribute",      "attributed",     "attribution",    "audit",
-        "avoid",          "background",     "behavior",       "behavioral",     "before",
-        "between",        "boundary",       "bridge",         "candidate",      "causal",
-        "cause",          "chain",          "change",         "changed",        "check",
-        "choice",         "choose",         "chosen",         "chronological",  "chronology",
-        "cite",           "cited",          "claim",          "clarify",        "clause",
-        "clue",           "cluster",        "cognitive",      "combine",        "combined",
-        "combining",      "common",         "compare",        "compatible",     "compose",
-        "composition",    "conclusion",     "condition",      "conditional",    "confirm",
-        "confirmed",      "conflict",       "conflicting",    "conflate",       "connect",
-        "connection",     "consolidate",    "consolidated",   "consolidation",  "consistent",
-        "constraint",     "constrained",    "context",        "contextual",     "contradict",
-        "contradiction",  "contrast",       "control",        "corroborate",    "counter",
-        "criteria",       "current",        "date",           "dated",          "decision",
-        "default",        "derived",        "describe",       "description",    "detect",
-        "determine",      "determining",    "different",      "direct",         "directly",
-        "direction",      "directional",    "disposition",    "distinct",       "distinction",
-        "distinguish",    "domain",         "drift",          "earlier",        "earliest",
-        "effect",         "emerging",       "endorse",        "endorsed",       "endorsement",
-        "entity",         "environment",    "episode",        "episodic",       "epistemic",
-        "establish",      "evaluate",       "event",          "evidence",       "evolution",
-        "evolve",         "exact",          "example",        "exception",      "exclude",
-        "explicit",       "explicitly",     "external",       "externally",     "extract",
-        "extracted",      "extraction",     "fact",           "factual",        "factor",
-        "failure",        "favorite",       "feature",        "feedback",       "filter",
-        "first",          "follow",         "former",         "frame",          "frequent",
-        "future",         "general",        "generalization", "generalize",     "genuine",
-        "global",         "govern",         "governing",      "grounded",       "group",
-        "guide",          "habit",          "historical",     "history",        "hypothetical",
-        "hypothesis",     "identify",       "ignore",         "implicit",       "implicitly",
-        "imposed",        "incident",       "include",        "independent",    "indicate",
-        "indirect",       "induce",         "infer",          "inference",      "inferred",
-        "inferring",      "initial",        "inquiry",        "insight",        "instance",
-        "instead",        "intent",         "interaction",    "internal",       "interpret",
-        "interpretation", "invariant",      "involve",        "isolated",       "item",
-        "judgment",       "latest",         "latter",         "learned",        "level",
-        "link",           "linked",         "local",          "longitudinal",   "match",
-        "matching",       "meaning",        "mechanism",      "memory",         "mention",
-        "mentioned",      "message",        "method",         "mixed",          "modify",
-        "multi",          "multiple",       "narrow",         "narrowly",       "negate",
-        "negated",        "negation",       "newest",         "node",           "normal",
-        "note",           "obligation",     "observation",    "observe",        "observed",
-        "occasion",       "occur",          "occurrence",     "older",          "oldest",
-        "only",           "open",           "option",         "order",          "ordering",
-        "origin",         "other",          "outcome",        "over",           "override",
-        "pair",           "partial",        "partition",      "party",          "past",
-        "pattern",        "permanent",      "person",         "personal",       "phase",
-        "phrase",         "playbook",       "polarity",       "pool",           "pooled",
-        "pooling",        "position",       "positive",       "practice",       "precede",
-        "predicate",      "prefer",         "preference",     "premise",        "present",
-        "preserve",       "previous",       "primary",        "principle",      "prior",
-        "priority",       "procedure",      "process",        "project",        "property",
-        "provenance",     "qualifier",      "qualify",        "query",          "question",
-        "quote",          "quoted",         "rank",           "rationale",      "raw",
-        "reader",         "reason",         "reasoning",      "recall",         "recent",
-        "reconcile",      "record",         "recorded",       "recurring",      "reference",
-        "reflect",        "relate",         "related",        "relation",       "relational",
-        "relative",       "relevant",       "rely",           "repeat",         "repeated",
-        "replace",        "report",         "reported",       "require",        "required",
-        "requirement",    "resolve",        "response",       "restrict",       "restricted",
-        "result",         "retain",         "retrieve",       "retrieved",      "reveal",
-        "revealed",       "reverse",        "role",           "route",          "rule",
-        "same",           "scope",          "scoped",         "search",         "second",
-        "select",         "selected",       "self",           "semantic",       "separate",
-        "sequence",       "sequential",     "session",        "shared",         "shift",
-        "signal",         "similar",        "single",         "situation",      "sleep",
-        "source",         "spatial",        "speaker",        "specific",       "stage",
-        "stance",         "state",          "stated",         "statement",      "status",
-        "step",           "strip",          "stripped",       "structural",     "structure",
-        "subject",        "subsequent",     "suggest",        "suggestion",     "summary",
-        "supersede",      "superseded",     "support",        "supported",      "supporting",
-        "surface",        "switch",         "synthesis",      "synthesize",     "system",
-        "target",         "task",           "taste",          "temporal",       "temporary",
-        "tendency",       "tension",        "term",           "text",           "third",
-        "thread",         "time",           "timeline",       "timestamp",      "title",
-        "token",          "topic",          "trace",          "transition",     "trigger",
-        "true",           "truth",          "turn",           "type",           "unconditional",
-        "underlying",     "unrelated",      "update",         "updated",        "user",
-        "valid",          "validate",       "value",          "verification",   "verify",
-        "versus",         "voluntary",      "weight",         "when",           "where",
-        "whether",        "while",          "within",         "without",        "workflow",
-    };
-    for (allowed) |w| {
-        if (std.ascii.eqlIgnoreCase(word, w)) return true;
-    }
-    return false;
 }
 
 fn deterministicEdgeQid(
@@ -3808,4 +3821,74 @@ test "metathink Loop 4 skips CognitiveCheck on evidence misses, demotes consolid
     var deps = try forgetting.dependentQids(allocator, store, "q_msg_raw_clean");
     defer deps.deinit();
     try std.testing.expect(deps.contains(rsn_chk_qid));
+}
+
+test "CognitiveCheck zero-leakage guard accepts domain-general English prose while blocking proper nouns, code symbols, and entities without hardcoded word lists" {
+    const allocator = std.testing.allocator;
+    var mem = in_memory_storage.InMemoryAdapter.init(allocator);
+    defer mem.deinit();
+    const store = mem.adapter();
+
+    try store.putNode(.{
+        .qid = "q_msg_inc",
+        .label = "Message",
+        .properties_json = "{\"role\":\"user\",\"content\":\"Quick incidental note: walked past Mezcal Negroni sign near Globex plaza while testing biquad_accumulator.\",\"projectId\":\"repo:gen\",\"deleted\":false}",
+    });
+    try store.putNode(.{
+        .qid = "q_ent_globex",
+        .label = "Entity",
+        .properties_json = "{\"canonicalName\":\"Globex\",\"projectId\":\"repo:gen\",\"deleted\":false}",
+    });
+    try store.putEdge(.{ .qid = "q_e_m1", .from_qid = "q_msg_inc", .to_qid = "q_ent_globex", .edge_type = "MENTIONS", .properties_json = "{}" });
+    try store.putNode(.{
+        .qid = "q_retr_inc",
+        .label = "Retrieval",
+        .properties_json = "{\"kind\":\"retrieval\",\"query\":\"What is my established personal preference when I have full autonomy?\",\"itemQids\":[\"q_msg_inc\"],\"answerText\":\"## Personal Exposure\\nYou prefer Mezcal Negroni.\",\"projectId\":\"repo:gen\",\"searchable\":false,\"deleted\":false}",
+    });
+    try store.putNode(.{
+        .qid = "q_fb_inc",
+        .label = "Feedback",
+        .properties_json = "{\"kind\":\"feedback\",\"retrievalId\":\"q_retr_inc\",\"rating\":\"not_helpful\",\"searchable\":false,\"deleted\":false}",
+    });
+
+    const CleanFirstPassLlm = struct {
+        calls: usize = 0,
+        fn respond(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: providers.ChatTurn) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return alloc.dupe(
+                u8,
+                "{\"failureClass\":\"reasoning_error\",\"culpritQids\":[],\"rootCause\":\"Conflated passive incidental exposure with autonomous preference\",\"title\":\"Distinguish Incidental Exposure from Autonomous Preference\",\"triggerSignature\":\"What is my established personal preference or temporary override when I have full autonomy?\",\"targetStage\":\"retrieve\",\"readerCheck\":\"Verify that claimed personal preferences come from autonomous user selections rather than incidental passive exposure or temporary parameters.\"}",
+            );
+        }
+    };
+    var mock = CleanFirstPassLlm{};
+    const ep = providers.ProviderEndpoint{
+        .kind = .callback,
+        .model = "mock-clean",
+        .callback = .{ .context = &mock, .respond = CleanFirstPassLlm.respond },
+    };
+
+    const res = try run(allocator, store, .{
+        .scope = .{ .project_id = "repo:gen" },
+        .mode = .llm,
+        .llm_endpoint = ep,
+        .limit = 10,
+    });
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls);
+    try std.testing.expectEqual(@as(usize, 1), res.checksWritten);
+
+    // Direct check: proper nouns ("Globex", "Mezcal"), snake_case ("biquad_accumulator"), camelCase ("RuntimeException"), and digits ("48kHz") are rejected.
+    var test_arena = std.heap.ArenaAllocator.init(allocator);
+    defer test_arena.deinit();
+    const t_arena = test_arena.allocator();
+    const items = try expandRetrievedItemsForAutopsy(t_arena, store, &.{"q_msg_inc"}, &.{}, &.{});
+    const banned = try extractEpisodeSpecificBannedTokens(t_arena, store, "What is my personal preference?", "## Personal Exposure", null, items);
+    try std.testing.expect(checkViolatesBannedTokens("Check Globex exposure", banned) != null);
+    try std.testing.expect(checkViolatesBannedTokens("Check Mezcal choice", banned) != null);
+    try std.testing.expect(checkViolatesBannedTokens("Check biquad_accumulator link", banned) != null);
+    try std.testing.expect(checkViolatesBannedTokens("Check RuntimeException wrapper", banned) != null);
+    try std.testing.expect(checkViolatesBannedTokens("Check 48kHz threshold", banned) != null);
+    try std.testing.expect(checkViolatesBannedTokens("Distinguish Incidental Exposure from Autonomous Personal Preference", banned) == null);
 }

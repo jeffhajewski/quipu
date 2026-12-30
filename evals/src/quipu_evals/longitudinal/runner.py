@@ -881,7 +881,7 @@ def _run_single_arm_permutation(
             if max_probes_per_epoch is not None:
                 ep_probes = ep_probes[:max_probes_per_epoch]
 
-            epoch_followups: list[tuple[LongitudinalProbe, LongitudinalEvaluation, str, str | None]] = []
+            scratchpad_pending: list[tuple[LongitudinalProbe, LongitudinalEvaluation, str, str]] = []
 
             for probe in ep_probes:
                 chat_sid = f"chat_{probe.probe_id}_p{perm_idx}" if is_interactive else None
@@ -930,27 +930,19 @@ def _run_single_arm_permutation(
                 )
                 evaluations.append(ev)
 
+                # Turn-by-turn natural dialogue delivery: deliver the user's immediate conversational
+                # reply right after this Q&A turn (just like real chat!) so `retr_id` is attributed
+                # immediately without batch-expiration, while meta-consolidation (`A3` scratchpad
+                # update and `A5` `sleep(metathink=True)`) runs strictly at the epoch boundary below.
                 if epoch < 5 and is_interactive:
-                    epoch_followups.append((probe, ev, ctx, retr_id))
-
-            # 3. Interactive natural user follow-up dialogue (`E1..E4`) + off-path sleep metathink (`A5`)
-            if epoch < 5 and epoch_followups:
-                for probe, ev, ctx, retr_id in epoch_followups:
+                    assert chat_sid is not None
                     followup = simulate_natural_user_followup(probe, ev)
-                    chat_sid = f"chat_{probe.probe_id}_p{perm_idx}"
                     family_chat_sids[probe.family_id].append(chat_sid)
 
                     if scratchpad is not None:
-                        scratchpad.update_from_interaction(
-                            question=probe.question,
-                            assistant_answer=ev.parsed_response.answer,
-                            user_followup=followup,
-                            retrieved_context=ctx,
-                            llm_client=reader_llm,
-                        )
+                        scratchpad_pending.append((probe, ev, ctx, followup))
                     elif daemon is not None and arm_id in {ARM_QUIPU_SYNAPTIC_PLASTICITY, ARM_QUIPU_GRAPH_METATHINK}:
                         if feedback_mode == "oracle" and retr_id is not None:
-                            # Secondary upper-bound ablation ONLY when explicitly requested via `--feedback-mode oracle`
                             daemon.rpc(
                                 "memory.feedback",
                                 {
@@ -959,7 +951,6 @@ def _run_single_arm_permutation(
                                 },
                             )
                         else:
-                            # Primary zero-oracle protocol: 100% natural human dialogue via `memory.remember`!
                             daemon.record_interactive_turn(
                                 chat_session_id=chat_sid,
                                 family_id=probe.family_id,
@@ -980,7 +971,18 @@ def _run_single_arm_permutation(
                             ]
                         )
 
-                if daemon is not None and arm_id == ARM_QUIPU_GRAPH_METATHINK:
+            # 3. Off-path epoch-boundary consolidation (`A3` cheatsheet curation & `A5` sleep metathink)
+            if epoch < 5:
+                if scratchpad is not None and scratchpad_pending:
+                    for probe, ev, ctx, followup in scratchpad_pending:
+                        scratchpad.update_from_interaction(
+                            question=probe.question,
+                            assistant_answer=ev.parsed_response.answer,
+                            user_followup=followup,
+                            retrieved_context=ctx,
+                            llm_client=reader_llm,
+                        )
+                elif daemon is not None and arm_id == ARM_QUIPU_GRAPH_METATHINK:
                     sl_res = daemon.run_sleep(waves=1, metathink=True)
                     sleep_events.append({"epoch": epoch, "sleepResult": sl_res})
 

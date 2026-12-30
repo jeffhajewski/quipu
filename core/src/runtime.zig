@@ -6369,6 +6369,7 @@ pub const Runtime = struct {
                 const mp = objectValue(mv) orelse continue;
                 if (boolField(&mp, "deleted") orelse false) continue;
                 _ = try visited_raw.appendUnique(msg_node.qid);
+                if (boolField(&mp, "conversationalRetrievalMeta") orelse false) continue;
 
                 const full_content = (try self.reassembleMessageContent(arena, msg_node.qid, &mp)) orelse continue;
                 const created_at = optionalStringField(&mp, "createdAt");
@@ -7446,10 +7447,12 @@ pub const Runtime = struct {
         const arena = arena_state.allocator();
         const sc_key = try scopeKey(arena, scope);
 
-        // Keep at most 1 earlier unattributed Retrieval node per scope so O(1) indexed
-        // lookups on `status = "awaiting_followup"` never accumulate unboundedly.
+        // Session-aware `awaiting_followup` bounds: expire older unattributed retrievals
+        // within the SAME `sessionId` (or unscoped pair when `sessionId == null`) while
+        // allowing up to 16 concurrent active sessions in the same scope without clobbering.
         {
-            var pending = std.ArrayList([]const u8).empty;
+            var pending_same_session = std.ArrayList([]const u8).empty;
+            var pending_all = std.ArrayList([]const u8).empty;
             const pending_where = [_]storage.PropertyMatch{
                 .{ .name = "scopeKey", .value = sc_key },
                 .{ .name = "status", .value = "awaiting_followup" },
@@ -7457,10 +7460,28 @@ pub const Runtime = struct {
             var pit = self.store.iterateNodes(arena, .{ .label = "Retrieval", .where = &pending_where });
             defer pit.deinit();
             while (try pit.next()) |pqid| {
-                try pending.append(arena, try arena.dupe(u8, pqid));
+                const dup_q = try arena.dupe(u8, pqid);
+                try pending_all.append(arena, dup_q);
+                const pnode = (try self.store.getNode(arena, dup_q)) orelse continue;
+                const pparsed = std.json.parseFromSliceLeaky(Value, arena, pnode.properties_json, .{}) catch continue;
+                const pprops = objectValue(pparsed) orelse continue;
+                const existing_sid = optionalStringField(&pprops, "sessionId");
+                if (session_id) |sid| {
+                    if (existing_sid) |esid| {
+                        if (std.mem.eql(u8, sid, esid)) try pending_same_session.append(arena, dup_q);
+                    }
+                } else if (existing_sid == null) {
+                    try pending_same_session.append(arena, dup_q);
+                }
             }
-            if (pending.items.len >= 2) {
-                for (pending.items[0 .. pending.items.len - 1]) |old_qid| {
+            const same_cap: usize = if (session_id != null) 1 else 2;
+            if (pending_same_session.items.len >= same_cap) {
+                const expire_n = pending_same_session.items.len - (same_cap - 1);
+                for (pending_same_session.items[0..expire_n]) |old_qid| {
+                    try self.updateRetrievalFollowupState(arena, old_qid, "expired", null, null, null, null, null);
+                }
+            } else if (pending_all.items.len >= 16) {
+                for (pending_all.items[0 .. pending_all.items.len - 15]) |old_qid| {
                     try self.updateRetrievalFollowupState(arena, old_qid, "expired", null, null, null, null, null);
                 }
             }
@@ -8305,16 +8326,22 @@ pub const Runtime = struct {
             }
         }
 
-        // 2. When natural user dialogue pushes back via `selective_correction` (zero external
-        //    grader / zero explicit `memory.feedback` RPC required), record a provenance-linked
-        //    `implicit_dialogue` `Feedback` node so `memory.metathink.run` / `memory.sleep.run`
-        //    runs Loop 4 provenance autopsy while preserving transitive forgetting closure.
-        if (decision.outcome == .selective_correction) {
+        // 2. When natural user dialogue pushes back (`selective_correction` or `missing_context_nudge`,
+        //    zero external grader / zero explicit `memory.feedback` RPC required), record a
+        //    provenance-linked `implicit_dialogue` `Feedback` node so `memory.metathink.run` /
+        //    `memory.sleep.run` runs Loop 4 provenance autopsy (whose double evidence-miss gate
+        //    routes genuine recall gaps to `searchCues` and reasoning/pollution failures to
+        //    `CognitiveCheck` induction) while preserving transitive forgetting closure.
+        if (decision.outcome == .selective_correction or decision.outcome == .missing_context_nudge) {
             const fb_qid = try self.nextQid(arena, "fb");
             const clamped_corr = if (followup_content.?.len > 800)
                 followup_content.?[0..utf8SafePrefixLen(followup_content.?, 800)]
             else
                 followup_content.?;
+            const corr_type: []const u8 = if (decision.outcome == .missing_context_nudge)
+                "user_missing_context_nudge"
+            else
+                "user_dialogue_correction";
             const fb_props = try stringifyAlloc(arena, .{
                 .kind = "feedback",
                 .qtype = "feedback",
@@ -8325,7 +8352,7 @@ pub const Runtime = struct {
                 .usedItemQids = decision.rejected_qids,
                 .ignoredItemQids = &[_][]const u8{},
                 .corrections = &[_]FeedbackCorrection{.{
-                    .type = "user_dialogue_correction",
+                    .type = corr_type,
                     .text = clamped_corr,
                 }},
                 .metadata = .{},
@@ -8344,6 +8371,21 @@ pub const Runtime = struct {
             self.cognition_dirty = true;
         }
 
+        // 3. Prevent conversational Q&A echoes and user-rejected assistant guesses from
+        //    impersonating primary episodes or spawning bogus session `Summary` / `Mechanism`
+        //    nodes on future queries, while keeping raw `content` byte-for-byte intact (Invariant #1).
+        if (echoed_query_qid) |eqq| {
+            self.markMessageConversationalRetrievalMeta(arena, eqq, true) catch {};
+        }
+        if (assistant_msg_qid) |amq| {
+            self.markMessageConversationalRetrievalMeta(arena, amq, true) catch {};
+        }
+        if (decision.outcome != .neutral_topic_shift) {
+            if (followup_msg_qid) |fmq| {
+                self.markMessageConversationalRetrievalMeta(arena, fmq, true) catch {};
+            }
+        }
+
         try self.updateRetrievalFollowupState(
             arena,
             retr_qid,
@@ -8355,6 +8397,46 @@ pub const Runtime = struct {
             assistant_msg_qid,
         );
         try self.store.commitTransaction(tx);
+    }
+
+    fn markMessageConversationalRetrievalMeta(
+        self: *Runtime,
+        arena: std.mem.Allocator,
+        msg_qid: []const u8,
+        hide_from_search: bool,
+    ) !void {
+        const node = (try self.store.getNode(arena, msg_qid)) orelse return;
+        if (!std.mem.eql(u8, node.label, "Message")) return;
+        const parsed = std.json.parseFromSliceLeaky(Value, arena, node.properties_json, .{}) catch return;
+        var obj = switch (parsed) {
+            .object => |o| o,
+            else => return,
+        };
+        if (boolField(&obj, "deleted") orelse false) return;
+        try obj.put(arena, "conversationalRetrievalMeta", .{ .bool = true });
+        if (hide_from_search) {
+            try obj.put(arena, "searchable", .{ .bool = false });
+        }
+        const chunk_count = integerField(&obj, "chunkCount") orelse 0;
+        const updated = try stringifyAlloc(arena, Value{ .object = obj });
+        try self.store.putNode(.{ .qid = node.qid, .label = node.label, .properties_json = updated });
+
+        if (hide_from_search and chunk_count > 1) {
+            var c_idx: usize = 0;
+            const c_tot: usize = @intCast(chunk_count);
+            while (c_idx < c_tot) : (c_idx += 1) {
+                const cqid = chunkQid(arena, msg_qid, c_idx) catch continue;
+                const cnode = (self.store.getNode(arena, cqid) catch null) orelse continue;
+                const cparsed = std.json.parseFromSliceLeaky(Value, arena, cnode.properties_json, .{}) catch continue;
+                var cobj = switch (cparsed) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                try cobj.put(arena, "searchable", .{ .bool = false });
+                const cupdated = stringifyAlloc(arena, Value{ .object = cobj }) catch continue;
+                self.store.putNode(.{ .qid = cnode.qid, .label = cnode.label, .properties_json = cupdated }) catch {};
+            }
+        }
     }
 
     /// Monotonic 1-hop Bayesian Co-Utility Propagation (`B1 ⊆ B2 ⊆ B3 ⊆ B4`):
@@ -13548,6 +13630,7 @@ pub const Runtime = struct {
         defer parsed.deinit();
         const props = objectValue(parsed.value) orelse return null;
         if (boolField(&props, "deleted") orelse false) return null;
+        if (boolField(&props, "conversationalRetrievalMeta") orelse false) return null;
 
         var content = std.ArrayList(u8).empty;
         defer content.deinit(allocator);
@@ -13967,6 +14050,7 @@ pub const Runtime = struct {
         defer parsed.deinit();
         const props = objectValue(parsed.value) orelse return null;
         if (boolField(&props, "deleted") orelse false) return null;
+        if (boolField(&props, "conversationalRetrievalMeta") orelse false) return null;
         const text = stringField(&props, "text") orelse return null;
         const message_qid = stringField(&props, "sourceMessageQid") orelse return null;
         const role = stringField(&props, "role") orelse "user";
@@ -15644,19 +15728,6 @@ pub const Runtime = struct {
                     results,
                     &supp,
                 );
-                try self.collectOpenInquiries(
-                    allocator,
-                    query,
-                    auto_mode,
-                    scope,
-                    valid_at,
-                    include_evidence,
-                    include_debug,
-                    needs_value,
-                    budget,
-                    results,
-                    &supp,
-                );
             },
             .expansive => {
                 try self.collectExpansiveSynthesisWithPlan(
@@ -15670,19 +15741,6 @@ pub const Runtime = struct {
                     event_window,
                     include_evidence,
                     include_debug,
-                    budget,
-                    results,
-                    &supp,
-                );
-                try self.collectOpenInquiries(
-                    allocator,
-                    query,
-                    auto_mode,
-                    scope,
-                    valid_at,
-                    include_evidence,
-                    include_debug,
-                    needs_value,
                     budget,
                     results,
                     &supp,
@@ -15710,6 +15768,24 @@ pub const Runtime = struct {
             budget,
             &supp,
         );
+        // Surface speculative `Inquiry` open lines of thought only under explicit
+        // `continuation` / `expansive` thinkingMode requests (never in `auto_mode`,
+        // where unanswered questions steal budget from actual evidence & checks).
+        if (!auto_mode and (effective_mode == .continuation or effective_mode == .expansive)) {
+            try self.collectOpenInquiries(
+                allocator,
+                query,
+                auto_mode,
+                scope,
+                valid_at,
+                include_evidence,
+                include_debug,
+                needs_value,
+                budget,
+                results,
+                &supp,
+            );
+        }
         return supp;
     }
 
@@ -16585,7 +16661,7 @@ pub const Runtime = struct {
             packed_any = true;
             try writer.writer.print("\n- [{s}] (open hypothesis) {s}", .{ h_item.qid, h_item.text });
 
-            if (oh.illuminated_by.len > 0 and oh.evidence_qids.len > 0) {
+            if ((oh.illuminated_by.len > 0 or oh.evidence_qids.len > 1) and oh.evidence_qids.len > 0) {
                 const orig_qid = oh.evidence_qids[0];
                 if (!supp.items.containsQid(orig_qid)) {
                     if (try self.store.getNode(allocator, orig_qid)) |orig_node| {
@@ -16610,6 +16686,30 @@ pub const Runtime = struct {
                             }
                         }
                     }
+                }
+                const extra_ev_limit = @min(oh.evidence_qids.len, 3);
+                for (oh.evidence_qids[1..extra_ev_limit]) |sup_qid| {
+                    if (supp.items.containsQid(sup_qid)) continue;
+                    const sup_node = (try self.store.getNode(allocator, sup_qid)) orelse continue;
+                    defer self.store.freeNode(allocator, sup_node);
+                    const sup_before = supp.items.items.items.len;
+                    if (!try appendNodeItem(allocator, &supp.items, sup_node, 1.58, .{
+                        .store = self.store,
+                        .scope = scope,
+                        .valid_at = valid_at,
+                        .event_window = event_window,
+                        .include_evidence = include_evidence,
+                        .include_debug = include_debug,
+                        .allow_hidden = true,
+                    })) continue;
+                    const sup_item = supp.items.items.items[sup_before];
+                    const sup_toks = estimateItemTokens(sup_item) + 12;
+                    if (used + sup_toks > frontier_cap) {
+                        supp.items.freeItem(supp.items.items.pop().?);
+                        continue;
+                    }
+                    used += sup_toks;
+                    try writer.writer.print("\n  * Supporting observation [{s}] (EVIDENCED_BY [{s}]): {s}", .{ sup_item.qid, h_item.qid, sup_item.text });
                 }
             }
 
@@ -16983,8 +17083,10 @@ pub const Runtime = struct {
                 }
 
                 // Pack concrete supporting raw episodes (`evidenceQids`) alongside the Mechanism
-                // (capped at 2 in `auto` mode or 4 in explicit `expansive` mode).
-                const max_ev_per_mech: usize = if (auto_mode) 2 else 4;
+                // only when transferring across projects in `auto` mode (`1` exemplar) or in
+                // explicit `expansive` mode (`4` exemplars), avoiding same-scope confounder
+                // duplication that starves tight `<episodes>` token budgets.
+                const max_ev_per_mech: usize = if (auto_mode) (if (mc.cross_project) @as(usize, 1) else @as(usize, 0)) else 4;
                 var packed_ev_for_mech: usize = 0;
                 for (mc.evidence_qids) |ev_qid| {
                     if (packed_ev_for_mech >= max_ev_per_mech) break;
