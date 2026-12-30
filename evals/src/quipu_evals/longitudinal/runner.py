@@ -709,7 +709,6 @@ def _answer_with_reader(
         sys_prompt,
         "\n\n".join(blocks),
         temperature=0.0,
-        max_tokens=750,
         json_mode=True,
     )
     return raw, (time.perf_counter() - t0) * 1000.0
@@ -1151,7 +1150,7 @@ def run_longitudinal_benchmark(
         )
         reader_llm = LlmClient(
             provider=provider,
-            chat_model=answer_model,
+            model=answer_model,
             embedding_model=eff_embed_model,
             cache_dir=cache_root,
         )

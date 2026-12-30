@@ -85,7 +85,6 @@ class GlobalPromptScratchpad:
                     _CHEATSHEET_CURATOR_SYSTEM_PROMPT,
                     payload,
                     temperature=0.0,
-                    max_tokens=700,
                     json_mode=True,
                 )
                 m = re.search(r"\{.*\}", raw, flags=re.DOTALL)

@@ -253,7 +253,6 @@ def grade_longitudinal_response(
                 _LONGITUDINAL_JUDGE_SYS_PROMPT,
                 user_payload,
                 temperature=0.0,
-                max_tokens=320,
                 json_mode=True,
             )
             m = re.search(r"\{.*\}", raw_j, flags=re.DOTALL)
