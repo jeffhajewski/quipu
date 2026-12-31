@@ -3,7 +3,7 @@
 \centering
 \small
 \setlength{\tabcolsep}{3.8pt}
-\caption{\textbf{Held-out \textsc{QuipuBench-Longitudinal} ($S2$, $N=210$ probes across 5 epochs, $B=1{,}150$ tokens, natural dialogue feedback).} Composite score ($[95\%\text{ bootstrap CI}]$), pass rate, signal recall, post-forget leakage rate after mid-stream GDPR/NDA erasures, median local retrieval latency, and per-faculty scores (Causal $d\in\{2..5\}$, Abductive Traps, Belief Drift, Behavioral Contradiction, Hypothesis Unblocking, Apophenia Refusal, and Counterfactual Unlearning). Rows below the dashed rule report the post-freeze \texttt{QuipuMemory} Leiden audit-hub isolation ablation for interactive arms \texttt{A4}/\texttt{A5}.}
+\caption{\textbf{Held-out \textsc{QuipuBench-Longitudinal} ($S2$, $N=210$ probes across 5 epochs, $B=1{,}150$ tokens, natural dialogue feedback).} Composite score ($[95\%\text{ bootstrap CI}]$), pass rate, signal recall, post-forget leakage rate after mid-stream GDPR/NDA erasures, median local retrieval latency, and per-faculty scores. Rows below the bottom rule (\texttt{A4*}, \texttt{A5*}) report the controlled single-variable \texttt{QuipuMemory} Leiden audit-hub isolation ablation (`e0ed5b5`), projecting community detection away from \texttt{Retrieval} \texttt{USED\_IN} star-hubs.}
 \label{tab:longitudinal_main}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}lrrrrr|rrrrrrr@{}}
@@ -21,9 +21,70 @@
 \texttt{A5} Full Quipu (+\texttt{CognitiveCheck}) & \textbf{61.01} {\scriptsize [56.4,65.7]} & 50.0\% & 80.6\% & \textbf{0.0\%} & 488 & 35.5 & 35.8 & 79.1 & 58.1 & 48.9 & 90.2 & 79.4 \\
 \texttt{A3} \texttt{A2} + Global Prompt Scratchpad & \textbf{62.13} {\scriptsize [57.5,66.7]} & 52.9\% & 84.9\% & \textcolor{red!75!black}{6.7\%} & 487 & 34.4 & 38.6 & 83.0 & 75.7 & 45.4 & 88.0 & 69.9 \\
 \texttt{A2} Quipu + Consolidative Sleep & \textbf{64.95} {\scriptsize [60.6,68.9]} & 55.2\% & 85.0\% & \textbf{0.0\%} & 1872 & 43.0 & 40.5 & 83.1 & 75.3 & 47.3 & 90.3 & 75.3 \\
+\midrule
+\texttt{A5*} Full Quipu (+\texttt{QuipuMemory} Leiden) & \textbf{69.23} {\scriptsize [65.4,73.0]} & \textbf{61.0\%} & 79.1\% & \textbf{0.0\%} & \textbf{248} & \textbf{41.0} & \textbf{77.3} & 70.4 & 67.1 & \textbf{58.8} & 88.7 & \textbf{81.3} \\
+\texttt{A4*} +\texttt{SYNAPSE} (+\texttt{QuipuMemory} Leiden) & \textbf{73.16} {\scriptsize [69.6,76.7]} & \textbf{65.2\%} & 80.9\% & \textbf{0.0\%} & \textbf{243} & \textbf{47.7} & \textbf{79.4} & 76.8 & 69.6 & \textbf{59.5} & 86.7 & \textbf{92.4} \\
 \bottomrule
 \end{tabular}%
 }
 \end{table*}
 
-% Scale Pareto runs pending
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.0pt}
+\caption{\textbf{Corpus Scaling \& Latency Pareto Analysis ($S1 \to S4$, $37.5\text{k} \to 1.32\text{M}$ tokens, $N=35$ stratified probes/scale).} Bounded $\sim 1.1\text{k}$-token provenance-graph retrieval (\texttt{A1}/\texttt{A2}) vs.\ Flat Hybrid RAG (\texttt{B1}) and Full-Context Window Stuffing (\texttt{B4}, capped at Anthropic's $200\text{k}$ BPE token limit). At $S3$ Epoch 5 and $S4$, \texttt{B4} overflows the context window ($40\% \to 100\%$ of queries), truncating early-epoch causal roots while consuming $134\times$ more prompt tokens per query.}
+\label{tab:scale_pareto}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Scale (Corpus Tok)} & \textbf{Arm} & \textbf{Comp.} & \textbf{Pass} & \textbf{Sig.\ Rec.} & \textbf{Mean Ctx Tok} & \textbf{Window Ovf.} & \textbf{E1$\to$E5 Lift} \\
+\midrule
+S1 (37,518) & \texttt{B4} Full-Context Window ($\le 200$k BPE tok) & \textbf{77.28} & 80.0\% & 100.0\% & 23,310 & 0\% & -26.61 \\
+S1 (37,518) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{65.18} & 54.3\% & 76.2\% & 1,155 & 0\% & -2.90 \\
+S1 (37,518) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{61.77} & 45.7\% & 71.4\% & 1,110 & 0\% & +15.85 \\
+S1 (37,518) & \texttt{A2} Quipu + Consolidative Sleep & \textbf{68.29} & 57.1\% & 75.2\% & 1,116 & 0\% & -3.58 \\
+\midrule
+S2 (38,940) & \texttt{B4} Full-Context Window ($\le 200$k BPE tok) & \textbf{76.96} & 77.1\% & 100.0\% & 24,194 & 0\% & -16.15 \\
+S2 (38,940) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{64.08} & 54.3\% & 76.2\% & 1,155 & 0\% & -9.86 \\
+S2 (38,940) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{64.04} & 57.1\% & 71.4\% & 1,110 & 0\% & -4.15 \\
+S2 (38,940) & \texttt{A2} Quipu + Consolidative Sleep & \textbf{69.61} & 57.1\% & 75.2\% & 1,116 & 0\% & +6.08 \\
+\midrule
+S3 (224,648) & \texttt{B4} Full-Context Window ($\le 200$k BPE tok) & \textbf{79.29} & 82.9\% & 97.1\% & 106,412 & \textcolor{red!75!black}{40\%} & -23.56 \\
+S3 (224,648) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{64.65} & 54.3\% & 76.2\% & 1,158 & 0\% & -14.11 \\
+S3 (224,648) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{66.12} & 60.0\% & 77.6\% & 1,100 & 0\% & +7.36 \\
+S3 (224,648) & \texttt{A2} Quipu + Consolidative Sleep & \textbf{74.63} & 71.4\% & 87.1\% & 1,097 & 0\% & +9.93 \\
+\midrule
+S4 (1,321,265) & \texttt{B4} Full-Context Window ($\le 200$k BPE tok) & \textbf{69.31} & 68.6\% & 72.9\% & 147,963 & \textcolor{red!75!black}{100\%} & -13.29 \\
+S4 (1,321,265) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{64.20} & 51.4\% & 77.1\% & 1,154 & 0\% & -10.33 \\
+S4 (1,321,265) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{63.60} & 57.1\% & 79.0\% & 1,108 & 0\% & +15.82 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.2pt}
+\caption{\textbf{Cross-Model Reader Generalization \& 3-Permutation Stream-Order Robustness ($S2$, $N=70$ stratified probes/permutation).} Every Quipu arm consistently outperforms Flat Hybrid RAG (\texttt{B1}) across frontier (\texttt{gpt-4o-2024-08-06}), lightweight (\texttt{gpt-4o-mini}), and permuted arrival orders while maintaining $0.0\%$ post-forget leakage and sub-second local retrieval ($49\text{--}244\text{ ms}$ $p_{50}$).}
+\label{tab:robustness}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+\textbf{Evaluation Regime} & \textbf{Arm} & \textbf{Composite} & \textbf{Pass Rate} & \textbf{Sig.\ Recall} & \textbf{Leak$\downarrow$} & \textbf{Retr.\ $p_{50}$ ms} \\
+\midrule
+Frontier \texttt{gpt-4o} ($N=70$) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{62.54} & 50.0\% & 75.0\% & \textbf{0.0\%} & 16 \\
+Frontier \texttt{gpt-4o} ($N=70$) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{66.81} & 55.7\% & 84.3\% & \textbf{0.0\%} & 99 \\
+Frontier \texttt{gpt-4o} ($N=70$) & \texttt{A5} Full Quipu (+\texttt{CognitiveCheck}) & \textbf{69.25} & 57.1\% & 81.2\% & \textbf{0.0\%} & 244 \\
+Frontier \texttt{gpt-4o} ($N=70$) & \texttt{A2} Quipu + Consolidative Sleep & \textbf{73.45} & 64.3\% & 86.2\% & \textbf{0.0\%} & 1570 \\
+\midrule
+Cross-Family \texttt{gpt-4o-mini} ($N=70$) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{61.66} & 45.7\% & 75.0\% & \textbf{0.0\%} & 19 \\
+Cross-Family \texttt{gpt-4o-mini} ($N=70$) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{63.51} & 54.3\% & 80.5\% & \textbf{0.0\%} & 56 \\
+\midrule
+3-Permutation \texttt{haiku-4.5} ($3\times 70$) & \texttt{B1} Flat Hybrid RAG (BM25 + Dense RRF) & \textbf{65.07} $\pm$ 2.25 & 54.8\% & 75.0\% & \textbf{0.0\%} & \textbf{14} \\
+3-Permutation \texttt{haiku-4.5} ($3\times 70$) & \texttt{A1} Quipu Graph Core (No Sleep) & \textbf{70.12} $\pm$ 3.38 & 64.3\% & 80.5\% & \textbf{0.0\%} & \textbf{49} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

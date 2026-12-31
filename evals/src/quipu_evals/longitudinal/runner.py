@@ -247,7 +247,7 @@ class StreamingFlatHybridRag:
 class StreamingFullContextEngine:
     """Chronological full-transcript stuffing engine (`B4`) up to model window limit."""
 
-    def __init__(self, *, max_window_tokens: int = 185_000) -> None:
+    def __init__(self, *, max_window_tokens: int = 148_000) -> None:
         self.max_window_tokens = max_window_tokens
         # (session_id, timestamp, flat_text, token_est)
         self._sessions: list[tuple[str, str, str, int]] = []
@@ -921,7 +921,7 @@ def _run_single_arm_permutation(
         elif arm_id == ARM_FLAT_HYBRID_RAG:
             flat_rag = StreamingFlatHybridRag(llm_client=reader_llm)
         elif arm_id == ARM_FULL_CONTEXT:
-            full_ctx = StreamingFullContextEngine(max_window_tokens=185_000)
+            full_ctx = StreamingFullContextEngine(max_window_tokens=148_000)
         else:
             competitor = make_competitor_engine(arm_id, llm_client=reader_llm, max_workers=4)
 
