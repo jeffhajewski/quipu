@@ -39,3 +39,14 @@ datasets/
 .idea/
 .vscode/
 *.swp
+
+# LaTeX build intermediates
+paper/main.pdf
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz

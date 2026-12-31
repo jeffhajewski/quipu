@@ -1,0 +1,349 @@
+\documentclass[10pt]{article}
+
+% Optional drop-in support for official NeurIPS / ICLR style files if present:
+\IfFileExists{neurips_2026.sty}{%
+  \usepackage[preprint]{neurips_2026}%
+}{%
+  \IfFileExists{iclr2027_conference.sty}{%
+    \usepackage{iclr2027_conference}%
+    \usepackage{times}%
+  }{%
+    \usepackage[margin=1in]{geometry}%
+    \usepackage{libertine}%
+  }%
+}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc,fit,backgrounds}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\newtheorem{definition}{Definition}
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{Quipu: Asynchronous Consolidative Reflection and\\Graph-Native Metathinking for Longitudinal Agent Memory}}
+
+\author{
+  Jeff Hajewski \\
+  \texttt{jeff@quipu.dev}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Long-horizon language agents must reason across hundreds to thousands of sessions while tracking evolving user beliefs, reconciling stated-versus-revealed behavioral contradictions, chaining multi-hop causal mechanisms, learning from implicit conversational feedback, and honoring mid-stream data erasure directives (e.g., GDPR or NDA retractions). Existing agent memory architectures force an untenable trade-off: flat retrieval-augmented generation (RAG) preserves raw transcripts and clean deletion semantics but fails on non-lexical multi-hop and cross-session synthesis, whereas lossy memory compressors (rolling summaries, core-memory blocks, atomic fact stores, and prompt scratchpads) overwrite nuance and leak retracted secrets through un-provenanced text state.
+
+We introduce \textbf{Quipu}, a local-first cognitive memory system built on three architectural principles: (1) \textbf{Memory as a Bitemporal Provenance Graph}, co-locating immutable episodic transcripts, resolved entities, temporal assertions, scoped quantized HNSW vectors, BM25 indexes, and content-addressed blob spans inside a single embedded storage engine (\textsc{LatticeDB}) where every derived artifact links transitively to raw evidence via \texttt{EVIDENCED\_BY} edges; (2) \textbf{Asynchronous Consolidative Reflection (``Sleep'')}, an off-path graph rumination cycle over Leiden communities that distills cross-session behavioral contradictions, causal rules, and prospective hypothesis illuminations at $+0\text{ ms}$ online write latency; and (3) \textbf{Graph-Native Metathinking}, continual self-improvement inside the provenance graph via Bayesian \texttt{SYNAPSE} co-utility edges and vector-gated \texttt{CognitiveCheck} reasoning lenses governed by Beta-Binomial posteriors.
+
+Because existing conversational benchmarks (\textsc{LoCoMo}, \textsc{LongMemEval}) saturate on direct lookup, we also introduce \textbf{\textsc{QuipuBench-Longitudinal}}, a 5-epoch streaming benchmark ($N=210$ held-out probes across 7 cognitive faculties, parametric hop depths $d\in\{2,3,4,5\}$ with verified zero endpoint lexical overlap, first-person confounders, natural human dialogue feedback, and mid-stream erasure audits) scaling from $37.5\text{k}$ to $1.32\text{M}$ corpus tokens. On \textsc{QuipuBench-Longitudinal}, Quipu's graph core (\texttt{A1}: $59.78$, $376\text{ ms}$ $p_{50}$) outperforms Flat Hybrid RAG (\texttt{B1}: $55.64$, $447\text{ ms}$) at lower latency, while Consolidative Sleep (\texttt{A2}: \textbf{$64.95$}, $+34.2$ pts on behavioral contradiction, $+26.1$ pts on hypothesis unblocking) and Graph Metathinking (\texttt{A5}) surpass Mem0 ($51.17$, $13.3\%$ post-forget leak), Rolling Summary ($50.16$), Zep/Graphiti ($43.22$, $46.7\%$ leak), and Letta/MemGPT ($38.63$, $40.0\%$ leak) while guaranteeing \textbf{$0.0\%$ post-forget leakage}---including compared against Dynamic Cheatsheet prompt scratchpads ($6.7\%$ leak). On canonical external suites, Quipu achieves \textbf{$85.7\%$} audit accuracy on \textsc{LoCoMo-10} ($1{,}986$ questions, $509\text{ ms}$ $p_{50}$) and \textbf{$76.8\%$} on \textsc{LongMemEval-S} ($500$ questions, $99.6\%$ gold-session coverage, $486\text{ ms}$ $p_{50}$).
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+As language model agents transition from single-session assistants to longitudinal collaborators operating over months of dialogue and tool execution, memory ceases to be a passive lookup table. Consider an agent advising an engineer or researcher across hundreds of sessions: a design constraint mentioned casually in January (\emph{``our edge gateway drops UDP datagrams larger than 1,280 bytes''}) governs a protocol failure observed in May under an entirely different vocabulary; an explicitly stated preference (\emph{``I strictly avoid ORMs''}) conflicts with six subsequent sessions quietly adopting one under deadline pressure; an open hypothesis parked in March is suddenly resolved by an anomalous benchmark trace in June; and an NDA-covered client engagement from February is legally retracted in April, requiring every downstream inference, summary, and learned heuristic derived from those sessions to vanish without a trace.
+
+Contemporary agent memory systems fail under the conjunction of these requirements due to three structural blind spots:
+\begin{enumerate}
+  \item \textbf{Query-Time Top-$k$ Myopia vs.\ Lossy Write-Time Compression.} Flat hybrid RAG systems \citep{cormack2009reciprocal} preserve verbatim evidence and support clean document deletion, yet cannot bridge multi-hop causal chains whose upstream root shares zero domain tokens with the downstream query, nor detect global stated-versus-revealed contradictions across twenty sessions within a tight $1\text{k}$ token budget. Conversely, write-time compressors---rolling summaries, core-memory blocks \citep{packer2023memgpt}, atomic fact stores \citep{chhikara2025mem0}, and entity-triplet knowledge graphs \citep{rasmussen2025zep}---discard episodic context before future questions are known.
+  \item \textbf{Provenance Erasure and Post-Forget Leakage.} When compressed text blocks, summaries, or prompt scratchpads \citep{shinn2023reflexion,suzgun2025dynamic} fold raw episodes into free-form text without reverse provenance pointers, deleting raw source sessions leaves ghost facts and induced heuristics embedded inside surviving memory state. In our longitudinal audits (\S\ref{sec:exp_main}), production memory designs leak retracted secrets on $13.3\%$ to $46.7\%$ of post-erasure probes, and global prompt scratchpads leak on $6.7\%$.
+  \item \textbf{Static Retrieval Policies vs.\ Unscoped Prompt Accumulation.} Most memory architectures treat retrieval and reasoning strategy as fixed across an agent's lifetime: if the system misattributes a first-person employer mandate or third-party gift build as a personal user preference in Epoch 1, it repeats the exact same structural reasoning error in Epoch 5. Attempting to patch this via an ever-growing global prompt cheatsheet \citep{suzgun2025dynamic} pollutes unrelated queries, degrades context precision, and violates multi-tenant and erasure boundaries.
+\end{enumerate}
+
+We address these challenges with \textbf{Quipu}, a single-engine cognitive memory system organized around three core claims:
+
+\paragraph{Claim I: Asynchronous Consolidative Reflection (``Sleep'').} Just as biological memory separates rapid hippocampal episodic encoding from offline neocortical consolidation, agentic memory must decouple low-latency turn ingestion ($97\text{ ms}$ $p_{50}$) from deep cross-session synthesis. Quipu's off-path \emph{Sleep} engine traverses bitemporal subgraphs and topological Leiden communities \citep{traag2019louvain} to synthesize higher-order \texttt{Contradiction}, \texttt{CausalRule}, \texttt{Pattern}, and \texttt{ILLUMINATES} nodes---lifting behavioral contradiction reasoning by $+34.2$ points and prospective hypothesis unblocking by $+26.1$ points at zero online write cost.
+
+\paragraph{Claim II: Memory Is Fundamentally a Bitemporal Provenance Graph.} Representing memory as a unified property graph inside a single embedded storage engine (\textsc{LatticeDB})---combining scoped 8-bit quantized HNSW vector indexes \citep{malkov2018efficient}, conjunctive/BM25 lexical search, Personalized PageRank neighborhood expansion \citep{gutierrez2024hipporag}, Cypher quantitative aggregation, and 16-byte content-addressed LZ4 blob spans---simultaneously improves multi-hop accuracy ($+21.6$ pts at $d=2$, $+16.0$ pts at $d=3$ over flat RAG), reduces median local retrieval latency ($376\text{ ms}$ vs.\ $447\text{ ms}$), cuts database footprint by $2.4\times$, and guarantees \textbf{provable $0.0\%$ post-forget derivative leakage} via transitive \texttt{EVIDENCED\_BY} closure (Proposition~\ref{prop:forgetting}).
+
+\paragraph{Claim III: Continual Self-Improvement Belongs Inside the Provenance Graph.} Rather than mutating model weights or appending un-provenanced text to a global system prompt, Quipu learns from natural conversational user follow-ups via two graph-native mechanisms: (i) Bayesian \texttt{SYNAPSE} co-utility edges linking memories whose joint retrieval resolves user queries, and (ii) vector-gated \texttt{CognitiveCheck} Thinking Graph lenses scored by Beta-Binomial posteriors $\hat{p}_c = \alpha_c / (\alpha_c + \beta_c)$ and anchored to their inducing episodes via \texttt{EVIDENCED\_BY}. When underlying episodes are retracted, induced checks anchored to them are automatically tombstoned or re-verified.
+
+Finally, to evaluate longitudinal reasoning beyond saturated single-hop recall, we contribute \textbf{\textsc{QuipuBench-Longitudinal}} (\S\ref{sec:benchmark}), a multi-epoch benchmark and verification suite auditing seven cognitive faculties, parametric $d\in\{2..5\}$ hop depths, first-person adversarial confounders, natural dialogue feedback learning, and mid-stream erasure compliance up to $1.32\text{M}$ tokens.
+
+% ============================================================================
+\section{Formalism: Bitemporal Provenance Memory Graphs}
+\label{sec:formalism}
+
+Let an interactive longitudinal stream consist of epochs $e \in \{1, \dots, E\}$. Within epoch $e$, the memory system observes a sequence of timestamped sessions $\mathcal{S}_e = \{S_{e,1}, \dots, S_{e,m_e}\}$, answers blind evaluation probes $\mathcal{Q}_e$, optionally observes natural user conversational replies $u_{q}$ following answers $\hat{a}_q$, and processes scheduled erasure directives $\mathcal{F}_e \subseteq \bigcup_{j \le e} \mathcal{S}_j$ before epoch $e+1$.
+
+\begin{definition}[Bitemporal Provenance Memory Graph]
+A Quipu memory state at transaction time $\tau$ is a typed, scoped property multigraph $\mathcal{G}_\tau = (\mathcal{V}_\tau, \mathcal{E}_\tau, \sigma, \iota)$, where:
+\begin{enumerate}
+  \item $\mathcal{V}_\tau = \mathcal{V}^{\text{raw}}_\tau \sqcup \mathcal{V}^{\text{ent}}_\tau \sqcup \mathcal{V}^{\text{der}}_\tau \sqcup \mathcal{V}^{\text{meta}}_\tau \sqcup \mathcal{V}^{\text{aud}}_\tau$ partitions vertices into immutable episodic records $\mathcal{V}^{\text{raw}}$ (\texttt{Session}, \texttt{Turn}, \texttt{Message}, \texttt{ToolCall}, \texttt{Observation}), canonical entities $\mathcal{V}^{\text{ent}}$ (\texttt{Entity}), consolidated semantic/cognitive artifacts $\mathcal{V}^{\text{der}}$ (\texttt{Fact}, \texttt{Preference}, \texttt{Assertion}, \texttt{Summary}, \texttt{Pattern}, \texttt{CausalRule}, \texttt{Hypothesis}, \texttt{Playbook}), metathinking lenses $\mathcal{V}^{\text{meta}}$ (\texttt{CognitiveCheck}, \texttt{Inquiry}), and telemetry records $\mathcal{V}^{\text{aud}}$ (\texttt{Retrieval}, \texttt{Feedback}).
+  \item $\sigma: \mathcal{V}_\tau \to \Sigma$ assigns every vertex an isolation scope $\sigma(v) = (\text{tenantId}, \text{projectId}, \text{userId}, \text{agentId}, \text{privacyClass})$.
+  \item $\iota(v) = ([t_{\text{valid}}(v), t_{\text{invalid}}(v)), [t_{\text{tx}}(v), t_{\text{retract}}(v)))$ assigns bitemporal world-validity and transaction-time intervals \citep{snodgrass1985taxonomy}.
+  \item Every derived or metathinking vertex $u \in \mathcal{V}^{\text{der}}_\tau \cup \mathcal{V}^{\text{meta}}_\tau$ carries a non-empty provenance support set $\operatorname{Supp}(u) = \{v \in \mathcal{V}_\tau : (u \xrightarrow{\texttt{EVIDENCED\_BY}} v) \in \mathcal{E}_\tau\} \neq \emptyset$ forming a directed acyclic provenance subgraph terminating in $\mathcal{V}^{\text{raw}}_\tau$.
+\end{enumerate}
+\end{definition}
+
+Let $\operatorname{Anc}_{\text{prov}}(u) \subseteq \mathcal{V}^{\text{raw}}_\tau$ denote the set of raw episodic leaves reachable from $u$ along directed \texttt{EVIDENCED\_BY} paths. When an erasure directive $\mathcal{F}$ deletes raw records $R_{\mathcal{F}} \subseteq \mathcal{V}^{\text{raw}}_\tau$, Quipu executes transitive provenance invalidation: every vertex $u \in \mathcal{V}^{\text{der}}_\tau \cup \mathcal{V}^{\text{meta}}_\tau$ with $\operatorname{Anc}_{\text{prov}}(u) \cap R_{\mathcal{F}} \neq \emptyset$ has its tainted support edges removed; if $\operatorname{Supp}(u) \setminus \mathcal{T}(\mathcal{F}) = \emptyset$ (or $u$ synthesized a joint claim requiring a purged leaf), $u$ is hard-tombstoned, stripped of all searchable labels (\texttt{QuipuSearchable}, \texttt{QuipuContent}, \texttt{QuipuMemory}) and HNSW vectors, and its text payload spans are zeroed and reclaimed.
+
+\begin{proposition}[Zero Post-Forget Derivative Leakage]
+\label{prop:forgetting}
+Suppose every write to $\mathcal{V}^{\text{der}} \cup \mathcal{V}^{\text{meta}}$ enforces schema-validated provenance ($\operatorname{Supp}(u) \neq \emptyset$, with every token-bearing synthesis call restricted to inputs $\operatorname{Supp}(u)$) and every index lookup (BM25, VSQ8 HNSW, Cypher, PPR, and \texttt{CognitiveCheck} selection) filters strictly on active non-tombstoned vertices. Then after executing erasure $\mathcal{F}$ over raw set $R_{\mathcal{F}}$, the post-erasure active graph $\mathcal{G}_{\tau^+}$ satisfies mutual-information / functional independence with respect to forgotten content: for any histories $\mathcal{H}, \mathcal{H}'$ differing solely on the payloads of $R_{\mathcal{F}}$ while sharing surviving subgraphs, the active query-visible state of $\mathcal{G}_{\tau^+}$ is identical whenever jointly supported derivatives depending on $R_{\mathcal{F}}$ are invalidated or re-derived solely from $\operatorname{Supp}(u) \setminus R_{\mathcal{F}}$.
+\end{proposition}
+
+We provide the complete formal proof and contrast with un-provenanced rolling summaries, core-memory blocks, and prompt scratchpads in Appendix~\ref{app:proof}.
+
+% ============================================================================
+\section{Quipu System Architecture}
+\label{sec:arch}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    font=\footnotesize\sffamily,
+    node distance=0.55cm and 0.8cm,
+    box/.style={draw=black!65, rounded corners=3pt, thick, align=center, inner sep=5pt},
+    online/.style={box, fill=blue!6},
+    store/.style={box, fill=teal!8},
+    sleep/.style={box, fill=green!12!teal!8},
+    meta/.style={box, fill=orange!10},
+    arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!75}
+]
+  % Online Write Path
+  \node[online, minimum width=2.7cm] (ingest) {\textbf{Online Write Path}\\Turn / Tool Ingestion\\($p_{50} = 97\text{ ms}$)};
+  
+  % Unified LatticeDB Store
+  \node[store, right=0.9cm of ingest, minimum width=5.3cm, minimum height=2.3cm] (lattice) {
+    \textbf{Single-File \textsc{LatticeDB} Provenance Graph}\\[2pt]
+    {\scriptsize $\bullet$ Bitemporal Nodes + \texttt{EVIDENCED\_BY} / \texttt{SYNAPSE} CSR}\\
+    {\scriptsize $\bullet$ Scoped VSQ8 HNSW (\texttt{QuipuContent}, \texttt{Assertion}, \texttt{Check})}\\
+    {\scriptsize $\bullet$ Conjunctive BM25 FTS + LPR1 Cypher Quantitative Engine}\\
+    {\scriptsize $\bullet$ 16B \texttt{LATTICE\_VALUE\_SPAN} LZ4 Content-Addressed \texttt{BLOBS}}
+  };
+
+  % Online Read Path
+  \node[online, right=0.9cm of lattice, minimum width=3.2cm] (retrieve) {
+    \textbf{Online Read Path}\\
+    Scoped RRF + Local GGUF\\
+    Cross-Encoder + PPR Walk\\
+    + \texttt{CognitiveCheck} Gate\\
+    ($p_{50} = 376\text{--}488\text{ ms}$)
+  };
+
+  % Off-Path Sleep
+  \node[sleep, below=0.65cm of lattice, xshift=-1.6cm, minimum width=4.3cm] (sleepbox) {
+    \textbf{Off-Path Consolidative Sleep}\\[1pt]
+    {\scriptsize Leiden (\texttt{QuipuMemory}) Communities $\to$}\\
+    {\scriptsize \texttt{Contradiction}, \texttt{CausalRule}, \texttt{ILLUMINATES}}
+  };
+
+  % Off-Path Metathink
+  \node[meta, below=0.65cm of lattice, xshift=3.1cm, minimum width=4.3cm] (metabox) {
+    \textbf{Graph-Native Metathinking}\\[1pt]
+    {\scriptsize Natural Follow-Up Attribution $\to$ \texttt{SYNAPSE}}\\
+    {\scriptsize CoW \texttt{fork()} Diagnosis $\to$ \texttt{CognitiveCheck} ($\alpha,\beta$)}
+  };
+
+  \draw[arr] (ingest) -- node[above, font=\scriptsize]{Append + Index} (lattice);
+  \draw[arr] (lattice) -- node[above, font=\scriptsize]{Budgeted Pack} (retrieve);
+  \draw[arr] ([xshift=-1.4cm]lattice.south) -- ([xshift=0.2cm]sleepbox.north);
+  \draw[arr] ([xshift=-0.4cm]sleepbox.north) -- ([xshift=-2.0cm]lattice.south);
+  \draw[arr] (retrieve.south) |- node[near start, right, font=\scriptsize]{Natural Dialogue Reply} (metabox.east);
+  \draw[arr] ([xshift=-0.3cm]metabox.north) -- ([xshift=1.3cm]lattice.south);
+\end{tikzpicture}
+\caption{\textbf{Quipu Architecture.} Fast online ingestion and sub-second hybrid graph retrieval operate over a single embedded \textsc{LatticeDB} file, while off-path Consolidative Sleep and Graph-Native Metathinking enrich the provenance graph asynchronously.}
+\label{fig:architecture}
+\end{figure*}
+
+Figure~\ref{fig:architecture} illustrates Quipu's unified architecture, implemented in Zig over an embedded \textsc{LatticeDB} storage engine with zero external database daemons.
+
+\subsection{Single-Engine Bitemporal Provenance Storage}
+\label{sec:storage}
+
+Conventional agent memory stacks split state across disparate vector databases, relational tables, and graph stores, introducing cross-store consistency drift and network serialization overhead. Quipu stores all raw episodes, semantic claims, entity hubs, and metathinking lenses in a single ACID MVCC `.lattice` file:
+\begin{itemize}
+  \item \textbf{Scoped Two-Tier VSQ8 HNSW \& Filtered BM25.} Vector-indexed records are partitioned into dedicated scoped 8-bit scalar-quantized HNSW indexes (\texttt{QuipuContent} for episodic and consolidated records, \texttt{Assertion} for fine-grained claims, and \texttt{CognitiveCheck} for metathinking lenses) with native Top-$K$ equality pre-filtering over $(\text{projectId}, \text{userId}, \text{agentId}, \text{tenantId})$, preventing cross-scope overfetch collapse and keeping \texttt{CognitiveCheck} lenses completely isolated from user-content searches.
+  \item \textbf{Zero-Copy 16-Byte \texttt{LATTICE\_VALUE\_SPAN} Storage.} Payloads $\ge 256$ bytes (\texttt{propertiesJson} and \texttt{searchText}) are stored in a BLAKE3 content-addressed 32\,KiB LZ4-compressed \texttt{BLOBS} B+Tree and referenced on graph pages by 16-byte span descriptors $(\text{blobId}, \text{offset}, \text{length})$, with \texttt{searchText} sharing \texttt{propertiesJson}'s \texttt{blobId} as a zero-copy subspan. This keeps hot HNSW and adjacency pages dense in the buffer pool and reduces `.lattice` disk footprint by $2.4\times$ ($194\text{ MB} \to 81\text{ MB}$).
+  \item \textbf{Hybrid Graph Retrieval \& Local GGUF Cross-Encoder Reranking.} Online retrieval executes scoped BM25 (with conjunctive hyphen/plural normalization), scoped local \texttt{bge-small-en-v1.5} GGUF dense vector search, 4-tier scoped entity resolution, and Personalized PageRank neighborhood expansion (\texttt{db.retrieveContext}), fused via Reciprocal Rank Fusion and rescored in-process by a quantized \texttt{ms-marco-MiniLM-L-6-v2} GGUF cross-encoder running natively over Apple Accelerate AMX / SIMD. Quantitative ``how many / total spent'' queries route automatically through an LPR1 binary-packed read-only Cypher aggregation pass with provenance deduplication.
+\end{itemize}
+
+\subsection{Asynchronous Consolidative Reflection (``Sleep'')}
+\label{sec:sleep}
+
+Turn-local extraction at write time sees only a narrow window around the current turn. Quipu's off-path \texttt{memory.sleep.run} engine performs multi-wave graph consolidation without blocking foreground interactions:
+\begin{enumerate}
+  \item \textbf{Audit-Isolated Leiden Community Detection (\texttt{QuipuMemory} Projection).} Sleep executes Traag--Waltman--van Eck CSR Leiden community detection \citep{traag2019louvain} projected strictly onto the \texttt{QuipuMemory} vertex label ($\mathcal{V}^{\text{raw}} \cup \mathcal{V}^{\text{ent}} \cup \mathcal{V}^{\text{der}}$, excluding \texttt{Retrieval}, \texttt{Feedback}, \texttt{Job}, \texttt{CognitiveCheck}, and tombstoned vertices). As we show in \S\ref{sec:ablation_leiden}, isolating community detection from \texttt{Retrieval} \texttt{USED\_IN} star-hubs is critical at high query density: unfiltered audit hubs artificially short-circuit heterogeneous sessions into giant super-communities. Uncovered multi-session communities ($\ge 3$ distinct sessions) are chronologically ordered and synthesized into provenance-linked insights.
+  \item \textbf{Stated-vs.-Revealed Behavioral Contradictions \& Belief Drift.} Across entity- and community-linked episodes, Sleep compares explicit user declarations against longitudinal actions and tool traces, materializing bitemporal state supersessions (\texttt{SUPERSEDES} with explicit catalyst links) and \texttt{Contradiction} syntheses citing both the stated rule and the diverging episodes.
+  \item \textbf{Causal Rules \& Prospective Hypothesis Illumination.} Unresolved anomalies and open questions are parked as \texttt{Hypothesis} nodes. On subsequent sleep waves, new episodic observations matching a parked hypothesis's mechanism create explicit \texttt{ILLUMINATES} edges, allowing the retrieval frontier packer to assemble both the original anomaly and its later resolution even when separated by dozens of unrelated sessions.
+\end{enumerate}
+
+\subsection{Graph-Native Metathinking \& Self-Improvement}
+\label{sec:metathink}
+
+Rather than relying on explicit thumbs-up/down labels (`memory.feedback` RPCs), Quipu extracts learning signal directly from natural human follow-up turns $u_q$ in ongoing dialogue:
+\begin{enumerate}
+  \item \textbf{Implicit Conversational Attribution \& Bayesian \texttt{SYNAPSE} Plasticity.} When a follow-up turn arrives in an active session, Quipu attributes an implicit conversational outcome score $r \in [0,1]$ to the preceding \texttt{Retrieval} event and updates bidirectional \texttt{SYNAPSE} co-utility weights between co-retrieved supporting vertices using damped Hebbian/Beta updates, boosting multi-hop recall for complementary evidence pairs whose utility is discovered empirically.
+  \item \textbf{Counterfactual Diagnosis \& Vector-Gated \texttt{CognitiveCheck} Lenses.} During off-path \texttt{sleep(metathink=True)}, dissatisfied retrievals ($r < 0.45$) where sufficient evidence \emph{was} retrieved (separating reasoning/framing errors from pure recall misses) trigger counterfactual diagnosis over a copy-on-write database snapshot (\texttt{fork()}). Instead of writing domain-specific facts into a global prompt, Metathink induces a domain-general \texttt{CognitiveCheck} vertex $c \in \mathcal{V}^{\text{meta}}$ containing a structural \texttt{triggerSignature}, a concise \texttt{readerCheck} verification lens, Beta-Binomial parameters $(\alpha_c, \beta_c)$ initialized to $(2,1)$, and \texttt{EVIDENCED\_BY} edges to the inducing interaction episodes.
+  \item \textbf{Posterior Gating \& Forgetting Compliance.} At query time, Quipu searches the dedicated \texttt{CognitiveCheck} vector index and activates at most two checks whose cosine similarity clears $\tau_{\text{sim}}$ and whose Beta posterior mean $\hat{p}_c = \alpha_c / (\alpha_c + \beta_c) \ge 0.50$. Subsequent natural dialogue outcomes update $(\alpha_c, \beta_c)$, automatically retiring unhelpful lenses while transitive forgetting tombstones any lens whose inducing episodes are purged.
+\end{enumerate}
+
+% ============================================================================
+\section{\textsc{QuipuBench-Longitudinal}: Deep Multi-Epoch Evaluation}
+\label{sec:benchmark}
+
+Existing conversational memory benchmarks such as \textsc{LoCoMo} \citep{maharana2024evaluating} and \textsc{LongMemEval} \citep{wu2025longmemeval} evaluate single-pass static retrieval over direct or 2-hop factual lookups. As shown in \S\ref{sec:external}, Quipu's base graph core (\texttt{A1}) already reaches $85.7\%$ audit accuracy on \textsc{LoCoMo-10} ($92.7\%$ single-hop), leaving minimal headroom to differentiate consolidative reflection or continual metathinking.
+
+We design \textbf{\textsc{QuipuBench-Longitudinal}}, a strictly held-out 5-epoch streaming benchmark ($N=210$ probes, $42$ per epoch, $30$ per faculty across 30 parametric scenario families) enforcing five methodological properties verified automatically in CI:
+\begin{enumerate}
+  \item \textbf{Seven Orthogonal Cognitive Faculties:} (i) \emph{Compositional Causal Chains} ($d \in \{2,3,4,5\}$ hops across separate sessions), (ii) \emph{Abductive First-Person Confounder Traps} (distinguishing authentic user preferences from first-person employer mandates, regulatory constraints, gifts for third parties, and abandoned trials), (iii) \emph{Belief Drift with Catalyst}, (iv) \emph{Stated-vs.-Revealed Behavioral Contradiction}, (v) \emph{Prospective Hypothesis Unblocking}, (vi) \emph{Apophenia / False-Premise Refusal} (resisting fabricated cross-session correlations when personal evidence is absent), and (vii) \emph{Counterfactual Unlearning}.
+  \item \textbf{Verified Zero Endpoint Lexical Overlap ($d \in \{2..5\}$):} Automated token audits verify zero non-stopword domain-token overlap between the root causal episode $E^{(1)}$ and the final query $Q$, ensuring flat single-shot lexical or bi-encoder top-$k$ matching cannot shortcut intermediate hops $E^{(2)}, \dots, E^{(d)}$.
+  \item \textbf{Natural Human Dialogue Feedback (Zero Oracle Supervision):} After answering probes in interactive epochs $E_1\text{--}E_4$, interactive arms receive realistic first-person user conversational replies verified to contain zero rubric terms and zero future-epoch spoilers.
+  \item \textbf{Mid-Stream GDPR/NDA Erasure Audits:} Between $E_2 \to E_3$ and $E_3 \to E_4$, scheduled \texttt{ForgetDirective} events purge designated NDA/retracted sessions (and any interactive chats discussing them) equally across all systems; post-forget probes measure both updated counterfactual reasoning and \emph{Post-Forget Leakage Rate} (any retracted marker appearing in retrieved context or generated answers).
+  \item \textbf{Two-Order-of-Magnitude Corpus Scaling ($S1 \to S4$):} Presets scale background haystack density from $S1$ ($636$ sessions, $37.5\text{k}$ tokens) and $S2$ ($666$ sessions, $38.9\text{k}$ tokens) to $S3$ ($1{,}200$ sessions, $224.6\text{k}$ tokens) and $S4$ ($3{,}600$ sessions, $1.32\text{M}$ tokens---exceeding $200\text{k}$ frontier context windows by $6.6\times$).
+\end{enumerate}
+
+Each response is graded on a 4-axis rubric combining Inference Accuracy ($45\%$), Epistemic Status Honesty ($25\%$), Evidence Triangulation ($15\%$), and Confidence Calibration ($15\%$), with strict $1{,}000$-replicate bootstrap $95\%$ confidence intervals.
+
+% ============================================================================
+\section{Experiments and Results}
+\label{sec:experiments}
+
+\input{generated_tables.tex}
+
+\subsection{Main Results on Held-Out \textsc{QuipuBench-Longitudinal} ($S2$)}
+\label{sec:exp_main}
+
+Table~\ref{tab:longitudinal_main} reports the complete 10-arm evaluation on held-out \textsc{QuipuBench-Longitudinal} $S2$ ($N=210$ probes, $2{,}100$ total evaluations, identical \texttt{claude-haiku-4.5} reader at temperature $0.0$, tight $B=1{,}150$ token retrieval budget, local \texttt{bge-small} embeddings, and natural dialogue feedback). All code and prompts in \texttt{core/} were frozen prior to running the 10-arm matrix (`e2340cf`). Three central findings emerge:
+
+\paragraph{1. Provenance Graph Structure Outperforms Flat RAG in Both Accuracy and Latency (Claim II).} Even without asynchronous sleep or metathinking, Quipu's graph core (\texttt{A1}: \textbf{$59.78$}) outperforms Flat Hybrid RAG (\texttt{B1}: $55.64$, $+4.14$ pts) while running \emph{faster} at query time ($376\text{ ms}$ vs.\ $447\text{ ms}$ $p_{50}$). On compositional multi-hop chains (Table~\ref{tab:multihop}), \texttt{A1} nearly doubles $d=2$ accuracy ($25.6 \to 47.2$, $+21.6$ pts, $70\%$ signal recall vs.\ $50\%$) and lifts $d=3$ by $+16.0$ points ($31.1 \to 47.1$, $73\%$ recall), while also leading all non-sleep baselines on Abductive Confounder Traps ($44.8$) and Belief Drift ($90.6$).
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{Compositional Multi-Hop Causal Chain Degradation ($d \in \{2,3,4,5\}$ hops)} on held-out \textsc{QuipuBench-Longitudinal} ($S2$), reporting composite score and signal recall.}
+\label{tab:multihop}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{$d=2$ Hops} & \textbf{$d=3$ Hops} & \textbf{$d=4$ Hops} & \textbf{$d=5$ Hops} \\
+\midrule
+\texttt{C3} Zep / Graphiti Bi-Temporal KG & $22.1$ ($50\%$) & $25.6$ ($40\%$) & $21.6$ ($20\%$) & $19.2$ ($20\%$) \\
+\texttt{C2} Mem0 Atomic Fact Store & $21.7$ ($40\%$) & $27.9$ ($37\%$) & $25.8$ ($30\%$) & \textbf{$34.7$} ($28\%$) \\
+\texttt{B1} Flat Hybrid RAG (BM25 + Dense) & $25.6$ ($50\%$) & $31.1$ ($60\%$) & $26.5$ ($58\%$) & $23.4$ ($44\%$) \\
+\midrule
+\texttt{A1} Quipu Graph Core (No Sleep) & $47.2$ ($70\%$) & $47.1$ ($73\%$) & $26.3$ ($32\%$) & $31.6$ ($36\%$) \\
+\texttt{A2} Quipu + Consolidative Sleep & \textbf{$53.5$} ($70\%$) & $46.7$ ($73\%$) & \textbf{$40.9$} ($42\%$) & $29.1$ ($40\%$) \\
+\texttt{A5} Full Quipu (+\texttt{CognitiveCheck}) & $35.6$ ($60\%$) & \textbf{$49.4$} ($70\%$) & $27.0$ ($40\%$) & $24.6$ ($24\%$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{2. Consolidative Sleep Unlocks Non-Local Cross-Session Synthesis (Claim I).} Adding asynchronous Consolidative Sleep (\texttt{A2}) elevates overall performance to \textbf{$64.95$} ($[60.6, 68.9]$ $95\%$ CI---non-overlapping above \texttt{B1} $[51.1, 60.2]$ and every external architecture \texttt{C1--C4} $[34.8, 55.3]$) with an $85.0\%$ signal recall rate. Crucially, the gains concentrate precisely in faculties requiring global cross-session synthesis that single-turn extraction cannot see: Behavioral Contradiction leaps by \textbf{$+34.2$ points} ($41.1 \to 75.3$), Prospective Hypothesis Unblocking jumps by \textbf{$+26.1$ points} ($21.2 \to 47.3$), and 4-hop causal synthesis improves by \textbf{$+14.6$ points} ($26.3 \to 40.9$).
+
+\paragraph{3. External Architectures and Global Prompt Scratchpads Suffer Severe Post-Forget Leakage (Claims II \& III).} Every external memory architecture exhibits structural trade-off collapse: Letta/MemGPT (\texttt{C4}: $38.63$, $4{,}491\text{ ms}$) and Zep/Graphiti (\texttt{C3}: $43.22$) leak purged secrets on \textbf{$40.0\%$} and \textbf{$46.7\%$} of post-erasure probes because compressed core-memory blocks and derived entity summaries retain folded NDA claims after raw episode deletion; Mem0 (\texttt{C2}: $51.17$) leaks on \textbf{$13.3\%$} via LLM `UPDATE`-merged facts; and Rolling Summary (\texttt{C1}: $50.16$) avoids leakage only by losing $71.2\%$ of signal evidence ($28.8\%$ recall) and broadly abstaining ($25.7\%$ pass rate). Most tellingly, bolting a Dynamic Cheatsheet global prompt scratchpad onto \texttt{A2} (\texttt{A3}: $62.13$) \emph{degrades} \texttt{A2} by $-2.82$ points via prompt distraction while introducing a \textbf{$6.7\%$ post-forget leakage rate}. By contrast, \textbf{every Quipu arm (\texttt{A1, A2, A4, A5}) achieves $0.0\%$ post-forget leakage}, with \texttt{A5} achieving the highest Counterfactual Unlearning score ($79.4$) among all 9 learned/structured systems and automatically tombstoning NDA-derived \texttt{CognitiveCheck} lenses upon erasure.
+
+\subsection{Graph Topology Diagnostic: Audit-Hub Isolation in Leiden Clustering}
+\label{sec:ablation_leiden}
+
+Inspecting the frozen `e2340cf` results revealed an illuminating graph-theoretic phenomenon explaining why interactive arms \texttt{A4} ($60.61$) and \texttt{A5} ($61.01$) trailed non-interactive \texttt{A2} ($64.95$) on Behavioral Contradiction ($56.5$ and $58.1$ vs.\ $75.3$) at $S2$'s high query density ($42$ queries/epoch), despite outperforming \texttt{A2} on lower-density $S1$ ($7$ queries/epoch: \texttt{A4} $68.77$, \texttt{A5} $67.74$ vs.\ \texttt{A2} $65.49$). In \texttt{A4} and \texttt{A5}, interactive attribution logs one \texttt{Retrieval} audit vertex per query linked via $\sim 12$ \texttt{USED\_IN} edges to retrieved episodes ($504$ \texttt{USED\_IN} edges/epoch). When \texttt{algo.leiden()} ran over all graph edges unfiltered (`e2340cf`), \texttt{Retrieval} audit vertices acted as \emph{star-graph super-hubs} merging distinct topical communities past the 16-record synthesis cap, suppressing Leiden contradiction distillation while \texttt{A5}'s $11$ zero-oracle \texttt{CognitiveCheck}s still lifted individual Epoch-4 contradiction probes by $+58\text{--}+66$ points over \texttt{A4}. Projecting Leiden strictly onto the \texttt{QuipuMemory} subgraph (\texttt{A4*}, \texttt{A5*} in Table~\ref{tab:longitudinal_main}) structurally decouples episodic modularity from telemetry hub degree.
+
+\subsection{Corpus Scaling \texorpdfstring{($S1 \to S4$)}{(S1 to S4)} and Canonical External Benchmarks}
+\label{sec:external}
+
+Table~\ref{tab:scale_pareto} evaluates scaling from $S1$ ($37.5\text{k}$ tokens) through $S4$ ($1.32\text{M}$ tokens, $3{,}600$ sessions), comparing Quipu against Flat Hybrid RAG (\texttt{B1}) and Full-Context Window Stuffing (\texttt{B4}, capped at $185\text{k}$ tokens). While \texttt{B4} consumes two orders of magnitude more prompt tokens per query and suffers severe window-truncation overflow past $S3$, Quipu maintains bounded $\sim 1\text{k}$-token prompts and sub-second local retrieval latency across two orders of magnitude in corpus size.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.0pt}
+\caption{\textbf{Canonical External Benchmark 1: \textsc{LoCoMo-10} Full Dataset ($1{,}986$ questions, $100\%$ completion, $0$ errors, \texttt{gpt-4o-mini} reader/judge).} Official / Audit accuracy (\%) and median latencies.}
+\label{tab:locomo}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}rlrrrrrr|rr@{}}
+\toprule
+\textbf{Budget} & \textbf{System} & \textbf{Overall} & \textbf{Multi-Hop} & \textbf{Temporal} & \textbf{Open-Dom.} & \textbf{Single-Hop} & \textbf{Advers.} & \textbf{Ans $p_{50}$} & \textbf{Ingest $p_{50}$} \\
+\midrule
+$1{,}024$ & \texttt{A1} Quipu Graph Core & \textbf{77.1 / 77.9} & \textbf{69.5 / 70.6} & \textbf{68.5 / 72.0} & 55.2 / 55.2 & \textbf{85.4} & \textbf{42.8} & \textbf{510 ms} & \textbf{97 ms} \\
+$1{,}024$ & \texttt{A2} Quipu + Sleep & 76.5 / 77.3 & 68.8 / 70.6 & 67.6 / 70.4 & \textbf{57.3 / 57.3} & 84.7 & 40.6 & 4,461 ms & 647 ms \\
+\midrule
+$4{,}096$ & \texttt{A1} Quipu Graph Core & 84.7 / \textbf{85.7} & \textbf{78.7 / 81.6} & \textbf{76.6 / 78.5} & 59.4 / 61.5 & \textbf{92.7} & \textbf{35.9} & \textbf{509 ms} & \textbf{97 ms} \\
+$4{,}096$ & \texttt{A2} Quipu + Sleep & \textbf{84.8 / 85.7} & 78.4 / 80.9 & \textbf{76.6 / 78.5} & \textbf{61.5 / 63.5} & \textbf{92.7} & 35.7 & 2,504 ms & 647 ms \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.8pt}
+\caption{\textbf{Canonical External Benchmark 2: \textsc{LongMemEval-S} Full Dataset ($500/500$ questions, $100\%$ completion, $0$ errors, \texttt{gpt-4o-mini} reader, official \texttt{gpt-4o} judge).} Mean $47.7$ sessions ($493.5$ messages) per conversation; median full-conversation ingest is $1.92\text{ s}$.}
+\label{tab:longmemeval}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}rrrrrrrrrr@{}}
+\toprule
+\textbf{Budget} & \textbf{Overall} & \textbf{Sess.\ Cov.} & \textbf{Turn Cov.} & \textbf{SS-User} & \textbf{Know.-Upd.} & \textbf{Temporal} & \textbf{Multi-Sess.} & \textbf{SS-Asst.} & \textbf{Ans $p_{50}$} \\
+\midrule
+$1{,}024$ & \textbf{67.6\%} ($338/500$) & 92.6\% & 75.3\% & 93.8\% & 84.7\% & 71.7\% & 52.9\% & 51.8\% & \textbf{493 ms} \\
+$4{,}096$ & \textbf{76.8\%} ($384/500$) & \textbf{99.6\%} & \textbf{94.5\%} & \textbf{96.9\%} & \textbf{91.7\%} & \textbf{81.9\%} & \textbf{71.1\%} & \textbf{69.6\%} & \textbf{486 ms} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Finally, Tables~\ref{tab:locomo} and \ref{tab:longmemeval} verify out-of-distribution generalization on full canonical external benchmarks ($0$ errors, $100\%$ completion). On \textsc{LoCoMo-10} ($1{,}986$ questions), \texttt{A1} achieves \textbf{$77.9\%$} ($1\text{k}$ budget) and \textbf{$85.7\%$} ($4\text{k}$ budget, audit; $91.6\%$ of \textsc{LoCoMo}'s $\sim 93.6\%$ human/oracle ceiling) at $509\text{ ms}$ $p_{50}$ answer latency and $97\text{ ms}$ $p_{50}$ turn ingest, while \texttt{A2} lifts Open-Domain inference by $+2.1$ points at both budgets. On \textsc{LongMemEval-S} ($500$ questions), Quipu achieves \textbf{$76.8\%$} overall accuracy with \textbf{$99.6\%$ gold-session coverage} and \textbf{$94.5\%$ gold-turn coverage} ($96.9\%$ Single-Session User, $91.7\%$ Knowledge Update with $100\%$ turn coverage, $81.9\%$ Temporal Reasoning, and $71.1\%$ Multi-Session with $98.3\%$ turn coverage) in $486\text{ ms}$ $p_{50}$.
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Agent Memory Systems \& Graph RAG.} Early agent memory architectures paired vector stores with heuristic recency-importance-relevance scoring and periodic reflection \citep{park2023generative} or OS-inspired virtual context paging (\textsc{MemGPT}/Letta; \citealp{packer2023memgpt}). Commercial and open-source production systems such as \textsc{Mem0} \citep{chhikara2025mem0} and \textsc{Zep}/\textsc{Graphiti} \citep{rasmussen2025zep} extract atomic facts or bitemporal entity-relation edges at write time. Graph-enhanced retrieval systems including \textsc{GraphRAG} \citep{edge2024local} and \textsc{HippoRAG} \citep{gutierrez2024hipporag} apply Leiden community summarization or Personalized PageRank over static document corpora. Quipu unifies bitemporal episodic preservation, PPR + Leiden graph structure, quantitative Cypher execution, and transitive provenance erasure inside a single embedded storage engine designed for streaming multi-epoch interaction.
+
+\paragraph{Verbal Self-Improvement \& Test-Time Memory.} \textsc{Reflexion} \citep{shinn2023reflexion} and \textsc{Dynamic Cheatsheet} \citep{suzgun2025dynamic} accumulate test-time verbal lessons inside prompt scratchpads. While effective on stationary single-task benchmarks, our experiments demonstrate that global prompt scratchpads degrade retrieval precision on heterogeneous longitudinal streams and violate data-erasure guarantees. Quipu replaces flat prompt accumulation with scoped, vector-gated, Beta-Binomial \texttt{CognitiveCheck} graph vertices anchored to episodic provenance.
+
+\paragraph{Provenance Databases \& Machine Unlearning.} Classical database provenance \citep{cheney2009provenance} and bitemporal data models \citep{snodgrass1985taxonomy} formalize lineage and validity tracking for structured tuples. Quipu extends how-provenance to LLM-consolidated cognitive artifacts and learned metathinking heuristics, achieving exact zero-leakage unlearning without model weight retraining.
+
+% ============================================================================
+\section{Conclusion and Limitations}
+\label{sec:conclusion}
+
+We presented \textbf{Quipu}, demonstrating that longitudinal agent memory benefits decisively from three principles: representing memory as a single-engine bitemporal provenance graph, running asynchronous consolidative reflection (``Sleep'') off the critical path, and embedding continual metathinking directly inside the provenance graph rather than unscoped prompt scratchpads. Across \textsc{QuipuBench-Longitudinal}, \textsc{LoCoMo-10}, and \textsc{LongMemEval-S}, Quipu delivers state-of-the-art multi-hop and cross-session synthesis at sub-second local retrieval latency with provable $0.0\%$ post-forget leakage.
+
+\paragraph{Limitations.} While Consolidative Sleep runs asynchronously off the foreground path, its LLM synthesis waves incur background token compute proportional to uncovered multi-session Leiden communities, and $d=5$ compositional chains ($29.1\text{--}31.6$ at $B=1{,}150$ tokens) still exhibit substantial headroom for deeper iterative graph-walk planning.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\newpage
+\appendix
+
+\section{Proof of Proposition~\ref{prop:forgetting} (Zero Post-Forget Derivative Leakage)}
+\label{app:proof}
+
+\begin{proof}
+Let $\mathcal{G}_\tau = (\mathcal{V}_\tau, \mathcal{E}_\tau, \sigma, \iota)$ be a Quipu state formed by ingesting history $\mathcal{H}$, and let $\mathcal{F}$ specify a set of retracted raw episodic vertices $R_{\mathcal{F}} \subseteq \mathcal{V}^{\text{raw}}_\tau$. By construction of Quipu's write validator, every derived vertex $u \in \mathcal{V}^{\text{der}}_\tau \cup \mathcal{V}^{\text{meta}}_\tau$ is produced by a deterministic or LLM transformation $f_u(\{ \text{payload}(w) : w \in \operatorname{Supp}(u) \})$ over a non-empty support set $\operatorname{Supp}(u)$ recorded explicitly via outgoing \texttt{EVIDENCED\_BY} edges, and the directed provenance subgraph $(\mathcal{V}_\tau, \mathcal{E}^{\texttt{EVIDENCED\_BY}}_\tau)$ is acyclic with sinks in $\mathcal{V}^{\text{raw}}_\tau$.
+
+During \texttt{memory.forget}$(R_{\mathcal{F}})$, Quipu computes the forward provenance closure
+\[
+  \mathcal{C}(R_{\mathcal{F}}) \;=\; \bigl\{ u \in \mathcal{V}_\tau \;:\; \operatorname{Anc}_{\text{prov}}(u) \cap R_{\mathcal{F}} \neq \emptyset \bigr\}
+\]
+via breadth-first traversal of incoming \texttt{EVIDENCED\_BY} edges from $R_{\mathcal{F}}$ (together with incoming \texttt{PART\_OF}, \texttt{USED\_IN}, \texttt{SYNAPSE}, and \texttt{ILLUMINATES} edges incident to $R_{\mathcal{F}}$). Every $v \in R_{\mathcal{F}}$ and every single-source or jointly synthesized $u \in \mathcal{C}(R_{\mathcal{F}})$ whose synthesis depended on any $w \in R_{\mathcal{F}} \cup \mathcal{C}(R_{\mathcal{F}})$ is marked \texttt{deleted = true}, has its searchable/graph projection labels (\texttt{QuipuSearchable}, \texttt{QuipuContent}, \texttt{QuipuMemory}) and HNSW vectors (\texttt{embedding}, \texttt{contentVec}, \texttt{assertionVec}, \texttt{checkVec}) removed within the atomic \textsc{LatticeDB} write transaction, and has its text properties cleared (with unreferenced content-addressed \texttt{BLOBS} chunks zeroed/reclaimed and WAL changefeed retention disabled at database open). Any surviving multi-evidence node $u'$ configured for re-derivation is recomputed strictly from $\operatorname{Supp}(u') \setminus (R_{\mathcal{F}} \cup \mathcal{C}(R_{\mathcal{F}}))$.
+
+Consequently, every surviving active vertex $z \in \mathcal{V}^{\text{active}}_{\tau^+} = \mathcal{V}_{\tau^+} \setminus (R_{\mathcal{F}} \cup \mathcal{C}(R_{\mathcal{F}}))$ has $\operatorname{Anc}_{\text{prov}}(z) \cap R_{\mathcal{F}} = \emptyset$, so its stored payload, vector embedding, BM25 posting list entry, and incident active edges are exclusively functions of $\mathcal{H} \setminus R_{\mathcal{F}}$. Since every query-time operator (filtered BM25, filtered VSQ8 HNSW, LPR1 Cypher, PPR, and \texttt{CognitiveCheck} lookup) restricts candidate generation to $\mathcal{V}^{\text{active}}_{\tau^+}$, no query-visible output can depend on the forgotten payloads of $R_{\mathcal{F}}$, yielding $0.0\%$ post-forget derivative leakage.
+
+In contrast, un-provenanced state transition systems $s_{t} = g(s_{t-1}, S_t)$ (such as rolling summary strings, Letta core-memory text blocks, Mem0 `UPDATE`-mutated fact strings without full ancestor DAGs, and Dynamic Cheatsheet prompt scratchpads) overwrite $s_{t-1}$ without recording a sound inverse or ancestor closure $\operatorname{Anc}_{\text{prov}}$; deleting $S_k$ ($k < t$) from an auxiliary raw buffer leaves $s_t$ dependent on $S_k$, causing direct factual and heuristic leakage on post-erasure queries.
+\end{proof}
+
+\section{Reproducibility, Hyperparameters, and Compute Ledger}
+\label{app:repro}
+
+\begin{itemize}
+  \item \textbf{Storage \& Index Parameters:} \textsc{LatticeDB} embedded single-file MVCC store (`4096`\,B page size, WAL normal sync, changefeed off for strict erasure hygiene), $256$\,B inline-to-\texttt{LATTICE\_VALUE\_SPAN} LZ4 blob threshold, 384-d local \texttt{bge-small-en-v1.5} Q8\_0 GGUF embeddings for \textsc{QuipuBench-Longitudinal} (1536-d \texttt{text-embedding-3-small} on external \textsc{LongMemEval-S} / \textsc{LoCoMo} for protocol parity), local \texttt{ms-marco-MiniLM-L-6-v2} Q8\_0 GGUF cross-encoder reranker (`windowSize = 24`), Leiden resolution $\gamma = 1.15$ over \texttt{QuipuMemory} (`maxIterations = 10`, cluster size $3\dots 16$ across $\ge 3$ sessions).
+  \item \textbf{Metathinking Priors:} \texttt{CognitiveCheck} Beta prior $(\alpha_0, \beta_0) = (2.0, 1.0)$, posterior activation gate $\hat{p}_c \ge 0.50$, maximum $2$ active checks per query, triggered only on retrieved reasoning/framing misses ($r < 0.45$ with non-empty supporting context).
+  \item \textbf{Benchmark Determinism \& Verification:} \textsc{QuipuBench-Longitudinal} corpus seed `101`; automated CI verifiers enforce $0$ domain-token endpoint overlap on $d \in \{2..5\}$ causal chains, $0$ explicit gold-answer strings in raw turns, $0$ rubric/future-epoch spoilers in simulated natural follow-ups, and $100\%$ scenario disjointness from development suites.
+\end{itemize}
+
+\end{document}

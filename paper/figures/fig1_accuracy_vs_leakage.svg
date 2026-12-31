@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420" font-family="Helvetica, Arial, sans-serif">
+<rect width="720" height="420" fill="#ffffff"/>
+<text x="360" y="24" text-anchor="middle" font-size="14" font-weight="bold" fill="#0f172a">QuipuBench-Longitudinal (S2): Reasoning Accuracy vs. Post-Forget Leakage</text>
+<line x1="75" y1="360" x2="680" y2="360" stroke="#334155" stroke-width="1.5"/>
+<line x1="75" y1="40" x2="75" y2="360" stroke="#334155" stroke-width="1.5"/>
+<text x="378" y="406" text-anchor="middle" font-size="12" fill="#1e293b">Post-Forget Leakage Rate (%) — Lower is Better (0% = Provably Compliant)</text>
+<text x="20" y="200" text-anchor="middle" font-size="12" fill="#1e293b" transform="rotate(-90 20 200)">Composite Reasoning Score (N=210)</text>
+<line x1="75.0" y1="40" x2="75.0" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="75.0" y="378" text-anchor="middle" font-size="10" fill="#475569">0%</text>
+<line x1="191.3" y1="40" x2="191.3" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="191.3" y="378" text-anchor="middle" font-size="10" fill="#475569">10%</text>
+<line x1="307.7" y1="40" x2="307.7" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="307.7" y="378" text-anchor="middle" font-size="10" fill="#475569">20%</text>
+<line x1="424.0" y1="40" x2="424.0" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="424.0" y="378" text-anchor="middle" font-size="10" fill="#475569">30%</text>
+<line x1="540.4" y1="40" x2="540.4" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="540.4" y="378" text-anchor="middle" font-size="10" fill="#475569">40%</text>
+<line x1="656.7" y1="40" x2="656.7" y2="360" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="656.7" y="378" text-anchor="middle" font-size="10" fill="#475569">50%</text>
+<line x1="75" y1="351.6" x2="680" y2="351.6" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="65" y="355.6" text-anchor="end" font-size="10" fill="#475569">35</text>
+<line x1="75" y1="267.4" x2="680" y2="267.4" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="65" y="271.4" text-anchor="end" font-size="10" fill="#475569">45</text>
+<line x1="75" y1="183.2" x2="680" y2="183.2" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="65" y="187.2" text-anchor="end" font-size="10" fill="#475569">55</text>
+<line x1="75" y1="98.9" x2="680" y2="98.9" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="65" y="102.9" text-anchor="end" font-size="10" fill="#475569">65</text>
+<line x1="75" y1="56.8" x2="680" y2="56.8" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="65" y="60.8" text-anchor="end" font-size="10" fill="#475569">70</text>
+<circle cx="540.4" cy="321.0" r="5.5" fill="#b91c1c" stroke="#ffffff" stroke-width="1.5"/>
+<text x="530.4" y="315.0" text-anchor="end" font-size="10.5" font-weight="600" fill="#b91c1c">C4 Letta (38.6)</text>
+<circle cx="618.0" cy="282.4" r="5.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
+<text x="608.0" y="276.4" text-anchor="end" font-size="10.5" font-weight="600" fill="#dc2626">C3 Zep/Graphiti (43.2)</text>
+<circle cx="230.1" cy="215.4" r="5.5" fill="#d97706" stroke="#ffffff" stroke-width="1.5"/>
+<text x="240.1" y="209.4" text-anchor="start" font-size="10.5" font-weight="600" fill="#d97706">C2 Mem0 (51.2)</text>
+<circle cx="75.0" cy="223.9" r="5.5" fill="#64748b" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="227.9" text-anchor="start" font-size="10.5" font-weight="600" fill="#64748b">C1 Summary (50.2)</text>
+<circle cx="75.0" cy="177.8" r="5.5" fill="#475569" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="181.8" text-anchor="start" font-size="10.5" font-weight="600" fill="#475569">B1 Flat RAG (55.6)</text>
+<circle cx="152.6" cy="123.1" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="1.5"/>
+<text x="162.6" y="117.1" text-anchor="start" font-size="10.5" font-weight="600" fill="#ea580c">A3 Scratchpad (62.1)</text>
+<circle cx="75.0" cy="142.9" r="5.5" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="154.9" text-anchor="start" font-size="10.5" font-weight="600" fill="#0284c7">A1 Quipu Core (59.8)</text>
+<circle cx="75.0" cy="135.9" r="5.5" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="137.9" text-anchor="start" font-size="10.5" font-weight="600" fill="#0d9488">A4 +Synapse (60.6)</text>
+<circle cx="75.0" cy="132.5" r="5.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="124.5" text-anchor="start" font-size="10.5" font-weight="600" fill="#2563eb">A5 +Metathink (61.0)</text>
+<circle cx="75.0" cy="99.4" r="5.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="85.0" y="93.4" text-anchor="start" font-size="10.5" font-weight="600" fill="#059669">A2 +Sleep (65.0)</text>
+</svg>
