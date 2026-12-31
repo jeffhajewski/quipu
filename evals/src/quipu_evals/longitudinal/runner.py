@@ -256,21 +256,47 @@ def _forget_competitor_sessions(engine: BaseCompetitorEngine, target_sids: Seque
         removed += before - len(engine._all_sessions)
     if hasattr(engine, "_facts"):
         before = len(engine._facts)
-        engine._facts = [f for f in engine._facts if getattr(f, "session_id", None) not in ban and (not isinstance(f, dict) or f.get("session_id") not in ban)]
+        if isinstance(engine._facts, dict):
+            engine._facts = {
+                fid: f
+                for fid, f in engine._facts.items()
+                if getattr(f, "session_id", None) not in ban
+                and (not isinstance(f, dict) or f.get("session_id") not in ban)
+            }
+        else:
+            engine._facts = [
+                f
+                for f in engine._facts
+                if getattr(f, "session_id", None) not in ban
+                and (not isinstance(f, dict) or f.get("session_id") not in ban)
+            ]
         removed += before - len(engine._facts)
     if hasattr(engine, "_episodes"):
         before = len(engine._episodes)
-        engine._episodes = [e for e in engine._episodes if e[0] not in ban]
+        engine._episodes = [
+            e
+            for e in engine._episodes
+            if getattr(e, "session_id", None) not in ban
+            and (not isinstance(e, (tuple, list)) or not e or e[0] not in ban)
+        ]
         removed += before - len(engine._episodes)
     if hasattr(engine, "_edges"):
         before = len(engine._edges)
         engine._edges = [
-            e for e in engine._edges
-            if getattr(e, "source_session_id", None) not in ban
+            e
+            for e in engine._edges
+            if getattr(e, "session_id", None) not in ban
+            and getattr(e, "source_session_id", None) not in ban
             and not (set(getattr(e, "session_ids", ()) or ()) & ban)
             and (not isinstance(e, dict) or e.get("session_id") not in ban)
         ]
         removed += before - len(engine._edges)
+        if hasattr(engine, "_entity_to_edges") and hasattr(engine, "_norm_entity"):
+            rebuilt: dict[str, list[int]] = {}
+            for idx, edge in enumerate(engine._edges):
+                for ent in (engine._norm_entity(edge.source), engine._norm_entity(edge.target)):
+                    rebuilt.setdefault(ent, []).append(idx)
+            engine._entity_to_edges = rebuilt
     if hasattr(engine, "_archival"):
         before = len(engine._archival)
         engine._archival = [a for a in engine._archival if a[0] not in ban]

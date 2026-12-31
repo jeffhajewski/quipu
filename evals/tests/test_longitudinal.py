@@ -132,7 +132,7 @@ class LongitudinalEndToEndExecutionTests(unittest.TestCase):
         report = run_longitudinal_benchmark(
             scale=resolve_longitudinal_scale("S1", num_sessions=140),
             seed=101,
-            arms=["B1", "A2", "A3", "A5", "C1"],
+            arms=["B1", "A2", "A3", "A5", "C1", "C2", "C3", "C4"],
             permutations=1,
             budget_tokens=950,
             feedback_mode="natural",
