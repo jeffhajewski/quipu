@@ -3853,13 +3853,20 @@ pub const Runtime = struct {
         highlights: *std.ArrayList(SleepHighlight),
     ) !void {
         if (turns.len < 6) return;
-        const comm_hits = self.store.detectCommunities(arena, .{
+        var comm_hits = self.store.detectCommunities(arena, .{
+            .label = "QuipuMemory",
             .resolution = 1.15,
             .max_passes = 10,
         }) catch |err| switch (err) {
             error.Unsupported => return,
             else => return,
         };
+        if (comm_hits.len == 0) {
+            comm_hits = self.store.detectCommunities(arena, .{
+                .resolution = 1.15,
+                .max_passes = 10,
+            }) catch return;
+        }
         if (comm_hits.len == 0) return;
 
         const sc_key = try scopeKey(arena, exact_scope);

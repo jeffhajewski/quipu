@@ -132,7 +132,7 @@ class LongitudinalEndToEndExecutionTests(unittest.TestCase):
         report = run_longitudinal_benchmark(
             scale=resolve_longitudinal_scale("S1", num_sessions=140),
             seed=101,
-            arms=["B1", "A2", "A3", "A5", "C1", "C2", "C3", "C4"],
+            arms=["B4", "B1", "A2", "A3", "A5", "C1", "C2", "C3", "C4"],
             permutations=1,
             budget_tokens=950,
             feedback_mode="natural",
@@ -143,6 +143,8 @@ class LongitudinalEndToEndExecutionTests(unittest.TestCase):
             concurrency=3,
         )
         arms = report["arms"]
+        self.assertEqual(arms["B4_full_context"]["forgettingAudit"]["forgettingLeakageRatePct"], 0.0)
+        self.assertGreater(arms["B4_full_context"]["contextTokens"]["mean"], arms["B1_flat_hybrid_rag"]["contextTokens"]["mean"])
         self.assertEqual(arms["A2_quipu_async_sleep"]["forgettingAudit"]["forgettingLeakageRatePct"], 0.0)
         self.assertEqual(arms["A5_quipu_graph_metathink"]["forgettingAudit"]["forgettingLeakageRatePct"], 0.0)
         self.assertGreater(

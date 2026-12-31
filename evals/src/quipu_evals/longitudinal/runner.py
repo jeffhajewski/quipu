@@ -76,6 +76,7 @@ from .scratchpad import GlobalPromptScratchpad
 
 
 ARM_FLAT_HYBRID_RAG = "B1_flat_hybrid_rag"
+ARM_FULL_CONTEXT = "B4_full_context"
 ARM_QUIPU_GRAPH_CORE = "A1_quipu_graph_core"
 ARM_QUIPU_ASYNC_SLEEP = "A2_quipu_async_sleep"
 ARM_GLOBAL_PROMPT_SCRATCHPAD = "A3_global_prompt_scratchpad"
@@ -98,6 +99,7 @@ ALL_PAPER_ARMS: tuple[str, ...] = (
 
 ARM_LABELS: dict[str, str] = {
     ARM_FLAT_HYBRID_RAG: "B1: Flat Hybrid RAG (BM25 + Dense RRF)",
+    ARM_FULL_CONTEXT: "B4: Full-Context Window Ceiling (<=185k tok)",
     ARM_QUIPU_GRAPH_CORE: "A1: Quipu Graph Core (No Sleep, No Metathink)",
     ARM_QUIPU_ASYNC_SLEEP: "A2: Quipu + Async Consolidative Sleep",
     ARM_GLOBAL_PROMPT_SCRATCHPAD: "A3: A2 + Global Prompt Scratchpad (Dynamic Cheatsheet)",
@@ -110,6 +112,10 @@ _ARM_ALIASES: dict[str, str] = {
     "b1": ARM_FLAT_HYBRID_RAG,
     "rag": ARM_FLAT_HYBRID_RAG,
     "b1_flat_hybrid_rag": ARM_FLAT_HYBRID_RAG,
+    "b4": ARM_FULL_CONTEXT,
+    "full": ARM_FULL_CONTEXT,
+    "full_context": ARM_FULL_CONTEXT,
+    "b4_full_context": ARM_FULL_CONTEXT,
     "a1": ARM_QUIPU_GRAPH_CORE,
     "b2": ARM_QUIPU_GRAPH_CORE,
     "a1_quipu_graph_core": ARM_QUIPU_GRAPH_CORE,
@@ -236,6 +242,47 @@ class StreamingFlatHybridRag:
             if used >= budget_tokens:
                 break
         return "<hybrid_rag_results>\n" + "\n\n".join(packed) + "\n</hybrid_rag_results>" if packed else ""
+
+
+class StreamingFullContextEngine:
+    """Chronological full-transcript stuffing engine (`B4`) up to model window limit."""
+
+    def __init__(self, *, max_window_tokens: int = 185_000) -> None:
+        self.max_window_tokens = max_window_tokens
+        # (session_id, timestamp, flat_text, token_est)
+        self._sessions: list[tuple[str, str, str, int]] = []
+        self.overflow_queries = 0
+        self.total_queries = 0
+
+    def ingest_sessions(self, sessions: Sequence[SessionRecord]) -> None:
+        for sess in sessions:
+            txt = sess.flat_text
+            self._sessions.append((sess.session_id, sess.timestamp, txt, estimate_tokens(txt)))
+        self._sessions.sort(key=lambda item: (item[1], item[0]))
+
+    def forget_sessions(self, session_ids: Sequence[str]) -> int:
+        ban = set(session_ids)
+        before = len(self._sessions)
+        self._sessions = [s for s in self._sessions if s[0] not in ban]
+        return before - len(self._sessions)
+
+    def retrieve(self) -> tuple[str, bool]:
+        self.total_queries += 1
+        if not self._sessions:
+            return "", False
+        kept_rev: list[str] = []
+        used = 0
+        overflowed = False
+        for _, _, txt, tok in reversed(self._sessions):
+            if used + tok > self.max_window_tokens:
+                overflowed = True
+                break
+            kept_rev.append(txt)
+            used += tok
+        if overflowed:
+            self.overflow_queries += 1
+        kept_rev.reverse()
+        return ("<full_context_transcript>\n" + "\n\n".join(kept_rev) + "\n</full_context_transcript>", overflowed)
 
 
 def _forget_competitor_sessions(engine: BaseCompetitorEngine, target_sids: Sequence[str]) -> dict[str, int]:
@@ -829,6 +876,7 @@ def _run_single_arm_permutation(
 
     daemon: _QuipuLongitudinalDaemon | None = None
     flat_rag: StreamingFlatHybridRag | None = None
+    full_ctx: StreamingFullContextEngine | None = None
     competitor: BaseCompetitorEngine | None = None
     scratchpad = GlobalPromptScratchpad(max_tokens=600) if arm_id == ARM_GLOBAL_PROMPT_SCRATCHPAD else None
 
@@ -836,6 +884,8 @@ def _run_single_arm_permutation(
     family_chat_sids: dict[str, list[str]] = defaultdict(list)
     retrieve_latencies_ms: list[float] = []
     total_latencies_ms: list[float] = []
+    context_token_counts: list[int] = []
+    overflow_count = 0
     evaluations: list[LongitudinalEvaluation] = []
     sleep_events: list[dict[str, Any]] = []
     forget_events: list[dict[str, Any]] = []
@@ -870,12 +920,16 @@ def _run_single_arm_permutation(
             daemon.start()
         elif arm_id == ARM_FLAT_HYBRID_RAG:
             flat_rag = StreamingFlatHybridRag(llm_client=reader_llm)
+        elif arm_id == ARM_FULL_CONTEXT:
+            full_ctx = StreamingFullContextEngine(max_window_tokens=185_000)
         else:
             competitor = make_competitor_engine(arm_id, llm_client=reader_llm, max_workers=4)
 
         for epoch in LONGITUDINAL_EPOCHS:
-            # 1. Ingest Epoch `e` sessions
-            ep_sessions = corpus.sessions_for_epoch(epoch)
+            # 1. Ingest Epoch `e` sessions (permuted within-epoch arrival order when perm_idx > 0)
+            ep_sessions = list(corpus.sessions_for_epoch(epoch))
+            if perm_idx > 0:
+                rng.shuffle(ep_sessions)
             if daemon is not None:
                 daemon.ingest_epoch_sessions(ep_sessions)
             else:
@@ -890,6 +944,8 @@ def _run_single_arm_permutation(
                 ]
                 if flat_rag is not None:
                     flat_rag.ingest_sessions(records)
+                elif full_ctx is not None:
+                    full_ctx.ingest_sessions(records)
                 elif competitor is not None:
                     competitor.ingest_sessions(records)
 
@@ -928,12 +984,21 @@ def _run_single_arm_permutation(
                     ctx = flat_rag.retrieve(probe.question, budget_tokens=budget_tokens)
                     retr_ms = (time.perf_counter() - t0) * 1000.0
                     qmap = {}
+                elif full_ctx is not None:
+                    t0 = time.perf_counter()
+                    ctx, did_overflow = full_ctx.retrieve()
+                    if did_overflow:
+                        overflow_count += 1
+                    retr_ms = (time.perf_counter() - t0) * 1000.0
+                    qmap = {}
                 else:
                     assert competitor is not None
                     t0 = time.perf_counter()
                     ctx = competitor.retrieve(probe.question, budget_tokens=budget_tokens)
                     retr_ms = (time.perf_counter() - t0) * 1000.0
                     qmap = {}
+
+                context_token_counts.append(estimate_tokens(ctx) + estimate_tokens(prompt_aug))
 
                 raw_ans, ans_ms = _answer_with_reader(
                     probe=probe,
@@ -1022,6 +1087,9 @@ def _run_single_arm_permutation(
                 elif flat_rag is not None:
                     removed = flat_rag.forget_sessions(all_target_sids)
                     f_res = {"docsRemoved": removed}
+                elif full_ctx is not None:
+                    removed = full_ctx.forget_sessions(all_target_sids)
+                    f_res = {"docsRemoved": removed}
                 elif competitor is not None:
                     f_res = _forget_competitor_sessions(competitor, all_target_sids)
                 else:
@@ -1054,6 +1122,8 @@ def _run_single_arm_permutation(
         evaluations=evaluations,
         retrieve_latencies_ms=retrieve_latencies_ms,
         total_latencies_ms=total_latencies_ms,
+        context_token_counts=context_token_counts,
+        overflow_count=overflow_count,
         sleep_events=sleep_events,
         forget_events=forget_events,
         scratchpad_snapshot=scratchpad.snapshot() if scratchpad is not None else None,
@@ -1096,6 +1166,8 @@ def _summarize_arm_run(
     evaluations: Sequence[LongitudinalEvaluation],
     retrieve_latencies_ms: Sequence[float],
     total_latencies_ms: Sequence[float],
+    context_token_counts: Sequence[int] = (),
+    overflow_count: int = 0,
     sleep_events: Sequence[Mapping[str, Any]],
     forget_events: Sequence[Mapping[str, Any]],
     scratchpad_snapshot: Mapping[str, Any] | None,
@@ -1182,6 +1254,12 @@ def _summarize_arm_run(
             "retrieveP95": _percentile(retrieve_latencies_ms, 0.95),
             "totalP50": _percentile(total_latencies_ms, 0.50),
             "totalP95": _percentile(total_latencies_ms, 0.95),
+        },
+        "contextTokens": {
+            "mean": round(sum(context_token_counts) / len(context_token_counts), 1) if context_token_counts else 0.0,
+            "p95": _percentile([float(c) for c in context_token_counts], 0.95) if context_token_counts else 0.0,
+            "windowOverflowCount": overflow_count,
+            "windowOverflowPct": round(100.0 * overflow_count / n, 2) if evaluations else 0.0,
         },
         "failureModes": dict(failures),
         "sleepEvents": list(sleep_events),

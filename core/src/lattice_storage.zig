@@ -24,6 +24,10 @@ const vector_key = "embedding";
 /// nodes (`exclude_assertions = true`), avoiding Assertion overfetch loops.
 const content_label = "QuipuContent";
 const content_vector_key = "contentVec";
+/// Episodic, semantic, and entity graph nodes eligible for topological community
+/// detection (`CALL algo.leiden`), excluding audit/telemetry hubs (`Retrieval`,
+/// `Feedback`), internal scheduler nodes (`Job`, `Schema`), and `CognitiveCheck` lenses.
+const memory_graph_label = "QuipuMemory";
 /// Scoped 0.21.0 two-tier VSQ8 vector index dedicated to `Assertion` claims.
 const assertion_label = "Assertion";
 const assertion_vector_key = "assertionVec";
@@ -130,6 +134,7 @@ const IndexPlan = struct {
     text: ?[]u8 = null,
     vector: ?[]f32 = null,
     entity_canonical_name: ?[]u8 = null,
+    is_deleted: bool = false,
     /// Values for the native property indexes; see `storage.indexed_properties`.
     indexed: storage.IndexedValues = @splat(null),
     /// Typed scalar properties promoted onto native LatticeDB node properties.
@@ -1223,6 +1228,12 @@ pub const LatticeAdapter = struct {
         };
 
         const props_span = try setNodeTextOrSpan(tx, node_id, "propertiesJson", node.properties_json);
+        const next_is_memory_graph = !isMemoryGraphExcludedLabel(node.label) and !plan.is_deleted;
+        if (next_is_memory_graph) {
+            try check(c.lattice_node_add_label(tx, node_id, memory_graph_label));
+        } else if (existed) {
+            _ = c.lattice_node_remove_label(tx, node_id, memory_graph_label);
+        }
         try writeIndexedProperties(self.allocator, tx, node_id, plan.indexed, existed);
         try writeTypedProperties(tx, node_id, plan.typed, existed);
         if (std.mem.eql(u8, node.label, "Entity")) {
@@ -1310,6 +1321,7 @@ pub const LatticeAdapter = struct {
             .object => |object| object,
             else => return plan,
         };
+        plan.is_deleted = jsonBool(object.get("deleted")) == true;
         plan.indexed = try storage.indexedValuesFromObject(self.allocator, object);
         plan.typed = try aggregation.extractTypedPropertiesFromObject(self.allocator, node.label, object);
         plan.text = try searchTextFromObject(self.allocator, node.label, object);
@@ -2123,7 +2135,7 @@ pub const LatticeAdapter = struct {
         defer cypher_buf.deinit(allocator);
         try cypher_buf.print(
             allocator,
-            "CALL algo.leiden({{resolution: {d:.4}, maxPasses: {d}",
+            "CALL algo.leiden({{resolution: {d:.4}, maxIterations: {d}",
             .{ query.resolution, @max(query.max_passes, 1) },
         );
         if (query.label) |lbl| {
@@ -3635,6 +3647,7 @@ pub const LatticeAdapter = struct {
 
             for (dup_nodes.items) |dn| {
                 try self.dropNodeVector(wtx, dn.dup_id);
+                _ = c.lattice_node_remove_label(wtx, dn.dup_id, memory_graph_label);
                 _ = c.lattice_node_remove_label(wtx, dn.dup_id, content_label);
                 _ = c.lattice_node_remove_label(wtx, dn.dup_id, search_label);
                 _ = c.lattice_node_remove_label(wtx, dn.dup_id, node_label);
@@ -4498,7 +4511,7 @@ pub fn localRerank(
     const scores = try allocator.alloc(f32, count);
     defer allocator.free(scores);
 
-    try check(c.lattice_local_rerank(
+    const rc = c.lattice_local_rerank(
         request.query.ptr,
         request.query.len,
         doc_ptrs.ptr,
@@ -4506,7 +4519,22 @@ pub fn localRerank(
         count,
         if (model_z) |mz| mz.ptr else null,
         scores.ptr,
-    ));
+    );
+    if (rc != c.LATTICE_OK) {
+        if (model_z == null and rc == c.LATTICE_ERROR_IO) {
+            try check(c.lattice_local_rerank(
+                request.query.ptr,
+                request.query.len,
+                doc_ptrs.ptr,
+                doc_lens.ptr,
+                count,
+                default_local_embedding_model,
+                scores.ptr,
+            ));
+        } else {
+            try check(rc);
+        }
+    }
 
     const results = try allocator.alloc(providers.RerankResult, count);
     for (scores, 0..) |sc, idx| {
@@ -4834,10 +4862,20 @@ fn isInternalLabel(label: []const u8) bool {
     return std.mem.eql(u8, label, "Job") or std.mem.eql(u8, label, "Idempotency") or std.mem.eql(u8, label, "Schema") or std.mem.eql(u8, label, "Migration");
 }
 
+fn isMemoryGraphExcludedLabel(label: []const u8) bool {
+    return isInternalLabel(label) or
+        std.mem.eql(u8, label, "Retrieval") or
+        std.mem.eql(u8, label, "RetrievalEvent") or
+        std.mem.eql(u8, label, "AuditEvent") or
+        std.mem.eql(u8, label, "Feedback") or
+        std.mem.eql(u8, label, cognitive_check_label);
+}
+
 fn isReservedLabel(label: []const u8) bool {
     return std.mem.eql(u8, label, node_label) or
         std.mem.eql(u8, label, search_label) or
         std.mem.eql(u8, label, content_label) or
+        std.mem.eql(u8, label, memory_graph_label) or
         std.mem.eql(u8, label, meta_label);
 }
 
@@ -7312,4 +7350,63 @@ test "lattice adapter stores large propertiesJson and searchText as zero-copy su
     try std.testing.expectEqual(@as(usize, 1), cypher_res.rows.len);
     try std.testing.expectEqualStrings(json_payload, cypher_res.rows[0][0].string);
     try std.testing.expectEqualStrings(long_body, cypher_res.rows[0][1].string);
+}
+
+test "QuipuMemory Leiden community projection isolates memory clusters from Retrieval USED_IN audit hubs" {
+    const allocator = std.testing.allocator;
+    var store = try TestStore.init("leiden-audit-hub-isolation.lattice");
+    defer store.deinit();
+
+    var state = try store.open();
+    defer state.deinit();
+    const adapter = state.adapter();
+
+    // Cluster A: three tightly connected messages + entity
+    try testPut(adapter, "q_msg_a1", "Message", "{\"content\":\"Alpha cluster episode 1\",\"deleted\":false}");
+    try testPut(adapter, "q_msg_a2", "Message", "{\"content\":\"Alpha cluster episode 2\",\"deleted\":false}");
+    try testPut(adapter, "q_ent_a", "Entity", "{\"canonicalName\":\"TopicAlpha\",\"searchText\":\"TopicAlpha\",\"deleted\":false}");
+    try testEdge(adapter, "q_e_ma1", "q_msg_a1", "q_ent_a", "MENTIONS", "{}");
+    try testEdge(adapter, "q_e_ma2", "q_msg_a2", "q_ent_a", "MENTIONS", "{}");
+
+    // Cluster B: three tightly connected messages + entity
+    try testPut(adapter, "q_msg_b1", "Message", "{\"content\":\"Beta cluster episode 1\",\"deleted\":false}");
+    try testPut(adapter, "q_msg_b2", "Message", "{\"content\":\"Beta cluster episode 2\",\"deleted\":false}");
+    try testPut(adapter, "q_ent_b", "Entity", "{\"canonicalName\":\"TopicBeta\",\"searchText\":\"TopicBeta\",\"deleted\":false}");
+    try testEdge(adapter, "q_e_mb1", "q_msg_b1", "q_ent_b", "MENTIONS", "{}");
+    try testEdge(adapter, "q_e_mb2", "q_msg_b2", "q_ent_b", "MENTIONS", "{}");
+
+    // Add dense Retrieval audit star-hubs bridging Cluster A and Cluster B via USED_IN edges
+    for (0..8) |ridx| {
+        const rqid = try std.fmt.allocPrint(allocator, "q_retr_hub_{d}", .{ridx});
+        defer allocator.free(rqid);
+        try testPut(adapter, rqid, "Retrieval", "{\"query\":\"broad sweep\",\"deleted\":false}");
+        for ([_][]const u8{ "q_msg_a1", "q_msg_a2", "q_msg_b1", "q_msg_b2" }, 0..) |mq, midx| {
+            const eqid = try std.fmt.allocPrint(allocator, "q_e_u_{d}_{d}", .{ ridx, midx });
+            defer allocator.free(eqid);
+            try testEdge(adapter, eqid, rqid, mq, "USED_IN", "{}");
+        }
+    }
+
+    const comms = try adapter.detectCommunities(allocator, .{
+        .label = "QuipuMemory",
+        .resolution = 1.15,
+        .max_passes = 10,
+    });
+    defer adapter.freeCommunityHits(allocator, comms);
+
+    var comm_a1: ?u64 = null;
+    var comm_a2: ?u64 = null;
+    var comm_b1: ?u64 = null;
+    var comm_b2: ?u64 = null;
+    for (comms) |ch| {
+        try std.testing.expect(!std.mem.startsWith(u8, ch.qid, "q_retr_hub_"));
+        if (std.mem.eql(u8, ch.qid, "q_msg_a1")) comm_a1 = ch.community_id;
+        if (std.mem.eql(u8, ch.qid, "q_msg_a2")) comm_a2 = ch.community_id;
+        if (std.mem.eql(u8, ch.qid, "q_msg_b1")) comm_b1 = ch.community_id;
+        if (std.mem.eql(u8, ch.qid, "q_msg_b2")) comm_b2 = ch.community_id;
+    }
+    try std.testing.expect(comm_a1 != null and comm_a2 != null and comm_b1 != null and comm_b2 != null);
+    try std.testing.expectEqual(comm_a1.?, comm_a2.?);
+    try std.testing.expectEqual(comm_b1.?, comm_b2.?);
+    try std.testing.expect(comm_a1.? != comm_b1.?);
 }

@@ -351,6 +351,9 @@ def daemon_env(home: Path) -> dict[str, str]:
     # so per-question daemons never re-download weights from HuggingFace.
     host_model_cache = Path.home() / ".cache" / "latticedb"
     if host_model_cache.exists():
+        host_models_dir = host_model_cache / "models"
+        if host_models_dir.exists():
+            env["LATTICE_MODEL_CACHE_DIR"] = str(host_models_dir)
         isolated_cache = home / ".cache"
         isolated_cache.mkdir(parents=True, exist_ok=True)
         target = isolated_cache / "latticedb"
