@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .lattice = .{
-            .url = "https://github.com/jeffhajewski/latticedb/archive/23f53e68a617f564f12aa66cff93d45f7575c60d.tar.gz",
-            .hash = "lattice-0.24.0-HogrVgnJZQBbneh6vi3EeLsaOHJKfLF3pNjUlIRNuLW4",
+            .url = "https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz",
+            .hash = "lattice-0.25.0-HogrVsoTZwAIBVlvc_vmbmsAu-ouH4bn_JL6zOz5t83k",
         },
     },
     .paths = .{

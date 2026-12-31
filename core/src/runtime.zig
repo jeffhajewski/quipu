@@ -10527,24 +10527,12 @@ pub const Runtime = struct {
             return stage;
         }
 
-        const doc_max_bytes: ?usize = if (is_local_gguf_reranker) max_local_rerank_doc_bytes else null;
-        const documents = try allocator.alloc([]const u8, window);
-        var built: usize = 0;
-        defer {
-            for (documents[0..built]) |document| allocator.free(document);
-            allocator.free(documents);
-        }
-        for (results.items.items[0..window]) |item| {
-            documents[built] = try rerankDocumentClamped(allocator, item, doc_max_bytes);
-            built += 1;
-        }
-
         // On local GGUF cross-encoders, fuse up to 2 rewritten sub-queries into the
         // single rerank prompt so sub-query facets aren't penalized against `query` alone;
         // keep callback/HTTP endpoints on exact `query` for wire & test compatibility.
         var owned_rerank_q: ?[]u8 = null;
         defer if (owned_rerank_q) |rq| allocator.free(rq);
-        const effective_rerank_query: []const u8 = if (std.mem.eql(u8, endpoint.name, "lattice-local-reranker") and expanded_queries.len > 1) blk: {
+        const effective_rerank_query: []const u8 = if (is_local_gguf_reranker and expanded_queries.len > 1) blk: {
             var q_writer: std.Io.Writer.Allocating = .init(allocator);
             errdefer q_writer.deinit();
             try q_writer.writer.writeAll(query);
@@ -10557,6 +10545,18 @@ pub const Runtime = struct {
             owned_rerank_q = try q_writer.toOwnedSlice();
             break :blk owned_rerank_q.?;
         } else query;
+
+        const doc_max_bytes: ?usize = if (is_local_gguf_reranker) max_local_rerank_doc_bytes else null;
+        const documents = try allocator.alloc([]const u8, window);
+        var built: usize = 0;
+        defer {
+            for (documents[0..built]) |document| allocator.free(document);
+            allocator.free(documents);
+        }
+        for (results.items.items[0..window]) |item| {
+            documents[built] = try rerankDocumentQueryAwareClamped(allocator, item, effective_rerank_query, doc_max_bytes);
+            built += 1;
+        }
 
         const started = if (self.options.io) |io| std.Io.Timestamp.now(io, .awake) else null;
         const reranked = providers.rerank(allocator, self.options.io, endpoint, .{
@@ -10577,20 +10577,27 @@ pub const Runtime = struct {
         defer allocator.free(scores);
         stage.trace.rerankedCount = scores.len;
 
-        const order = try rerankOrder(allocator, window, scores);
-        defer allocator.free(order);
+        const ce_order = try rerankOrder(allocator, window, scores);
+        defer allocator.free(ce_order);
         const score_by_index = try allocator.alloc(f64, window);
         defer allocator.free(score_by_index);
+        @memset(score_by_index, 0.0);
         for (scores) |score| score_by_index[score.index] = score.relevance_score;
-        for (order[0..@min(scores.len, rerank_trace_top_scores)]) |index| {
+        for (ce_order[0..@min(scores.len, rerank_trace_top_scores)]) |index| {
             const qid = try allocator.dupe(u8, results.items.items[index].qid);
             errdefer allocator.free(qid);
             try stage.top_scores.append(allocator, .{ .qid = qid, .score = score_by_index[index] });
         }
 
+        const order = if (is_local_gguf_reranker)
+            try graphPreservingLocalRerankOrder(allocator, results.items.items[0..window], scores, max_local_rerank_doc_bytes)
+        else
+            try allocator.dupe(usize, ce_order);
+        defer allocator.free(order);
+
         // Preserve a monotonically descending score envelope across `0..window` so
         // downstream 2-hop bridging, provenance back-projection, and Bayesian synapses
-        // respect the cross-encoder's exact ranking when re-sorting.
+        // respect the fused ranking when re-sorting.
         const window_envelope = try allocator.alloc(f32, window);
         defer allocator.free(window_envelope);
         for (results.items.items[0..window], 0..) |it, idx| window_envelope[idx] = it.score;
@@ -22786,21 +22793,180 @@ fn rerankDocument(allocator: std.mem.Allocator, item: MessageResult) ![]u8 {
 }
 
 fn rerankDocumentClamped(allocator: std.mem.Allocator, item: MessageResult, max_bytes: ?usize) ![]u8 {
-    const body = if (max_bytes) |cap|
-        (if (item.text.len > cap) item.text[0..utf8SafePrefixLen(item.text, cap)] else item.text)
-    else
-        item.text;
-    const source = item.raw_source orelse return allocator.dupe(u8, body);
+    return rerankDocumentQueryAwareClamped(allocator, item, "", max_bytes);
+}
+
+fn utf8SafeStartOffset(text: []const u8, raw_offset: usize) usize {
+    var pos = @min(raw_offset, text.len);
+    while (pos < text.len and (text[pos] & 0xC0) == 0x80) : (pos += 1) {}
+    return pos;
+}
+
+fn asciiIndexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0 or needle.len > haystack.len) return null;
+    const limit = haystack.len - needle.len;
+    var i: usize = 0;
+    while (i <= limit) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn rerankDocumentQueryAwareClamped(
+    allocator: std.mem.Allocator,
+    item: MessageResult,
+    query: []const u8,
+    max_bytes: ?usize,
+) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
-    if (source.created_at) |created_at| {
-        if (parseIsoDate(created_at)) |_| {
-            try writer.writer.print("{s} ", .{created_at[0..10]});
-        } else |_| {}
+
+    if (item.raw_source) |source| {
+        if (source.created_at) |created_at| {
+            if (parseIsoDate(created_at)) |_| {
+                try writer.writer.print("{s} ", .{created_at[0..10]});
+            } else |_| {}
+        }
+        if (source.role) |role| try writer.writer.print("{s}: ", .{role});
     }
-    if (source.role) |role| try writer.writer.print("{s}: ", .{role});
-    try writer.writer.writeAll(body);
+
+    const cap_opt = max_bytes;
+    if (cap_opt == null or item.text.len <= cap_opt.? or cap_opt.? < 96) {
+        const body = if (cap_opt) |cap|
+            (if (item.text.len > cap) item.text[0..utf8SafePrefixLen(item.text, cap)] else item.text)
+        else
+            item.text;
+        try writer.writer.writeAll(body);
+        return writer.toOwnedSlice();
+    }
+
+    const cap = cap_opt.?;
+    const head_budget = @min(cap / 3, 216);
+    const head_len = utf8SafePrefixLen(item.text, head_budget);
+    const tail_budget = cap -| (head_len + 4);
+    const rest = item.text[head_len..];
+
+    // Extract up to 12 distinct >=4-char alphanumeric query tokens to locate the
+    // highest-density interior span of long messages (e.g. multi-thousand-byte assistant turns).
+    var q_terms: [12][]const u8 = undefined;
+    var q_count: usize = 0;
+    var qi: usize = 0;
+    while (qi < query.len and q_count < q_terms.len) {
+        while (qi < query.len and !std.ascii.isAlphanumeric(query[qi])) : (qi += 1) {}
+        const start = qi;
+        while (qi < query.len and std.ascii.isAlphanumeric(query[qi])) : (qi += 1) {}
+        const tok = query[start..qi];
+        if (tok.len < 4) continue;
+        var dup = false;
+        for (q_terms[0..q_count]) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, tok)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            q_terms[q_count] = tok;
+            q_count += 1;
+        }
+    }
+
+    var best_rel_start: ?usize = null;
+    var best_hits: usize = 0;
+    for (q_terms[0..q_count]) |anchor| {
+        const match_off = asciiIndexOfIgnoreCase(rest, anchor) orelse continue;
+        const win_rel_start = utf8SafeStartOffset(rest, match_off -| (tail_budget / 3));
+        const win_rel_len = utf8SafePrefixLen(rest[win_rel_start..], tail_budget);
+        const window_slice = rest[win_rel_start .. win_rel_start + win_rel_len];
+        var hits: usize = 0;
+        for (q_terms[0..q_count]) |probe| {
+            if (asciiIndexOfIgnoreCase(window_slice, probe) != null) hits += 1;
+        }
+        if (hits > best_hits) {
+            best_hits = hits;
+            best_rel_start = win_rel_start;
+        }
+    }
+
+    try writer.writer.writeAll(item.text[0..head_len]);
+    try writer.writer.writeAll(" .. ");
+    if (best_rel_start) |rel_start| {
+        const focus = rest[rel_start..];
+        try writer.writer.writeAll(focus[0..utf8SafePrefixLen(focus, tail_budget)]);
+    } else {
+        // No lexical hit in interior: sample trailing conclusion rather than only the opening greeting.
+        const end_raw = rest.len -| tail_budget;
+        const end_start = utf8SafeStartOffset(rest, end_raw);
+        const tail_slice = rest[end_start..];
+        try writer.writer.writeAll(tail_slice[0..utf8SafePrefixLen(tail_slice, tail_budget)]);
+    }
     return writer.toOwnedSlice();
+}
+
+/// Fuses prior Graph-PPR + Multi-Query RRF rank with 1-hop local GGUF cross-encoder
+/// rank and calibrated relevance score, weighting cross-encoder influence by document
+/// window coverage (`cov = max(0.35, doc_cap / len)`) so:
+/// 1. 1-hop cross-encoder hits still leapfrog lexical confounders,
+/// 2. zero-lexical-overlap multi-hop PPR / sub-query discoveries in top prior ranks
+///    are protected from collapsing to the bottom of the candidate window, and
+/// 3. multi-kilobyte turns are not spuriously demoted by 512-token window truncation.
+fn graphPreservingLocalRerankOrder(
+    allocator: std.mem.Allocator,
+    items: []const MessageResult,
+    scores: []const providers.RerankResult,
+    doc_cap: usize,
+) ![]usize {
+    const window = items.len;
+    const ce_order = try rerankOrder(allocator, window, scores);
+    defer allocator.free(ce_order);
+
+    const ce_rank = try allocator.alloc(usize, window);
+    defer allocator.free(ce_rank);
+    for (ce_order, 0..) |orig_idx, r| ce_rank[orig_idx] = r;
+
+    const ce_prob = try allocator.alloc(f64, window);
+    defer allocator.free(ce_prob);
+    @memset(ce_prob, 0.0);
+    for (scores) |sc| {
+        if (sc.index < window and std.math.isFinite(sc.relevance_score)) {
+            ce_prob[sc.index] = std.math.clamp(sc.relevance_score, 0.0, 1.0);
+        }
+    }
+
+    const FusedEntry = struct {
+        orig_index: usize,
+        fused_score: f64,
+    };
+    const entries = try allocator.alloc(FusedEntry, window);
+    defer allocator.free(entries);
+
+    const k_rrf: f64 = 6.0;
+    const noise_floor: f64 = 0.25;
+    const cap_f: f64 = @floatFromInt(@max(doc_cap, 1));
+    for (0..window) |i| {
+        const len_f: f64 = @floatFromInt(@max(items[i].text.len, 1));
+        const cov: f64 = if (items[i].text.len <= doc_cap) 1.0 else @max(0.35, cap_f / len_f);
+        const prior_term = 1.0 / (k_rrf + @as(f64, @floatFromInt(i)));
+        const conf_gate = if (ce_prob[i] > noise_floor)
+            (ce_prob[i] - noise_floor) / (1.0 - noise_floor)
+        else
+            0.0;
+        const ce_term = (0.85 * cov * conf_gate) / (k_rrf + @as(f64, @floatFromInt(ce_rank[i])));
+        entries[i] = .{
+            .orig_index = i,
+            .fused_score = prior_term + ce_term,
+        };
+    }
+
+    std.mem.sort(FusedEntry, entries, {}, struct {
+        fn before(_: void, l: FusedEntry, r: FusedEntry) bool {
+            if (l.fused_score != r.fused_score) return l.fused_score > r.fused_score;
+            return l.orig_index < r.orig_index;
+        }
+    }.before);
+
+    const out = try allocator.alloc(usize, window);
+    for (entries, 0..) |e, idx| out[idx] = e.orig_index;
+    return out;
 }
 
 /// New order of the first `window` items: scored items by descending score,
@@ -27869,6 +28035,59 @@ test "runtime rerank failure keeps fused order and warns" {
     try std.testing.expectEqual(@as(usize, 3), reranker.calls);
     try std.testing.expect(std.mem.indexOf(u8, reranked_answer, "\"rerank_failed\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, reranked_answer, "\"status\":\"applied\",\"windowSize\":1,\"rerankedCount\":1") != null);
+}
+
+test "query-aware rerank windowing and graph-preserving local RRF protect multi-hop and long turns" {
+    const alloc = std.testing.allocator;
+    const long_prefix = "Sure! I would be delighted to walk through a comprehensive breakdown of options for your upcoming autumn travel itinerary and packing checklist. " ** 10;
+    const needle_body = "Specifically, we booked the Ryokan Kurashiki suite using confirmation voucher RK-8842 for the three nights in Okayama.";
+    const long_suffix = " Let me know if you want train timetables or restaurant reservations added next!" ** 6;
+    const full_text = long_prefix ++ needle_body ++ long_suffix;
+    try std.testing.expect(full_text.len > 1800);
+
+    const long_item = MessageResult{
+        .qid = "q_msg_long",
+        .type = "message",
+        .text = full_text,
+        .score = 2.0,
+    };
+    const snippet = try rerankDocumentQueryAwareClamped(
+        alloc,
+        long_item,
+        "What confirmation voucher did we use for Ryokan Kurashiki in Okayama?",
+        max_local_rerank_doc_bytes,
+    );
+    defer alloc.free(snippet);
+    try std.testing.expect(snippet.len <= max_local_rerank_doc_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, snippet, "RK-8842") != null);
+
+    // Build a 12-item window where:
+    // - index 0 is a 1-hop lexical confounder rejected by the cross-encoder (`ce = 0.04`),
+    // - index 1 is a zero-lexical-overlap multi-hop PPR discovery (`ce = 0.01`),
+    // - index 3 is a cross-encoder-confirmed 1-hop match (`ce = 0.96`),
+    // - indices 2, 4..11 are mid/tail distractors (`ce = 0.10..0.30`).
+    var items: [12]MessageResult = undefined;
+    var scores: [12]providers.RerankResult = undefined;
+    for (0..12) |i| {
+        items[i] = .{ .qid = "q", .type = "message", .text = "short episode text", .score = @floatFromInt(12 - i) };
+        scores[i] = .{ .index = i, .relevance_score = 0.15 };
+    }
+    scores[0].relevance_score = 0.04;
+    scores[1].relevance_score = 0.01;
+    scores[3].relevance_score = 0.96;
+    scores[9].relevance_score = 0.30;
+
+    const fused_order = try graphPreservingLocalRerankOrder(alloc, &items, &scores, max_local_rerank_doc_bytes);
+    defer alloc.free(fused_order);
+
+    // 1. Cross-encoder-confirmed hit (index 3) jumps to #0 above the confounder (index 0).
+    try std.testing.expectEqual(@as(usize, 3), fused_order[0]);
+    // 2. Multi-hop PPR discovery (index 1, `ce = 0.01`) stays inside the top 5 instead of collapsing to #11!
+    var pos_of_multihop: usize = 99;
+    for (fused_order, 0..) |orig, pos| {
+        if (orig == 1) pos_of_multihop = pos;
+    }
+    try std.testing.expect(pos_of_multihop < 5);
 }
 
 test "runtime without a reranker leaves retrieval unchanged" {
