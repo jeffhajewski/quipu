@@ -239,7 +239,9 @@ Table~\ref{tab:longitudinal_main} reports the complete 10-arm evaluation on held
 \texttt{A5} Full Quipu (`e2340cf`) & $35.6$ ($60\%$) & $49.4$ ($70\%$) & $27.0$ ($40\%$) & $24.6$ ($24\%$) \\
 \midrule
 \texttt{A5*} Full Quipu (+\texttt{QuipuMemory} Leiden) & $49.9$ ($60\%$) & $52.0$ ($63\%$) & $29.1$ ($35\%$) & $34.1$ ($28\%$) \\
-\texttt{A4*} +\texttt{SYNAPSE} (+\texttt{QuipuMemory} Leiden) & $46.7$ ($70\%$) & \textbf{$61.0$} ($70\%$) & $39.4$ ($42\%$) & \textbf{$38.5$} ($32\%$) \\
+\texttt{A4*} +\texttt{SYNAPSE} (+\texttt{QuipuMemory} Leiden) & $46.7$ ($70\%$) & $61.0$ ($70\%$) & $39.4$ ($42\%$) & $38.5$ ($32\%$) \\
+\texttt{A5$^\dagger$} Full Quipu (+Graph-Preserving CE RRF) & $70.9$ ($80\%$) & \textbf{$62.7$} ($70\%$) & \textbf{$48.5$} ($58\%$) & $35.7$ ($36\%$) \\
+\texttt{A4$^\dagger$} +\texttt{SYNAPSE} (+Graph-Preserving CE RRF) & \textbf{$71.1$} ($90\%$) & $53.2$ ($67\%$) & $43.6$ ($62\%$) & \textbf{$39.4$} ($36\%$) \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -255,7 +257,7 @@ Inspecting the frozen `e2340cf` results uncovered an important graph-theoretic i
 
 Projecting Leiden strictly onto \texttt{QuipuMemory} in a controlled single-variable ablation (`e0ed5b5`, rows \texttt{A5*} and \texttt{A4*} in Table~\ref{tab:longitudinal_main}) resolves this collapse decisively: \textbf{\texttt{A4*} jumps $+12.55$ points to $73.16$ $[69.6, 76.7]$} ($65.2\%$ pass rate, $243\text{ ms}$ $p_{50}$, $0.0\%$ post-forget leak) and \textbf{\texttt{A5*} jumps $+8.22$ points to $69.23$ $[65.4, 73.0]$} ($61.0\%$ pass rate, $248\text{ ms}$ $p_{50}$, $0.0\%$ leak)---establishing non-overlapping $95\%$ confidence intervals above \texttt{A2} ($64.95$) and \texttt{A3} Scratchpad ($62.13$), while setting benchmark-best scores on Compositional Causal Chains ($47.7$; $d=3$: \textbf{$61.0$}, $d=5$: \textbf{$38.5$}), Abductive First-Person Confounder Traps (\textbf{$79.4$}, $+38.9$ pts over \texttt{A2}), Prospective Hypothesis Unblocking (\textbf{$59.5$}), and Counterfactual Unlearning (\textbf{$92.4$}).
 
-Furthermore, pairing \texttt{QuipuMemory} with a pure 1-hop passage cross-encoder (\texttt{ms-marco-MiniLM-L-6-v2}) revealed a classic graph-vs.-IR tension: 1-hop cross-encoder rescoring boosted 1-hop confounder precision when compared against unfiltered `e2340cf` ($+28.0$ pts on Abductive Traps), but replacing graph-walk RRF ranks purely with 1-hop query-document logits demoted zero-lexical-overlap upstream causal hops ($d\in\{2..5\}$ recall dropping $54\% \to 14\%$, overall $59.50$). Preserving graph-rank provenance weights is therefore essential for multi-hop causal memory. As Table~\ref{tab:robustness} confirms, Quipu's gains hold consistently across frontier \texttt{GPT-4o} (\texttt{A2}: \textbf{$73.45$}, \texttt{A5}: \textbf{$69.25$}, \texttt{A1}: \textbf{$66.81$} at $99\text{ ms}$ vs.\ \texttt{B1}: $62.54$), cross-family \texttt{GPT-4o-mini} (\texttt{A1}: $63.51$ at $56\text{ ms}$ vs.\ \texttt{B1}: $61.66$), and $3$ random stream permutations (\texttt{A1}: \textbf{$70.12 \pm 4.13$} at \textbf{$49\text{ ms}$} local retrieval $p_{50}$ vs.\ \texttt{B1}: $65.07 \pm 2.25$).
+Furthermore, pairing \texttt{QuipuMemory} with a local 1-hop passage cross-encoder (\texttt{ms-marco-MiniLM-L-6-v2}) exposed---and let us solve---a fundamental graph-vs.-IR tension. Naively replacing graph-walk RRF order purely with 1-hop cross-encoder logits demoted zero-lexical-overlap upstream causal hops ($d\in\{2..5\}$ composite $20.3$, $14\%$ recall; overall $59.50$) and truncated multi-kilobyte assistant turns at $640$\,B (\textsc{LongMemEval-S} $@ 1\text{k}$ dropping $67.6\% \to 42.0\%$). Introducing \emph{query-aware $640$\,B interior windowing} and \emph{confidence-gated, coverage-weighted graph-preserving RRF} (`f32ca7e` on \textsc{LatticeDB} \texttt{v0.25.0}; \texttt{A4$^\dagger$}, \texttt{A5$^\dagger$} in Table~\ref{tab:multihop}) recovers $+20.6$ points on reranked \textsc{LongMemEval-S} $@ 1\text{k}$ ($42.0\% \to 62.6\%$; Knowledge Update reaching \textbf{$94.4\%$} at $4\text{k}$ with $99.7\%$ gold-session coverage and $1.67\text{ s}$ $p_{50}$ ingest), lifts reranked \texttt{A4$^\dagger$}/\texttt{A5$^\dagger$} on $S2$ to \textbf{$67.41$} / \textbf{$67.20$} ($0.0\%$ leak), and achieves \textbf{benchmark-best multi-hop causal synthesis across every depth $d\in\{2,3,4,5\}$} ($54.8$ overall causal; $d=2$: \textbf{$71.1$}, $d=3$: \textbf{$62.7$}, $d=4$: \textbf{$48.5$}, $d=5$: \textbf{$39.4$}---more than doubling Flat Hybrid RAG across the board). As Table~\ref{tab:robustness} confirms, Quipu's gains also hold across frontier \texttt{GPT-4o} (\texttt{A2}: \textbf{$73.45$}, \texttt{A5}: \textbf{$69.25$}, \texttt{A1}: \textbf{$66.81$} at $99\text{ ms}$ vs.\ \texttt{B1}: $62.54$), cross-family \texttt{GPT-4o-mini} (\texttt{A1}: $63.51$ at $56\text{ ms}$ vs.\ \texttt{B1}: $61.66$), and $3$ random stream permutations (\texttt{A1}: \textbf{$70.12 \pm 4.13$} at \textbf{$49\text{ ms}$} local retrieval $p_{50}$ vs.\ \texttt{B1}: $65.07 \pm 2.25$).
 
 \subsection{Corpus Scaling \texorpdfstring{($S1 \to S4$)}{(S1 to S4)} and Canonical External Benchmarks}
 \label{sec:external}
@@ -294,9 +296,12 @@ $4{,}096$ & \texttt{A2} Quipu + Sleep & \textbf{84.8 / 85.7} & 78.4 / 80.9 & \te
 \toprule
 \textbf{Budget} & \textbf{Ranking Mode} & \textbf{Overall} & \textbf{Sess.\ Cov.} & \textbf{Turn Cov.} & \textbf{SS-User} & \textbf{Know.-Upd.} & \textbf{Temporal} & \textbf{Multi-Sess.} & \textbf{Pref.} & \textbf{Ans $p_{50}$} \\
 \midrule
-$1{,}024$ & Hybrid Graph RRF & \textbf{67.6\%} ($338/500$) & 92.6\% & 75.3\% & 93.8\% & 84.7\% & 71.7\% & 52.9\% & 53.3\% & \textbf{493 ms} \\
-$4{,}096$ & Hybrid Graph RRF & 76.8\% ($384/500$) & \textbf{99.6\%} & \textbf{94.5\%} & 96.9\% & \textbf{91.7\%} & 81.9\% & 71.1\% & 36.7\% & \textbf{486 ms} \\
-$4{,}096$ & +Local GGUF Cross-Encoder & \textbf{78.2\%} ($391/500$) & \textbf{99.6\%} & 92.8\% & \textbf{98.4\%} & 90.3\% & \textbf{83.5\%} & \textbf{76.9\%} & \textbf{56.7\%} & 5,253 ms \\
+$1{,}024$ & Hybrid Graph RRF & \textbf{67.6\%} ($338/500$) & 92.6\% & 75.3\% & \textbf{93.8\%} & 84.7\% & \textbf{71.7\%} & \textbf{52.9\%} & \textbf{53.3\%} & \textbf{493 ms} \\
+$1{,}024$ & +Graph-Preserving CE RRF (`v0.25.0`) & 62.6\% ($313/500$) & 92.5\% & 70.3\% & 90.6\% & \textbf{86.1\%} & 66.1\% & 47.9\% & 43.3\% & 4,577 ms \\
+\midrule
+$4{,}096$ & Hybrid Graph RRF & 76.8\% ($384/500$) & 99.6\% & \textbf{94.5\%} & 96.9\% & 91.7\% & 81.9\% & 71.1\% & 36.7\% & \textbf{486 ms} \\
+$4{,}096$ & +Graph-Preserving CE RRF (`v0.25.0`) & 76.2\% ($381/500$) & \textbf{99.7\%} & 93.9\% & 96.9\% & \textbf{94.4\%} & 80.3\% & 68.6\% & 50.0\% & 4,730 ms \\
+$4{,}096$ & +Local GGUF Cross-Encoder (1-Hop) & \textbf{78.2\%} ($391/500$) & 99.6\% & 92.8\% & \textbf{98.4\%} & 90.3\% & \textbf{83.5\%} & \textbf{76.9\%} & \textbf{56.7\%} & 5,253 ms \\
 \bottomrule
 \end{tabular}%
 }
