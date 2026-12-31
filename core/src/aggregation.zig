@@ -491,7 +491,7 @@ pub fn extractPrimaryQuantity(text_or_value: []const u8) ?ExtractedQuantity {
             while (i < trimmed.len and trimmed[i] == ' ') : (i += 1) {}
         }
 
-        const allow_sign = (trimmed[i] == '-' or trimmed[i] == '+') and
+        const allow_sign = i < trimmed.len and (trimmed[i] == '-' or trimmed[i] == '+') and
             i + 1 < trimmed.len and std.ascii.isDigit(trimmed[i + 1]) and
             (i == 0 or trimmed[i - 1] == ' ' or trimmed[i - 1] == '=' or trimmed[i - 1] == '(' or prefix_unit != null);
 
@@ -2076,4 +2076,14 @@ test "aggregation: runtime memory.aggregate and memory.retrieve/answer with thin
         try std.testing.expect(std.mem.indexOf(u8, auto_resp, "<exhaustive_aggregation>") != null);
         try std.testing.expect(std.mem.indexOf(u8, auto_resp, "sum=6660") != null);
     }
+}
+
+test "extractPrimaryQuantity handles trailing currency prefixes without out-of-bounds read" {
+    try std.testing.expect(extractPrimaryQuantity("$") == null);
+    try std.testing.expect(extractPrimaryQuantity("shell prompt $") == null);
+    try std.testing.expect(extractPrimaryQuantity("budget USD") == null);
+    try std.testing.expect(extractPrimaryQuantity("price € ") == null);
+    const parsed = extractPrimaryQuantity("total $42.50 spent in shell $").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 42.5), parsed.value, 0.001);
+    try std.testing.expectEqualStrings("usd", parsed.unit.?);
 }

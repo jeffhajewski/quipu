@@ -395,7 +395,7 @@ def reranker_health(url: str | None, timeout: float = 5.0) -> dict[str, Any] | N
     if not url:
         return None
     if url.lower() == "local" or url.lower().startswith("local://"):
-        local_model = url[len("local://"):] if url.lower().startswith("local://") and len(url) > len("local://") else "jina-reranker-v1-tiny-en"
+        local_model = url[len("local://"):] if url.lower().startswith("local://") and len(url) > len("local://") else "ms-marco-minilm"
         return {"model": local_model, "maxLength": 640, "device": "local-gguf"}
     parts = urllib.parse.urlsplit(url)
     health_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/health", "", ""))
