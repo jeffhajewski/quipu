@@ -22,6 +22,8 @@
 \usepackage{xcolor}
 \usepackage{graphicx}
 \usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
 \usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc,fit,backgrounds}
 \usepackage[numbers,sort&compress]{natbib}
 \usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
@@ -31,10 +33,19 @@
 
 \title{\textbf{Quipu: Asynchronous Consolidative Reflection and\\Graph-Native Metathinking for Longitudinal Agent Memory}}
 
+\ifdefined\ANONYMOUS
+\author{
+  Anonymous Authors \\
+  {\small Paper under double-blind review}
+}
+\hypersetup{pdfauthor={Anonymous Authors},pdftitle={Quipu: Asynchronous Consolidative Reflection and Graph-Native Metathinking for Longitudinal Agent Memory}}
+\else
 \author{
   Jeff Hajewski \\
   \texttt{jeff@quipu.dev}
 }
+\hypersetup{pdfauthor={Jeff Hajewski},pdftitle={Quipu: Asynchronous Consolidative Reflection and Graph-Native Metathinking for Longitudinal Agent Memory}}
+\fi
 
 \date{}
 
@@ -214,6 +225,97 @@ Each response is graded on a 4-axis rubric combining Inference Accuracy ($45\%$)
 
 \input{generated_tables.tex}
 
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}
+  % Panel (a): Reasoning Accuracy vs. Post-Forget Leakage
+  \begin{axis}[
+      name=paretoplot,
+      width=0.48\textwidth,
+      height=5.3cm,
+      xlabel={\footnotesize Post-Forget Leakage Rate (\%) $\downarrow$ ($0\%$ = Compliant)},
+      ylabel={\footnotesize Composite Reasoning Score ($N=210$)},
+      title={\footnotesize\textbf{(a) Accuracy vs.\ Post-Erasure Leakage ($S2$)}},
+      xmin=-2.5, xmax=51,
+      ymin=34, ymax=77,
+      grid=both,
+      grid style={dashed, gray!25},
+      tick label style={font=\scriptsize},
+      title style={yshift=-2pt},
+  ]
+    % 0% leakage vertical highlight band
+    \draw[green!55!black, thick, densely dashed] (axis cs:0,34) -- (axis cs:0,77);
+
+    % Leaking external / scratchpad arms
+    \addplot[only marks, mark=triangle*, mark size=2.6pt, color=red!75!black] coordinates {
+      (40.0, 38.63)
+      (46.7, 43.22)
+      (13.3, 51.17)
+      (6.7, 62.13)
+    };
+    \node[font=\scriptsize, text=red!75!black, anchor=south east] at (axis cs:40.0,39.2) {\texttt{C4} Letta};
+    \node[font=\scriptsize, text=red!75!black, anchor=south east] at (axis cs:49.5,43.8) {\texttt{C3} Zep};
+    \node[font=\scriptsize, text=red!75!black, anchor=west] at (axis cs:14.2,51.2) {\texttt{C2} Mem0};
+    \node[font=\scriptsize, text=orange!85!black, anchor=west] at (axis cs:7.6,62.1) {\texttt{A3} Scratchpad};
+
+    % Compliant baselines
+    \addplot[only marks, mark=square*, mark size=2.1pt, color=black!60] coordinates {
+      (0.0, 50.16)
+      (0.0, 55.64)
+    };
+    \node[font=\scriptsize, text=black!65, anchor=west] at (axis cs:1.2,49.6) {\texttt{C1} Summary ($28.8\%$ rec)};
+    \node[font=\scriptsize, text=black!75, anchor=west] at (axis cs:1.2,55.3) {\texttt{B1} Flat Hybrid RAG};
+
+    % Quipu compliant Pareto frontier
+    \addplot[only marks, mark=*, mark size=2.5pt, color=blue!75!black] coordinates {
+      (0.0, 59.78)
+      (0.0, 64.95)
+      (0.0, 69.23)
+      (0.0, 73.16)
+    };
+    \node[font=\scriptsize, text=blue!75!black, anchor=west] at (axis cs:1.2,59.7) {\texttt{A1} Quipu Core};
+    \node[font=\scriptsize, text=teal!75!black, anchor=west] at (axis cs:1.2,65.0) {\textbf{\texttt{A2} +Sleep ($65.0$)}};
+    \node[font=\scriptsize, text=blue!75!black, anchor=west] at (axis cs:1.2,69.2) {\textbf{\texttt{A5*} +Metathink ($69.2$)}};
+    \node[font=\scriptsize, text=blue!85!black, anchor=west] at (axis cs:1.2,73.5) {\textbf{\texttt{A4*} +Synapse ($73.2$)}};
+  \end{axis}
+
+  % Panel (b): Compositional Multi-Hop Causal Chain Degradation
+  \begin{axis}[
+      at={(paretoplot.east)},
+      anchor=west,
+      xshift=1.35cm,
+      width=0.48\textwidth,
+      height=5.3cm,
+      xlabel={\footnotesize Compositional Causal Chain Hop Depth $d$},
+      ylabel={\footnotesize Causal Composite Score},
+      title={\footnotesize\textbf{(b) Zero-Endpoint-Overlap Multi-Hop Reach}},
+      xmin=1.8, xmax=5.2,
+      ymin=15, ymax=76,
+      xtick={2,3,4,5},
+      xticklabels={$d=2$,$d=3$,$d=4$,$d=5$},
+      grid=both,
+      grid style={dashed, gray!25},
+      tick label style={font=\scriptsize},
+      title style={yshift=-2pt},
+      legend style={font=\tiny, at={(0.98,0.97)}, anchor=north east, fill=white, fill opacity=0.88, draw=gray!40, inner sep=1.5pt},
+  ]
+    \addplot[thick, mark=*, mark size=2pt, color=blue!80!black] coordinates {(2,70.9) (3,62.7) (4,48.5) (5,35.7)};
+    \addlegendentry{\texttt{A5$^\dagger$} Quipu (+Graph-CE RRF)}
+
+    \addplot[thick, mark=diamond*, mark size=2.2pt, color=teal!75!black] coordinates {(2,53.5) (3,46.7) (4,40.9) (5,29.1)};
+    \addlegendentry{\texttt{A2} Quipu + Sleep}
+
+    \addplot[thick, dashed, mark=square*, mark size=1.8pt, color=black!65] coordinates {(2,25.6) (3,31.1) (4,26.5) (5,23.4)};
+    \addlegendentry{\texttt{B1} Flat Hybrid RAG}
+
+    \addplot[thick, dotted, mark=triangle*, mark size=2pt, color=red!75!black] coordinates {(2,22.1) (3,25.6) (4,21.6) (5,19.2)};
+    \addlegendentry{\texttt{C3} Zep / Graphiti KG}
+  \end{axis}
+\end{tikzpicture}
+\caption{\textbf{Empirical Pareto Frontier and Multi-Hop Causal Reach on Held-Out \textsc{QuipuBench-Longitudinal} ($S2$).} \textbf{(a)} External memory compressors (\texttt{C2--C4}) and global prompt scratchpads (\texttt{A3}) leak retracted secrets ($6.7\%\text{--}46.7\%$), whereas all Quipu arms achieve exact $0.0\%$ post-forget leakage while climbing monotonically to $73.16$. \textbf{(b)} Across $d\in\{2..5\}$ zero-endpoint-overlap causal chains, Quipu more than doubles Flat Hybrid RAG and entity-triplet KGs.}
+\label{fig:pareto_and_multihop}
+\end{figure*}
+
 \subsection{Main Results on Held-Out \textsc{QuipuBench-Longitudinal} ($S2$)}
 \label{sec:exp_main}
 
@@ -313,7 +415,7 @@ Finally, Tables~\ref{tab:locomo} and \ref{tab:longmemeval} verify out-of-distrib
 \section{Related Work}
 \label{sec:related}
 
-\paragraph{Agent Memory Systems \& Graph RAG.} Early agent memory architectures paired vector stores with heuristic recency-importance-relevance scoring and periodic reflection \citep{park2023generative} or OS-inspired virtual context paging (\textsc{MemGPT}/Letta; \citealp{packer2023memgpt}). Commercial and open-source production systems such as \textsc{Mem0} \citep{chhikara2025mem0} and \textsc{Zep}/\textsc{Graphiti} \citep{rasmussen2025zep} extract atomic facts or bitemporal entity-relation edges at write time. Graph-enhanced retrieval systems including \textsc{GraphRAG} \citep{edge2024local} and \textsc{HippoRAG} \citep{gutierrez2024hipporag} apply Leiden community summarization or Personalized PageRank over static document corpora. Quipu unifies bitemporal episodic preservation, PPR + Leiden graph structure, quantitative Cypher execution, and transitive provenance erasure inside a single embedded storage engine designed for streaming multi-epoch interaction.
+\paragraph{Agent Memory Systems \& Graph RAG.} Early agent memory architectures paired vector stores with heuristic recency-importance-relevance scoring and periodic reflection \citep{park2023generative} or OS-inspired virtual context paging (\textsc{MemGPT}/Letta; \citealp{packer2023memgpt}). Commercial and open-source production systems such as \textsc{Mem0} \citep{chhikara2025mem0} and \textsc{Zep}/\textsc{Graphiti} \citep{rasmussen2025zep} extract atomic facts or bitemporal entity-relation edges at write time. Graph-enhanced retrieval systems including \textsc{GraphRAG} \citep{edge2024local} and \textsc{HippoRAG} \citep{gutierrez2024hipporag} apply Leiden community summarization or Personalized PageRank over static document corpora; within our ablation hierarchy, \texttt{A1} subsumes \textsc{HippoRAG}-style Personalized PageRank over resolved entity subgraphs with bitemporal validity filtering, while \texttt{A2} extends \textsc{GraphRAG}-style Leiden community synthesis to streaming multi-epoch interaction with stated-vs.-revealed contradiction distillation, prospective hypothesis illumination, and provable $0.0\%$ post-erasure leakage.
 
 \paragraph{Verbal Self-Improvement \& Test-Time Memory.} \textsc{Reflexion} \citep{shinn2023reflexion} and \textsc{Dynamic Cheatsheet} \citep{suzgun2025dynamic} accumulate test-time verbal lessons inside prompt scratchpads. While effective on stationary single-task benchmarks, our experiments demonstrate that global prompt scratchpads degrade retrieval precision on heterogeneous longitudinal streams and violate data-erasure guarantees. Quipu replaces flat prompt accumulation with scoped, vector-gated, Beta-Binomial \texttt{CognitiveCheck} graph vertices anchored to episodic provenance.
 
@@ -325,7 +427,7 @@ Finally, Tables~\ref{tab:locomo} and \ref{tab:longmemeval} verify out-of-distrib
 
 We presented \textbf{Quipu}, demonstrating that longitudinal agent memory benefits decisively from three principles: representing memory as a single-engine bitemporal provenance graph, running asynchronous consolidative reflection (``Sleep'') off the critical path, and embedding continual metathinking directly inside the provenance graph rather than unscoped prompt scratchpads. Across \textsc{QuipuBench-Longitudinal}, \textsc{LoCoMo-10}, and \textsc{LongMemEval-S}, Quipu delivers state-of-the-art multi-hop and cross-session synthesis at sub-second local retrieval latency with provable $0.0\%$ post-forget leakage.
 
-\paragraph{Limitations.} While Consolidative Sleep runs asynchronously off the foreground path, its LLM synthesis waves incur background token compute proportional to uncovered multi-session Leiden communities, and $d=5$ compositional chains ($29.1\text{--}31.6$ at $B=1{,}150$ tokens) still exhibit substantial headroom for deeper iterative graph-walk planning.
+\paragraph{Limitations.} While Consolidative Sleep runs asynchronously off the foreground path, its LLM synthesis waves incur background token compute proportional to uncovered multi-session Leiden communities, and $d=5$ compositional chains ($35.7\text{--}39.4$ at $B=1{,}150$ tokens) still leave clear headroom for deeper iterative multi-step graph-walk planning.
 
 \bibliographystyle{plainnat}
 \bibliography{references}

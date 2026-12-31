@@ -41,6 +41,7 @@ datasets/
 *.swp
 
 # LaTeX build intermediates
+paper/dist/
 paper/main.pdf
 paper/*.aux
 paper/*.bbl
